@@ -1,0 +1,7 @@
+<!DOCTYPE RCC>
+<RCC version="1.0">
+    <qresource prefix="/icons">
+        <file alias="tenebraetermy.svg">tenebraetermy.svg</file>
+        <file alias="tenebraetermy-small.svg">tenebraetermy-small.svg</file>
+    </qresource>
+</RCC>

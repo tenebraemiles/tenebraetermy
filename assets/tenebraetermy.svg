@@ -1,0 +1,82 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- Tenebraetermy application icon: an eclipse ("tenebrae", darkness) rising over a terminal prompt.
+     Uses only gradients and opacity (no filters) so every SVG renderer, including Qt SVG, draws it the same. -->
+<svg xmlns="http://www.w3.org/2000/svg" width="256" height="256" viewBox="0 0 256 256">
+  <defs>
+    <!-- Night-sky tile -->
+    <linearGradient id="tile" x1="0" y1="0" x2="0.35" y2="1">
+      <stop offset="0" stop-color="#2a2d46"/>
+      <stop offset="0.55" stop-color="#15172a"/>
+      <stop offset="1" stop-color="#0a0b12"/>
+    </linearGradient>
+    <radialGradient id="skyglow" cx="0.66" cy="0.34" r="0.6">
+      <stop offset="0" stop-color="#8897f4" stop-opacity="0.32"/>
+      <stop offset="0.45" stop-color="#8897f4" stop-opacity="0.08"/>
+      <stop offset="1" stop-color="#8897f4" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="rim" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#ffffff" stop-opacity="0.22"/>
+      <stop offset="0.4" stop-color="#ffffff" stop-opacity="0.04"/>
+      <stop offset="1" stop-color="#000000" stop-opacity="0.3"/>
+    </linearGradient>
+
+    <!-- Eclipse corona -->
+    <radialGradient id="corona" cx="0.5" cy="0.5" r="0.5">
+      <stop offset="0.55" stop-color="#c9d0ff" stop-opacity="0.95"/>
+      <stop offset="0.66" stop-color="#8897f4" stop-opacity="0.6"/>
+      <stop offset="0.82" stop-color="#6f7fe8" stop-opacity="0.18"/>
+      <stop offset="1" stop-color="#6f7fe8" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="ring" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#79e6f3"/>
+      <stop offset="0.5" stop-color="#a9b4ff"/>
+      <stop offset="1" stop-color="#c574dd"/>
+    </linearGradient>
+    <radialGradient id="moon" cx="0.42" cy="0.38" r="0.7">
+      <stop offset="0" stop-color="#1c1e30"/>
+      <stop offset="1" stop-color="#07080d"/>
+    </radialGradient>
+    <radialGradient id="bead" cx="0.5" cy="0.5" r="0.5">
+      <stop offset="0" stop-color="#ffffff"/>
+      <stop offset="0.35" stop-color="#e6fbff" stop-opacity="0.9"/>
+      <stop offset="1" stop-color="#79e6f3" stop-opacity="0"/>
+    </radialGradient>
+
+    <!-- Prompt -->
+    <linearGradient id="prompt" x1="40" y1="130" x2="190" y2="206" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#79e6f3"/>
+      <stop offset="0.55" stop-color="#8897f4"/>
+      <stop offset="1" stop-color="#c574dd"/>
+    </linearGradient>
+  </defs>
+
+  <!-- Tile -->
+  <rect x="16" y="16" width="224" height="224" rx="52" fill="url(#tile)"/>
+  <rect x="16" y="16" width="224" height="224" rx="52" fill="url(#skyglow)"/>
+
+  <!-- A few faint stars -->
+  <g fill="#ffffff">
+    <circle cx="60" cy="58" r="2.2" opacity="0.55"/>
+    <circle cx="94" cy="88" r="1.5" opacity="0.4"/>
+    <circle cx="48" cy="104" r="1.4" opacity="0.35"/>
+    <circle cx="214" cy="160" r="1.6" opacity="0.35"/>
+    <circle cx="120" cy="44" r="1.3" opacity="0.4"/>
+  </g>
+
+  <!-- Eclipse: corona glow, bright ring, dark moon, diamond-ring bead -->
+  <circle cx="168" cy="90" r="62" fill="url(#corona)"/>
+  <circle cx="168" cy="90" r="38" fill="none" stroke="url(#ring)" stroke-width="7"/>
+  <circle cx="170" cy="92" r="35" fill="url(#moon)"/>
+  <circle cx="140" cy="66" r="11" fill="url(#bead)"/>
+
+  <!-- Prompt ">_" with a soft glow underlay -->
+  <g fill="none" stroke-linecap="round" stroke-linejoin="round">
+    <path d="M 56 140 L 96 168 L 56 196 M 120 192 L 178 192" stroke="url(#prompt)" stroke-opacity="0.10" stroke-width="44"/>
+    <path d="M 56 140 L 96 168 L 56 196 M 120 192 L 178 192" stroke="url(#prompt)" stroke-opacity="0.18" stroke-width="32"/>
+    <path d="M 56 140 L 96 168 L 56 196 M 120 192 L 178 192" stroke="url(#prompt)" stroke-width="18"/>
+    <path d="M 58 143 L 92 167" stroke="#ffffff" stroke-opacity="0.35" stroke-width="5"/>
+  </g>
+
+  <!-- Glass rim -->
+  <rect x="17" y="17" width="222" height="222" rx="51" fill="none" stroke="url(#rim)" stroke-width="2"/>
+</svg>

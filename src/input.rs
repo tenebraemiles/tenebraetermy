@@ -1,0 +1,246 @@
+//! Translation of Qt keyboard and mouse input into xterm-compatible byte sequences.
+
+use alacritty_terminal::term::TermMode;
+
+/// Qt key codes (`Qt::Key`) and modifier flags (`Qt::KeyboardModifier`) used here.
+pub mod qt {
+    pub const KEY_ESCAPE: i32 = 0x0100_0000;
+    pub const KEY_TAB: i32 = 0x0100_0001;
+    pub const KEY_BACKTAB: i32 = 0x0100_0002;
+    pub const KEY_BACKSPACE: i32 = 0x0100_0003;
+    pub const KEY_RETURN: i32 = 0x0100_0004;
+    pub const KEY_ENTER: i32 = 0x0100_0005;
+    pub const KEY_INSERT: i32 = 0x0100_0006;
+    pub const KEY_DELETE: i32 = 0x0100_0007;
+    pub const KEY_HOME: i32 = 0x0100_0010;
+    pub const KEY_END: i32 = 0x0100_0011;
+    pub const KEY_LEFT: i32 = 0x0100_0012;
+    pub const KEY_UP: i32 = 0x0100_0013;
+    pub const KEY_RIGHT: i32 = 0x0100_0014;
+    pub const KEY_DOWN: i32 = 0x0100_0015;
+    pub const KEY_PAGE_UP: i32 = 0x0100_0016;
+    pub const KEY_PAGE_DOWN: i32 = 0x0100_0017;
+    pub const KEY_F1: i32 = 0x0100_0030;
+    pub const KEY_F12: i32 = 0x0100_003b;
+    pub const KEY_SPACE: i32 = 0x20;
+
+    pub const SHIFT: u32 = 0x0200_0000;
+    pub const CONTROL: u32 = 0x0400_0000;
+    pub const ALT: u32 = 0x0800_0000;
+
+    pub const LEFT_BUTTON: i32 = 0x1;
+    pub const RIGHT_BUTTON: i32 = 0x2;
+    pub const MIDDLE_BUTTON: i32 = 0x4;
+}
+
+#[derive(Clone, Copy, Default)]
+pub struct Mods(pub u32);
+
+impl Mods {
+    pub fn shift(self) -> bool {
+        self.0 & qt::SHIFT != 0
+    }
+
+    pub fn ctrl(self) -> bool {
+        self.0 & qt::CONTROL != 0
+    }
+
+    pub fn alt(self) -> bool {
+        self.0 & qt::ALT != 0
+    }
+
+    /// xterm modifier parameter: 1 + shift(1) + alt(2) + ctrl(4).
+    fn param(self) -> u8 {
+        1 + self.shift() as u8 + 2 * self.alt() as u8 + 4 * self.ctrl() as u8
+    }
+}
+
+/// Encode a key press for the PTY. Returns `None` when the key produces no input.
+pub fn encode_key(key: i32, mods: Mods, text: &str, mode: TermMode) -> Option<Vec<u8>> {
+    let m = mods.param();
+    let app_cursor = mode.contains(TermMode::APP_CURSOR);
+
+    // Cursor keys: CSI 1;m X with modifiers, SS3 X in application mode, CSI X otherwise.
+    let cursor = |c: char| -> Vec<u8> {
+        if m > 1 {
+            format!("\x1b[1;{m}{c}").into_bytes()
+        } else if app_cursor {
+            format!("\x1bO{c}").into_bytes()
+        } else {
+            format!("\x1b[{c}").into_bytes()
+        }
+    };
+    // Tilde keys: CSI n ~ / CSI n;m ~.
+    let tilde = |n: u8| -> Vec<u8> {
+        if m > 1 { format!("\x1b[{n};{m}~").into_bytes() } else { format!("\x1b[{n}~").into_bytes() }
+    };
+    let alt_prefix = |mut bytes: Vec<u8>| -> Vec<u8> {
+        if mods.alt() {
+            bytes.insert(0, 0x1b);
+        }
+        bytes
+    };
+
+    let bytes = match key {
+        qt::KEY_RETURN | qt::KEY_ENTER => alt_prefix(b"\r".to_vec()),
+        qt::KEY_BACKSPACE => alt_prefix(if mods.ctrl() { vec![0x08] } else { vec![0x7f] }),
+        qt::KEY_TAB if !mods.shift() => alt_prefix(b"\t".to_vec()),
+        qt::KEY_TAB | qt::KEY_BACKTAB => b"\x1b[Z".to_vec(),
+        qt::KEY_ESCAPE => alt_prefix(b"\x1b".to_vec()),
+        qt::KEY_SPACE if mods.ctrl() => alt_prefix(vec![0]),
+        qt::KEY_UP => cursor('A'),
+        qt::KEY_DOWN => cursor('B'),
+        qt::KEY_RIGHT => cursor('C'),
+        qt::KEY_LEFT => cursor('D'),
+        qt::KEY_HOME => cursor('H'),
+        qt::KEY_END => cursor('F'),
+        qt::KEY_INSERT => tilde(2),
+        qt::KEY_DELETE => tilde(3),
+        qt::KEY_PAGE_UP => tilde(5),
+        qt::KEY_PAGE_DOWN => tilde(6),
+        qt::KEY_F1..=qt::KEY_F12 => {
+            let n = (key - qt::KEY_F1) as usize;
+            if n < 4 {
+                // F1-F4: SS3 P..S / CSI 1;m P..S.
+                let c = (b'P' + n as u8) as char;
+                if m > 1 { format!("\x1b[1;{m}{c}").into_bytes() } else { format!("\x1bO{c}").into_bytes() }
+            } else {
+                tilde([15, 17, 18, 19, 20, 21, 23, 24][n - 4])
+            }
+        },
+        // Printable keys: Qt key codes for ASCII equal the (uppercase) character.
+        _ if mods.ctrl() && (0x20..0x7f).contains(&key) => {
+            let code = control_code(char::from(key as u8))?;
+            alt_prefix(vec![code])
+        },
+        _ => {
+            // Drop control characters Qt may synthesize; everything else is literal text.
+            if text.is_empty() || text.chars().all(|c| c.is_control()) {
+                return None;
+            }
+            alt_prefix(text.as_bytes().to_vec())
+        },
+    };
+    Some(bytes)
+}
+
+/// Map Ctrl+<key> to the C0 control code it traditionally produces.
+fn control_code(c: char) -> Option<u8> {
+    let c = c.to_ascii_lowercase();
+    Some(match c {
+        'a'..='z' => c as u8 - b'a' + 1,
+        '@' | '2' | ' ' => 0,
+        '[' | '3' => 0x1b,
+        '\\' | '4' => 0x1c,
+        ']' | '5' => 0x1d,
+        '^' | '6' => 0x1e,
+        '_' | '-' | '7' | '/' => 0x1f,
+        '8' | '?' => 0x7f,
+        _ => return None,
+    })
+}
+
+/// Prepare clipboard text for pasting, honoring bracketed paste mode.
+pub fn encode_paste(text: &str, mode: TermMode) -> Vec<u8> {
+    if mode.contains(TermMode::BRACKETED_PASTE) {
+        // Strip escape characters so pasted text can't terminate the bracket early.
+        let clean: String = text.chars().filter(|&c| c != '\x1b').collect();
+        format!("\x1b[200~{clean}\x1b[201~").into_bytes()
+    } else {
+        text.replace("\r\n", "\r").replace('\n', "\r").into_bytes()
+    }
+}
+
+#[derive(Clone, Copy)]
+pub enum MouseAction {
+    /// Qt button flag.
+    Press(i32),
+    Release(i32),
+    /// Currently held Qt button, if any.
+    Motion(Option<i32>),
+    WheelUp,
+    WheelDown,
+}
+
+/// Encode a mouse event for applications that requested mouse reporting.
+pub fn encode_mouse(
+    action: MouseAction,
+    col: usize,
+    line: usize,
+    mods: Mods,
+    mode: TermMode,
+) -> Option<Vec<u8>> {
+    let button_code = |b: i32| match b {
+        qt::LEFT_BUTTON => Some(0u8),
+        qt::MIDDLE_BUTTON => Some(1),
+        qt::RIGHT_BUTTON => Some(2),
+        _ => None,
+    };
+
+    let (mut code, release) = match action {
+        MouseAction::Press(b) => (button_code(b)?, false),
+        MouseAction::Release(b) => (button_code(b)?, true),
+        MouseAction::Motion(b) => {
+            let pressed = b.and_then(button_code);
+            let report = match pressed {
+                Some(_) => mode.intersects(TermMode::MOUSE_DRAG | TermMode::MOUSE_MOTION),
+                None => mode.contains(TermMode::MOUSE_MOTION),
+            };
+            if !report {
+                return None;
+            }
+            (pressed.unwrap_or(3) + 32, false)
+        },
+        MouseAction::WheelUp => (64, false),
+        MouseAction::WheelDown => (65, false),
+    };
+
+    if mods.shift() {
+        code += 4;
+    }
+    if mods.alt() {
+        code += 8;
+    }
+    if mods.ctrl() {
+        code += 16;
+    }
+
+    let (x, y) = (col + 1, line + 1);
+    if mode.contains(TermMode::SGR_MOUSE) {
+        let suffix = if release { 'm' } else { 'M' };
+        Some(format!("\x1b[<{code};{x};{y}{suffix}").into_bytes())
+    } else {
+        // Legacy X10/normal encoding; coordinates are limited to 223.
+        if x > 223 || y > 223 {
+            return None;
+        }
+        let code = if release { 3 + (code & !3) } else { code };
+        Some(vec![0x1b, b'[', b'M', 32 + code, 32 + x as u8, 32 + y as u8])
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn key(k: i32, mods: u32, text: &str) -> Option<Vec<u8>> {
+        encode_key(k, Mods(mods), text, TermMode::empty())
+    }
+
+    #[test]
+    fn keys() {
+        assert_eq!(key('C' as i32, qt::CONTROL, "\x03"), Some(vec![3]));
+        assert_eq!(key('a' as i32 - 32, 0, "a"), Some(b"a".to_vec()));
+        assert_eq!(key('X' as i32, qt::ALT, "x"), Some(b"\x1bx".to_vec()));
+        assert_eq!(key(qt::KEY_UP, 0, ""), Some(b"\x1b[A".to_vec()));
+        assert_eq!(key(qt::KEY_UP, qt::CONTROL, ""), Some(b"\x1b[1;5A".to_vec()));
+        assert_eq!(key(qt::KEY_F1 + 4, 0, ""), Some(b"\x1b[15~".to_vec()));
+        assert_eq!(key(qt::KEY_BACKTAB, qt::SHIFT, ""), Some(b"\x1b[Z".to_vec()));
+        assert_eq!(key(qt::KEY_RETURN, 0, "\r"), Some(b"\r".to_vec()));
+        assert_eq!(key(0x0100_0020, qt::SHIFT, ""), None); // Shift alone
+        assert_eq!(
+            encode_key(qt::KEY_UP, Mods(0), "", TermMode::APP_CURSOR),
+            Some(b"\x1bOA".to_vec())
+        );
+    }
+}

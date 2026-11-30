@@ -1,0 +1,21 @@
+[package]
+name = "tenebraetermy"
+version = "0.1.0"
+edition = "2024"
+description = "GPU-accelerated terminal emulator"
+
+[dependencies]
+alacritty_terminal = "0.26"
+cosmic-text = "0.19"
+cxx = "1"
+cxx-qt = "0.10"
+cxx-qt-lib = { version = "0.10", features = ["qt_gui", "qt_qml"] }
+log = "0.4"
+env_logger = "0.11"
+
+[build-dependencies]
+cxx-qt-build = { version = "0.10", features = ["link_qt_object_files"] }
+
+[profile.release]
+lto = "thin"
+codegen-units = 1

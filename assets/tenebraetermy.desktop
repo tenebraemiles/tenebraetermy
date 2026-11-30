@@ -1,0 +1,12 @@
+[Desktop Entry]
+Type=Application
+Name=Tenebraetermy
+GenericName=Terminal
+Comment=GPU-accelerated terminal emulator
+Exec=tenebraetermy
+Icon=tenebraetermy
+Terminal=false
+Categories=Qt;KDE;System;TerminalEmulator;
+Keywords=shell;console;command;prompt;
+StartupNotify=true
+StartupWMClass=tenebraetermy

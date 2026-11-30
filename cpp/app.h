@@ -1,0 +1,105 @@
+// Application startup: desktop integration (KDE style), graphics backend, QML engine.
+#pragma once
+
+#include <QtCore/QDir>
+#include <QtCore/QFileInfo>
+#include <QtCore/QLibraryInfo>
+#include <QtCore/QUrl>
+#include <QtCore/QtGlobal>
+#include <QtGui/QIcon>
+#include <QtGui/QVulkanInstance>
+#include <QtQml/QQmlApplicationEngine>
+#include <QtQuick/QQuickWindow>
+#include <QtQuick/QSGRendererInterface>
+#include <QtQuickControls2/QQuickStyle>
+#include <QtWidgets/QApplication>
+#include <rhi/qrhi.h>
+#include <rhi/qrhi_platform.h>
+
+// Make Qt Quick render with Vulkan when it works on this machine, otherwise keep Qt's default
+// (OpenGL). Must be called after the application object exists and before any window does.
+// An explicit QSG_RHI_BACKEND environment variable always wins.
+inline bool preferVulkan()
+{
+    if (qEnvironmentVariableIsSet("QSG_RHI_BACKEND"))
+        return false;
+
+#if QT_CONFIG(vulkan)
+    // Probe with a throwaway instance + QRhi: this catches missing drivers and unusable GPUs.
+    QVulkanInstance instance;
+    if (!instance.create())
+        return false;
+    QRhiVulkanInitParams params;
+    params.inst = &instance;
+    if (!QRhi::probe(QRhi::Vulkan, &params))
+        return false;
+
+    QQuickWindow::setGraphicsApi(QSGRendererInterface::Vulkan);
+    return true;
+#else
+    return false;
+#endif
+}
+
+// Whether a QML module (e.g. "org/kde/desktop") is installed in any QML import path.
+inline bool qmlModuleInstalled(const QString &relativePath)
+{
+    QStringList paths = {QLibraryInfo::path(QLibraryInfo::QmlImportsPath)};
+    for (const char *var : {"QML_IMPORT_PATH", "QML2_IMPORT_PATH"})
+        paths += qEnvironmentVariable(var).split(QDir::listSeparator(), Qt::SkipEmptyParts);
+    for (const QString &path : paths) {
+        if (QFileInfo::exists(path + QLatin1Char('/') + relativePath + QStringLiteral("/qmldir")))
+            return true;
+    }
+    return false;
+}
+
+// Use the desktop's look: KDE's "org.kde.desktop" Controls style (Breeze + the user's color scheme,
+// via the Plasma platform theme) when available, otherwise Fusion with the system palette.
+// QT_QUICK_CONTROLS_STYLE always wins.
+inline void applyDesktopStyle()
+{
+    if (qEnvironmentVariableIsSet("QT_QUICK_CONTROLS_STYLE"))
+        return;
+    if (qmlModuleInstalled(QStringLiteral("org/kde/desktop")))
+        QQuickStyle::setStyle(QStringLiteral("org.kde.desktop"));
+    else
+        QQuickStyle::setStyle(QStringLiteral("Fusion"));
+}
+
+// The bundled application icon: a simplified drawing for small sizes, the detailed one otherwise.
+inline QIcon appIcon()
+{
+    QIcon icon;
+    for (int size : {16, 22, 24})
+        icon.addFile(QStringLiteral(":/icons/tenebraetermy-small.svg"), QSize(size, size));
+    for (int size : {32, 48, 64, 128, 256, 512})
+        icon.addFile(QStringLiteral(":/icons/tenebraetermy.svg"), QSize(size, size));
+    return icon;
+}
+
+// Create the application, load the QML interface and run the event loop.
+inline int runApplication()
+{
+    // QApplication (not QGuiApplication): the KDE Controls style draws through QStyle.
+    static int argc = 1;
+    static char arg0[] = "tenebraetermy";
+    static char *argv[] = {arg0, nullptr};
+    QApplication app(argc, argv);
+    QApplication::setOrganizationName(QStringLiteral("tenebraetermy"));
+    QApplication::setApplicationName(QStringLiteral("tenebraetermy"));
+    QApplication::setApplicationDisplayName(QStringLiteral("Tenebraetermy"));
+    // Matches assets/tenebraetermy.desktop: on Wayland this is the app id the taskbar uses to find
+    // the launcher entry (and its icon).
+    QApplication::setDesktopFileName(QStringLiteral("tenebraetermy"));
+    QApplication::setWindowIcon(appIcon());
+
+    applyDesktopStyle();
+    preferVulkan();
+
+    QQmlApplicationEngine engine;
+    engine.load(QUrl(QStringLiteral("qrc:/qt/qml/com/tenebrae/term/qml/main.qml")));
+    if (engine.rootObjects().isEmpty())
+        return 1;
+    return app.exec();
+}

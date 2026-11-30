@@ -1,0 +1,1025 @@
+//! `TerminalSession`: one shell + terminal state, exposed to Qt as a QObject.
+//!
+//! Each tab owns one session. The C++ `TerminalView` (a `QQuickRhiItem`) forwards input to it and
+//! pulls per-frame GPU geometry from it.
+
+use std::pin::Pin;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
+
+use alacritty_terminal::event::{Event, EventListener};
+use alacritty_terminal::grid::{Dimensions, Scroll};
+use alacritty_terminal::index::{Boundary, Column, Direction, Line, Point, Side};
+use alacritty_terminal::selection::{Selection, SelectionType};
+use alacritty_terminal::term::search::{Match, RegexSearch};
+use alacritty_terminal::term::{ClipboardType, Term, TermMode, viewport_to_point};
+use cxx_qt::{CxxQtType, Threading};
+use cxx_qt_lib::{QRectF, QString, QStringList};
+
+use crate::colors::Palette;
+use crate::font::{self, DEFAULT_FONT_SIZE};
+use crate::frame::FrameBuilder;
+use crate::input::{self, Mods, MouseAction, qt};
+use crate::terminal::{TermSize, Terminal, UNLIMITED_HISTORY};
+
+#[cxx_qt::bridge]
+pub mod qobject {
+    unsafe extern "C++" {
+        include!("cxx-qt-lib/qstring.h");
+        type QString = cxx_qt_lib::QString;
+        include!("cxx-qt-lib/qrectf.h");
+        type QRectF = cxx_qt_lib::QRectF;
+        include!("cxx-qt-lib/qstringlist.h");
+        type QStringList = cxx_qt_lib::QStringList;
+
+        include!("app.h");
+        /// Create the Qt application (desktop style, Vulkan when available), load the QML
+        /// interface and run the event loop. Returns the exit code.
+        #[cxx_name = "runApplication"]
+        fn run_application() -> i32;
+
+        include!("clipboard.h");
+        /// Set the clipboard (or the X11/Wayland primary selection).
+        #[cxx_name = "setClipboardText"]
+        fn set_clipboard_text(text: &QString, selection: bool);
+        #[cxx_name = "clipboardText"]
+        fn clipboard_text(selection: bool) -> QString;
+    }
+
+    extern "RustQt" {
+        #[qobject]
+        #[qml_element]
+        #[qml_uncreatable]
+        #[qproperty(QString, title)]
+        /// Scrollback state for the scroll bar: lines of history above the screen, lines on
+        /// screen, and how many lines the view is scrolled up from the bottom (0 = live output).
+        #[qproperty(i32, history_size, cxx_name = "historySize")]
+        #[qproperty(i32, screen_lines, cxx_name = "screenLines")]
+        #[qproperty(i32, display_offset, cxx_name = "displayOffset")]
+        type TerminalSession = super::SessionRust;
+
+        /// The terminal content changed and the view should repaint.
+        #[qsignal]
+        #[cxx_name = "redrawRequested"]
+        fn redraw_requested(self: Pin<&mut TerminalSession>);
+
+        /// The shell process exited.
+        #[qsignal]
+        fn exited(self: Pin<&mut TerminalSession>);
+
+        #[qinvokable]
+        fn copy(self: Pin<&mut TerminalSession>);
+
+        #[qinvokable]
+        fn paste(self: Pin<&mut TerminalSession>);
+
+        /// Copy the selection and deselect it (terminal output itself can't be removed).
+        #[qinvokable]
+        fn cut(self: Pin<&mut TerminalSession>);
+
+        /// Scroll so the view is `offset` lines up from the bottom (clamped to the history).
+        #[qinvokable]
+        #[cxx_name = "scrollToOffset"]
+        fn scroll_to_offset(self: Pin<&mut TerminalSession>, offset: i32);
+
+        #[qinvokable]
+        #[cxx_name = "hasSelection"]
+        fn has_selection(self: &TerminalSession) -> bool;
+
+        /// Apply user settings: font family (empty = default), size in points, whether the
+        /// middle and right mouse buttons are swapped, and the scrollback length in lines
+        /// (negative = unlimited).
+        #[qinvokable]
+        #[cxx_name = "applySettings"]
+        fn apply_settings(
+            self: Pin<&mut TerminalSession>,
+            family: &QString,
+            size: i32,
+            swap_mouse_buttons: bool,
+            history_lines: i32,
+        );
+
+        /// Start or update a regex search (smart case: case-insensitive unless the pattern has
+        /// uppercase letters). Every match is highlighted and the nearest one, searching up from
+        /// the bottom of the view, becomes the current match.
+        /// Returns 1 = found, 0 = no match, -1 = invalid regex, -2 = empty pattern (search off).
+        #[qinvokable]
+        #[cxx_name = "setSearch"]
+        fn set_search(self: Pin<&mut TerminalSession>, pattern: &QString) -> i32;
+
+        /// Move to the previous (`up`, older output) or next match, wrapping around.
+        /// Returns whether a match was found.
+        #[qinvokable]
+        #[cxx_name = "searchNext"]
+        fn search_next(self: Pin<&mut TerminalSession>, up: bool) -> bool;
+
+        #[qinvokable]
+        #[cxx_name = "clearSearch"]
+        fn clear_search(self: Pin<&mut TerminalSession>);
+
+        /// Installed monospaced font families.
+        #[qinvokable]
+        #[cxx_name = "monospaceFamilies"]
+        fn monospace_families(self: &TerminalSession) -> QStringList;
+
+        #[qinvokable]
+        #[cxx_name = "defaultFontFamily"]
+        fn default_font_family(self: &TerminalSession) -> QString;
+
+        // The methods below are plain C++ methods used by TerminalView.
+
+        /// Viewport size in device pixels, plus the device pixel ratio.
+        fn resize(self: Pin<&mut TerminalSession>, width: f64, height: f64, dpr: f64);
+
+        /// Returns a `KeyAction` code.
+        #[cxx_name = "keyPress"]
+        fn key_press(self: Pin<&mut TerminalSession>, key: i32, modifiers: u32, text: &QString)
+        -> i32;
+
+        /// Text committed by an input method.
+        #[cxx_name = "commitText"]
+        fn commit_text(self: Pin<&mut TerminalSession>, text: &QString);
+
+        /// Returns 1 when the context menu should open, 0 otherwise.
+        #[cxx_name = "mousePress"]
+        fn mouse_press(self: Pin<&mut TerminalSession>, x: f64, y: f64, button: i32, modifiers: u32)
+        -> i32;
+
+        #[cxx_name = "mouseRelease"]
+        fn mouse_release(self: Pin<&mut TerminalSession>, x: f64, y: f64, button: i32, modifiers: u32);
+
+        #[cxx_name = "mouseMove"]
+        fn mouse_move(self: Pin<&mut TerminalSession>, x: f64, y: f64, buttons: i32, modifiers: u32);
+
+        fn wheel(
+            self: Pin<&mut TerminalSession>,
+            x: f64,
+            y: f64,
+            angle_delta: i32,
+            pixel_delta: i32,
+            modifiers: u32,
+        );
+
+        #[cxx_name = "setFocused"]
+        fn set_focused(self: Pin<&mut TerminalSession>, focused: bool);
+
+        /// Cursor rectangle in logical pixels, for input method popups.
+        #[cxx_name = "cursorRect"]
+        fn cursor_rect(self: &TerminalSession) -> QRectF;
+
+        /// Build the next frame. Called on the render thread while the GUI thread is blocked.
+        #[cxx_name = "prepareFrame"]
+        fn prepare_frame(self: Pin<&mut TerminalSession>);
+
+        /// The GPU atlas texture was (re)created: every glyph must be uploaded again.
+        #[cxx_name = "resetAtlas"]
+        fn reset_atlas(self: Pin<&mut TerminalSession>);
+
+        #[cxx_name = "frameInstances"]
+        fn frame_instances(self: &TerminalSession) -> &[u8];
+
+        #[cxx_name = "frameInstanceCount"]
+        fn frame_instance_count(self: &TerminalSession) -> u32;
+
+        /// Pending atlas uploads as `[x, y, width, height, offset]` groups.
+        #[cxx_name = "frameUploads"]
+        fn frame_uploads(self: &TerminalSession) -> &[u32];
+
+        #[cxx_name = "frameUploadData"]
+        fn frame_upload_data(self: &TerminalSession) -> &[u8];
+
+        /// Background color as 0xRRGGBB.
+        #[cxx_name = "frameClearColor"]
+        fn frame_clear_color(self: &TerminalSession) -> u32;
+    }
+
+    impl cxx_qt::Threading for TerminalSession {}
+    impl cxx_qt::Initialize for TerminalSession {}
+
+    extern "Rust" {
+        /// Compiled shaders (QShader serialized .qsb data), built by build.rs.
+        #[cxx_name = "terminalVertexShader"]
+        fn vertex_shader() -> &'static [u8];
+        #[cxx_name = "terminalFragmentShader"]
+        fn fragment_shader() -> &'static [u8];
+    }
+}
+
+use qobject::TerminalSession;
+
+/// Result of `keyPress`, mirrored in `terminalview.cpp`.
+#[repr(i32)]
+enum KeyAction {
+    Ignored = 0,
+    Handled = 1,
+    NewTab = 2,
+    CloseTab = 3,
+    NextTab = 4,
+    PreviousTab = 5,
+    Find = 6,
+}
+
+/// Padding around the grid, in logical pixels.
+const PADDING: f64 = 4.0;
+const DOUBLE_CLICK: Duration = Duration::from_millis(400);
+
+fn vertex_shader() -> &'static [u8] {
+    include_bytes!(concat!(env!("OUT_DIR"), "/terminal.vert.qsb"))
+}
+
+fn fragment_shader() -> &'static [u8] {
+    include_bytes!(concat!(env!("OUT_DIR"), "/terminal.frag.qsb"))
+}
+
+/// Forwards terminal events from the PTY thread to the session's Qt thread.
+#[derive(Clone)]
+pub struct EventProxy {
+    thread: cxx_qt::CxxQtThread<TerminalSession>,
+    wakeup_pending: Arc<AtomicBool>,
+}
+
+impl EventListener for EventProxy {
+    fn send_event(&self, event: Event) {
+        // Coalesce redraw requests: the PTY thread can produce thousands per second.
+        if matches!(event, Event::Wakeup) && self.wakeup_pending.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        let _ = self.thread.queue(move |session| session.handle_term_event(event));
+    }
+}
+
+#[derive(Default)]
+struct Mouse {
+    pressed: Option<i32>,
+    last_cell: (usize, usize),
+    last_click: Option<(Instant, (usize, usize))>,
+    clicks: u8,
+    scroll_accum: f64,
+}
+
+pub struct SessionRust {
+    title: QString,
+    history_size: i32,
+    screen_lines: i32,
+    display_offset: i32,
+    thread: Option<cxx_qt::CxxQtThread<TerminalSession>>,
+    wakeup_pending: Arc<AtomicBool>,
+    terminal: Option<Terminal>,
+    frame: Option<FrameBuilder>,
+    palette: Palette,
+    focused: bool,
+    exited: bool,
+    dpr: f64,
+    size_px: (f64, f64),
+    /// Font size from settings; per-tab zoom (Ctrl+=/-) changes `font_pt`, Ctrl+0 returns here.
+    base_pt: f32,
+    font_pt: f32,
+    font_family: String,
+    /// When set, the middle button opens the menu and the right button pastes.
+    swap_mouse_buttons: bool,
+    /// Scrollback length in lines.
+    history_lines: usize,
+    /// Active search, and the current ("focused") match.
+    search: Option<RegexSearch>,
+    search_focus: Option<FocusedMatch>,
+    mouse: Mouse,
+}
+
+impl Default for SessionRust {
+    fn default() -> Self {
+        Self {
+            title: QString::from(&default_title()),
+            history_size: 0,
+            screen_lines: 0,
+            display_offset: 0,
+            thread: None,
+            wakeup_pending: Arc::default(),
+            terminal: None,
+            frame: None,
+            palette: Palette::default(),
+            focused: false,
+            exited: false,
+            dpr: 1.0,
+            size_px: (0.0, 0.0),
+            base_pt: DEFAULT_FONT_SIZE,
+            font_pt: DEFAULT_FONT_SIZE,
+            font_family: String::new(),
+            swap_mouse_buttons: false,
+            history_lines: 10_000,
+            search: None,
+            search_focus: None,
+            mouse: Mouse::default(),
+        }
+    }
+}
+
+// `CxxQtThread` carries a `PhantomPinned` marker for the QObject type, but SessionRust itself is
+// never self-referential, so moving fields in and out of it is fine.
+impl Unpin for SessionRust {}
+
+impl Drop for SessionRust {
+    fn drop(&mut self) {
+        if let Some(terminal) = &self.terminal {
+            terminal.shutdown();
+        }
+    }
+}
+
+/// Name of the user's shell, used as the tab title until the shell sets one.
+fn default_title() -> String {
+    std::env::var("SHELL")
+        .ok()
+        .and_then(|s| s.rsplit('/').next().map(str::to_owned))
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "shell".to_owned())
+}
+
+impl cxx_qt::Initialize for TerminalSession {
+    fn initialize(mut self: Pin<&mut Self>) {
+        let thread = self.qt_thread();
+        self.as_mut().rust_mut().thread = Some(thread);
+    }
+}
+
+impl SessionRust {
+    fn padding(&self) -> f32 {
+        (PADDING * self.dpr).round() as f32
+    }
+
+    fn mode(&self) -> TermMode {
+        self.terminal.as_ref().map_or(TermMode::empty(), |t| *t.term.lock().mode())
+    }
+
+    fn write(&self, bytes: Vec<u8>) {
+        if let Some(terminal) = &self.terminal {
+            terminal.write(bytes);
+        }
+    }
+
+    /// Rows/columns that fit in the viewport at the current cell size.
+    fn grid_size(&self) -> Option<TermSize> {
+        let cell = self.frame.as_ref()?.cell();
+        let pad = self.padding() * 2.0;
+        let (w, h) = self.size_px;
+        let columns = ((w as f32 - pad) / cell.width).floor().max(2.0) as usize;
+        let lines = ((h as f32 - pad) / cell.height).floor().max(1.0) as usize;
+        Some(TermSize { columns, lines })
+    }
+
+    /// Cell under a point in device pixels: (column, viewport line, side of the cell).
+    fn cell_at(&self, x: f64, y: f64) -> Option<(usize, usize, Side)> {
+        let terminal = self.terminal.as_ref()?;
+        let cell = self.frame.as_ref()?.cell();
+        let (cw, ch) = (cell.width as f64, cell.height as f64);
+        let pad = self.padding() as f64;
+        let (x, y) = ((x - pad).max(0.0), (y - pad).max(0.0));
+        let col = ((x / cw) as usize).min(terminal.size.columns - 1);
+        let line = ((y / ch) as usize).min(terminal.size.lines - 1);
+        let side = if x % cw < cw / 2.0 { Side::Left } else { Side::Right };
+        Some((col, line, side))
+    }
+
+    fn mouse_reporting(&self, mode: TermMode, mods: Mods) -> bool {
+        mode.intersects(TermMode::MOUSE_MODE) && !mods.shift()
+    }
+
+    fn report_mouse(&self, action: MouseAction, col: usize, line: usize, mods: Mods, mode: TermMode) {
+        if let Some(bytes) = input::encode_mouse(action, col, line, mods, mode) {
+            self.write(bytes);
+        }
+    }
+
+    fn scroll(&self, scroll: Scroll) {
+        if let Some(terminal) = &self.terminal {
+            terminal.term.lock().scroll_display(scroll);
+        }
+    }
+
+    fn selection_text(&self) -> Option<String> {
+        let text = self.terminal.as_ref()?.term.lock().selection_to_string()?;
+        (!text.is_empty()).then_some(text)
+    }
+
+    fn paste_text(&self, text: &str) {
+        if text.is_empty() {
+            return;
+        }
+        let bytes = input::encode_paste(text, self.mode());
+        self.scroll(Scroll::Bottom);
+        self.write(bytes);
+    }
+}
+
+impl qobject::TerminalSession {
+    fn handle_term_event(mut self: Pin<&mut Self>, event: Event) {
+        match event {
+            Event::Wakeup => {
+                self.wakeup_pending.store(false, Ordering::Release);
+                self.refresh();
+            },
+            Event::MouseCursorDirty | Event::CursorBlinkingChange => self.redraw_requested(),
+            Event::Title(title) => self.set_title(QString::from(&title)),
+            Event::ResetTitle => self.set_title(QString::from(&default_title())),
+            Event::PtyWrite(text) => self.write(text.into_bytes()),
+            Event::ClipboardStore(ty, text) => {
+                qobject::set_clipboard_text(&QString::from(&text), ty == ClipboardType::Selection);
+            },
+            Event::ClipboardLoad(ty, format) => {
+                let text = qobject::clipboard_text(ty == ClipboardType::Selection).to_string();
+                self.write(format(&text).into_bytes());
+            },
+            Event::ColorRequest(index, format) => {
+                if let Some(terminal) = &self.terminal {
+                    let rgb = self.palette.indexed(terminal.term.lock().colors(), index);
+                    self.write(format(rgb).into_bytes());
+                }
+            },
+            Event::TextAreaSizeRequest(format) => {
+                if let Some(terminal) = &self.terminal {
+                    self.write(format(terminal.window_size_info()).into_bytes());
+                }
+            },
+            Event::Bell => {},
+            Event::ChildExit(_) | Event::Exit => {
+                if !self.exited {
+                    self.as_mut().rust_mut().exited = true;
+                    self.exited();
+                }
+            },
+        }
+    }
+
+    fn resize(mut self: Pin<&mut Self>, width: f64, height: f64, dpr: f64) {
+        if width < 1.0 || height < 1.0 {
+            return;
+        }
+        let dpr_changed = (dpr - self.dpr).abs() > f64::EPSILON;
+        {
+            let mut this = self.as_mut().rust_mut();
+            this.size_px = (width, height);
+            this.dpr = dpr;
+            let font_px = this.font_pt * dpr as f32;
+            match &mut this.frame {
+                Some(frame) if dpr_changed => frame.set_font_size(font_px),
+                Some(_) => {},
+                None => this.frame = Some(FrameBuilder::new(&this.font_family, font_px)),
+            }
+        }
+        self.as_mut().update_grid();
+    }
+
+    /// Apply the current viewport and cell size to the terminal, starting the shell if needed.
+    fn update_grid(mut self: Pin<&mut Self>) {
+        let (Some(size), Some(frame)) = (self.grid_size(), self.frame.as_ref()) else {
+            return;
+        };
+        let cell = frame.cell();
+        let (cw, ch) = (cell.width as u16, cell.height as u16);
+
+        if let Some(terminal) = self.as_mut().rust_mut().terminal.as_mut() {
+            terminal.resize(size, cw, ch);
+        } else if let Some(thread) = self.thread.clone() {
+            // Start the shell only once the real size is known, so it never sees a bogus size.
+            let proxy = EventProxy { thread, wakeup_pending: self.wakeup_pending.clone() };
+            log::debug!("starting shell with {size:?}");
+            match Terminal::new(proxy, size, cw, ch, 0, self.history_lines) {
+                Ok(terminal) => self.as_mut().rust_mut().terminal = Some(terminal),
+                Err(e) => {
+                    log::error!("failed to spawn shell: {e}");
+                    self.as_mut().set_title(QString::from(&format!("error: {e}")));
+                },
+            }
+        }
+        self.refresh();
+    }
+
+    /// Publish the scrollback state (for the scroll bar) and request a repaint.
+    fn refresh(mut self: Pin<&mut Self>) {
+        self.as_mut().update_scroll_state();
+        self.redraw_requested();
+    }
+
+    fn update_scroll_state(mut self: Pin<&mut Self>) {
+        let Some((history, lines, offset)) = self.terminal.as_ref().map(|t| {
+            let term = t.term.lock();
+            let grid = term.grid();
+            (grid.history_size() as i32, grid.screen_lines() as i32, grid.display_offset() as i32)
+        }) else {
+            return;
+        };
+        // The generated setters only emit change signals when the value actually changes.
+        self.as_mut().set_history_size(history);
+        self.as_mut().set_screen_lines(lines);
+        self.as_mut().set_display_offset(offset);
+    }
+
+    fn scroll_to_offset(self: Pin<&mut Self>, offset: i32) {
+        if let Some(terminal) = &self.terminal {
+            let mut term = terminal.term.lock();
+            let current = term.grid().display_offset() as i32;
+            let target = offset.clamp(0, term.grid().history_size() as i32);
+            if target != current {
+                term.scroll_display(Scroll::Delta(target - current));
+            }
+        }
+        self.refresh();
+    }
+
+    fn set_font_size(mut self: Pin<&mut Self>, pt: f32) {
+        {
+            let mut this = self.as_mut().rust_mut();
+            this.font_pt = pt.clamp(5.0, 72.0);
+            let px = this.font_pt * this.dpr as f32;
+            if let Some(frame) = &mut this.frame {
+                frame.set_font_size(px);
+            }
+        }
+        self.update_grid();
+    }
+
+    fn copy(self: Pin<&mut Self>) {
+        if let Some(text) = self.selection_text() {
+            qobject::set_clipboard_text(&QString::from(&text), false);
+        }
+    }
+
+    fn paste(mut self: Pin<&mut Self>) {
+        let text = qobject::clipboard_text(false).to_string();
+        self.paste_text(&text);
+        self.as_mut().update_scroll_state();
+    }
+
+    fn cut(mut self: Pin<&mut Self>) {
+        self.as_mut().copy();
+        if let Some(terminal) = &self.terminal {
+            terminal.term.lock().selection = None;
+        }
+        self.redraw_requested();
+    }
+
+    fn set_search(mut self: Pin<&mut Self>, pattern: &QString) -> i32 {
+        let pattern = pattern.to_string();
+        if pattern.is_empty() {
+            self.clear_search();
+            return -2;
+        }
+        let regex = match RegexSearch::new(&pattern) {
+            Ok(regex) => regex,
+            Err(_) => {
+                // Keep the old highlights off while the pattern is being edited into shape.
+                let mut this = self.as_mut().rust_mut();
+                this.search = None;
+                this.search_focus = None;
+                self.redraw_requested();
+                return -1;
+            },
+        };
+
+        let found = {
+            let this = &mut *self.as_mut().rust_mut();
+            this.search = Some(regex);
+            let (Some(terminal), Some(regex)) = (&this.terminal, &mut this.search) else {
+                return 0;
+            };
+            let mut term = terminal.term.lock();
+            // Search-as-you-type: stay near the current match while the pattern changes,
+            // otherwise start from the bottom of the view (the newest visible output).
+            let origin = match this.search_focus.map(|f| f.to_match(&term)) {
+                Some(current) => Point::new(current.start().line, term.last_column()),
+                None => viewport_corner(&term, true),
+            };
+            let found = term.search_next(regex, origin, Direction::Left, Side::Right, None);
+            if let Some(m) = &found {
+                term.scroll_to_point(*m.start());
+            }
+            this.search_focus = found.map(|m| FocusedMatch::new(&term, &m));
+            this.search_focus.is_some()
+        };
+        self.refresh();
+        if found { 1 } else { 0 }
+    }
+
+    fn search_next(mut self: Pin<&mut Self>, up: bool) -> bool {
+        let found = {
+            let this = &mut *self.as_mut().rust_mut();
+            let (Some(terminal), Some(regex)) = (&this.terminal, &mut this.search) else {
+                return false;
+            };
+            let mut term = terminal.term.lock();
+            // Start just past the current match (or at the edge of the view), so we never land on
+            // the same match again. Point arithmetic wraps around the whole buffer.
+            let current = this.search_focus.map(|f| f.to_match(&term));
+            let (direction, side, origin) = match (&current, up) {
+                (Some(m), true) => (Direction::Left, Side::Right, m.start().sub(&*term, Boundary::None, 1)),
+                (Some(m), false) => (Direction::Right, Side::Left, m.end().add(&*term, Boundary::None, 1)),
+                (None, true) => (Direction::Left, Side::Right, viewport_corner(&term, true)),
+                (None, false) => (Direction::Right, Side::Left, viewport_corner(&term, false)),
+            };
+            let found = term.search_next(regex, origin, direction, side, None);
+            if let Some(m) = &found {
+                term.scroll_to_point(*m.start());
+            }
+            this.search_focus = found.map(|m| FocusedMatch::new(&term, &m));
+            this.search_focus.is_some()
+        };
+        self.refresh();
+        found
+    }
+
+    fn clear_search(mut self: Pin<&mut Self>) {
+        {
+            let mut this = self.as_mut().rust_mut();
+            this.search = None;
+            this.search_focus = None;
+        }
+        self.redraw_requested();
+    }
+
+    fn has_selection(&self) -> bool {
+        self.terminal
+            .as_ref()
+            .is_some_and(|t| t.term.lock().selection.as_ref().is_some_and(|s| !s.is_empty()))
+    }
+
+    fn apply_settings(
+        mut self: Pin<&mut Self>,
+        family: &QString,
+        size: i32,
+        swap_mouse_buttons: bool,
+        history_lines: i32,
+    ) {
+        {
+            let mut this = self.as_mut().rust_mut();
+            this.swap_mouse_buttons = swap_mouse_buttons;
+            this.history_lines =
+                if history_lines < 0 { UNLIMITED_HISTORY } else { history_lines as usize };
+            let history = this.history_lines;
+            if let Some(terminal) = &mut this.terminal {
+                terminal.set_history(history);
+            }
+            this.font_family = family.to_string();
+            this.base_pt = (size as f32).clamp(5.0, 72.0);
+            this.font_pt = this.base_pt;
+            let px = this.font_pt * this.dpr as f32;
+            let family = this.font_family.clone();
+            if let Some(frame) = &mut this.frame {
+                frame.set_font(&family, px);
+            }
+        }
+        self.update_grid();
+    }
+
+    fn monospace_families(&self) -> QStringList {
+        font::monospace_families().iter().map(QString::from).collect()
+    }
+
+    fn default_font_family(&self) -> QString {
+        QString::from(&font::default_family())
+    }
+
+    fn key_press(mut self: Pin<&mut Self>, key: i32, modifiers: u32, text: &QString) -> i32 {
+        let mods = Mods(modifiers);
+        let (ctrl, shift) = (mods.ctrl(), mods.shift());
+        let is = |c: char| key == c as i32;
+
+        // Application shortcuts.
+        let action = match key {
+            _ if ctrl && shift && is('T') => KeyAction::NewTab,
+            _ if ctrl && shift && is('W') => KeyAction::CloseTab,
+            qt::KEY_PAGE_DOWN if ctrl && !shift => KeyAction::NextTab,
+            qt::KEY_TAB if ctrl && !shift => KeyAction::NextTab,
+            qt::KEY_PAGE_UP if ctrl && !shift => KeyAction::PreviousTab,
+            qt::KEY_BACKTAB if ctrl => KeyAction::PreviousTab,
+            _ if ctrl && shift && is('F') => KeyAction::Find,
+            _ if ctrl && shift && is('C') => {
+                self.as_mut().copy();
+                KeyAction::Handled
+            },
+            _ if ctrl && shift && is('V') => {
+                self.as_mut().paste();
+                KeyAction::Handled
+            },
+            qt::KEY_INSERT if shift && !ctrl => {
+                self.as_mut().paste();
+                KeyAction::Handled
+            },
+            _ if ctrl && (is('=') || is('+')) => {
+                let pt = self.font_pt + 1.0;
+                self.as_mut().set_font_size(pt);
+                KeyAction::Handled
+            },
+            _ if ctrl && !shift && is('-') => {
+                let pt = self.font_pt - 1.0;
+                self.as_mut().set_font_size(pt);
+                KeyAction::Handled
+            },
+            _ if ctrl && !shift && is('0') => {
+                let pt = self.base_pt;
+                self.as_mut().set_font_size(pt);
+                KeyAction::Handled
+            },
+            qt::KEY_PAGE_UP if shift && !ctrl => self.as_mut().scroll_and_redraw(Scroll::PageUp),
+            qt::KEY_PAGE_DOWN if shift && !ctrl => self.as_mut().scroll_and_redraw(Scroll::PageDown),
+            qt::KEY_HOME if shift && !ctrl => self.as_mut().scroll_and_redraw(Scroll::Top),
+            qt::KEY_END if shift && !ctrl => self.as_mut().scroll_and_redraw(Scroll::Bottom),
+            _ => {
+                let Some(terminal) = &self.terminal else {
+                    return KeyAction::Ignored as i32;
+                };
+                let mode = *terminal.term.lock().mode();
+                let Some(bytes) = input::encode_key(key, mods, &text.to_string(), mode) else {
+                    return KeyAction::Ignored as i32;
+                };
+                {
+                    let mut term = terminal.term.lock();
+                    term.scroll_display(Scroll::Bottom);
+                    term.selection = None;
+                }
+                terminal.write(bytes);
+                KeyAction::Handled
+            },
+        };
+        // Typing jumps back to the live output; keep the scroll bar in sync.
+        self.as_mut().update_scroll_state();
+        action as i32
+    }
+
+    fn scroll_and_redraw(self: Pin<&mut Self>, scroll: Scroll) -> KeyAction {
+        self.scroll(scroll);
+        self.refresh();
+        KeyAction::Handled
+    }
+
+    fn commit_text(mut self: Pin<&mut Self>, text: &QString) {
+        let text = text.to_string();
+        if !text.is_empty() {
+            self.scroll(Scroll::Bottom);
+            self.write(text.into_bytes());
+            self.as_mut().update_scroll_state();
+        }
+    }
+
+    fn mouse_press(mut self: Pin<&mut Self>, x: f64, y: f64, button: i32, modifiers: u32) -> i32 {
+        const OPEN_MENU: i32 = 1;
+        let Some((col, line, side)) = self.cell_at(x, y) else { return 0 };
+        let mods = Mods(modifiers);
+        self.as_mut().rust_mut().mouse.pressed = Some(button);
+
+        let mode = self.mode();
+        if self.mouse_reporting(mode, mods) {
+            self.report_mouse(MouseAction::Press(button), col, line, mods, mode);
+            return 0;
+        }
+
+        let (menu_button, paste_button) = if self.swap_mouse_buttons {
+            (qt::MIDDLE_BUTTON, qt::RIGHT_BUTTON)
+        } else {
+            (qt::RIGHT_BUTTON, qt::MIDDLE_BUTTON)
+        };
+
+        match button {
+            qt::LEFT_BUTTON => {
+                let now = Instant::now();
+                let ty = {
+                    let mut this = self.as_mut().rust_mut();
+                    this.mouse.clicks = match this.mouse.last_click {
+                        Some((t, cell)) if now - t < DOUBLE_CLICK && cell == (col, line) => {
+                            this.mouse.clicks % 3 + 1
+                        },
+                        _ => 1,
+                    };
+                    this.mouse.last_click = Some((now, (col, line)));
+                    match this.mouse.clicks {
+                        1 if mods.ctrl() => SelectionType::Block,
+                        1 => SelectionType::Simple,
+                        2 => SelectionType::Semantic,
+                        _ => SelectionType::Lines,
+                    }
+                };
+                if let Some(terminal) = &self.terminal {
+                    let mut term = terminal.term.lock();
+                    let point = viewport_to_point(term.grid().display_offset(), Point::new(line, Column(col)));
+                    term.selection = Some(Selection::new(ty, point, side));
+                }
+                self.redraw_requested();
+            },
+            b if b == menu_button => return OPEN_MENU,
+            b if b == paste_button => self.as_mut().paste(),
+            _ => {},
+        }
+        0
+    }
+
+    fn mouse_release(mut self: Pin<&mut Self>, x: f64, y: f64, button: i32, modifiers: u32) {
+        let Some((col, line, _)) = self.cell_at(x, y) else { return };
+        let mods = Mods(modifiers);
+        self.as_mut().rust_mut().mouse.pressed = None;
+
+        let mode = self.mode();
+        if self.mouse_reporting(mode, mods) {
+            self.report_mouse(MouseAction::Release(button), col, line, mods, mode);
+            return;
+        }
+
+        if button == qt::LEFT_BUTTON {
+            // Selected text goes to the primary selection.
+            if let Some(text) = self.selection_text() {
+                qobject::set_clipboard_text(&QString::from(&text), true);
+            }
+        }
+    }
+
+    fn mouse_move(mut self: Pin<&mut Self>, x: f64, y: f64, buttons: i32, modifiers: u32) {
+        let Some((col, line, side)) = self.cell_at(x, y) else { return };
+        let mods = Mods(modifiers);
+        let moved_cell = (col, line) != self.mouse.last_cell;
+        self.as_mut().rust_mut().mouse.last_cell = (col, line);
+
+        let mode = self.mode();
+        if self.mouse_reporting(mode, mods) {
+            if moved_cell {
+                let held = [qt::LEFT_BUTTON, qt::MIDDLE_BUTTON, qt::RIGHT_BUTTON]
+                    .into_iter()
+                    .find(|b| buttons & b != 0);
+                self.report_mouse(MouseAction::Motion(held), col, line, mods, mode);
+            }
+            return;
+        }
+
+        if self.mouse.pressed == Some(qt::LEFT_BUTTON) && buttons & qt::LEFT_BUTTON != 0 {
+            let mut changed = false;
+            if let Some(terminal) = &self.terminal {
+                let mut term = terminal.term.lock();
+                let point = viewport_to_point(term.grid().display_offset(), Point::new(line, Column(col)));
+                if let Some(selection) = &mut term.selection {
+                    selection.update(point, side);
+                    changed = true;
+                }
+            }
+            if changed {
+                self.redraw_requested();
+            }
+        }
+    }
+
+    fn wheel(mut self: Pin<&mut Self>, x: f64, y: f64, angle_delta: i32, pixel_delta: i32, modifiers: u32) {
+        let Some(cell_height) = self.frame.as_ref().map(|f| f.cell().height as f64) else { return };
+        let lines = {
+            let mut this = self.as_mut().rust_mut();
+            this.mouse.scroll_accum += if pixel_delta != 0 {
+                pixel_delta as f64 * this.dpr / cell_height
+            } else {
+                angle_delta as f64 / 120.0 * 3.0
+            };
+            let lines = this.mouse.scroll_accum.trunc();
+            this.mouse.scroll_accum -= lines;
+            lines as i32
+        };
+        if lines == 0 {
+            return;
+        }
+
+        let mods = Mods(modifiers);
+        let mode = self.mode();
+        if self.mouse_reporting(mode, mods) {
+            let Some((col, line, _)) = self.cell_at(x, y) else { return };
+            let action = if lines > 0 { MouseAction::WheelUp } else { MouseAction::WheelDown };
+            for _ in 0..lines.unsigned_abs().min(10) {
+                self.report_mouse(action, col, line, mods, mode);
+            }
+        } else if mode.contains(TermMode::ALT_SCREEN | TermMode::ALTERNATE_SCROLL) {
+            // Full-screen apps without mouse support (less, man...) get arrow keys.
+            let key = match (lines > 0, mode.contains(TermMode::APP_CURSOR)) {
+                (true, true) => "\x1bOA",
+                (true, false) => "\x1b[A",
+                (false, true) => "\x1bOB",
+                (false, false) => "\x1b[B",
+            };
+            self.write(key.repeat(lines.unsigned_abs() as usize).into_bytes());
+        } else {
+            self.scroll_and_redraw(Scroll::Delta(lines));
+        }
+    }
+
+    fn set_focused(mut self: Pin<&mut Self>, focused: bool) {
+        self.as_mut().rust_mut().focused = focused;
+        if let Some(terminal) = &self.terminal {
+            let report = {
+                let mut term = terminal.term.lock();
+                term.is_focused = focused;
+                term.mode().contains(TermMode::FOCUS_IN_OUT)
+            };
+            if report {
+                terminal.write(if focused { &b"\x1b[I"[..] } else { &b"\x1b[O"[..] });
+            }
+        }
+        self.redraw_requested();
+    }
+
+    fn cursor_rect(&self) -> QRectF {
+        let (Some(terminal), Some(frame)) = (&self.terminal, &self.frame) else {
+            return QRectF::default();
+        };
+        let cell = frame.cell();
+        let pad = self.padding() as f64;
+        let term = terminal.term.lock();
+        let point = term.grid().cursor.point;
+        let line = point.line.0 + term.grid().display_offset() as i32;
+        let dpr = self.dpr;
+        QRectF::new(
+            (pad + point.column.0 as f64 * cell.width as f64) / dpr,
+            (pad + line as f64 * cell.height as f64) / dpr,
+            cell.width as f64 / dpr,
+            cell.height as f64 / dpr,
+        )
+    }
+
+    fn prepare_frame(mut self: Pin<&mut Self>) {
+        let pad = self.padding();
+        let this = &mut *self.as_mut().rust_mut();
+        let Some(frame) = &mut this.frame else { return };
+        match &this.terminal {
+            Some(terminal) => {
+                let term = terminal.term.lock();
+                let focus = this.search_focus.map(|f| f.to_match(&term));
+                frame.build(
+                    &term,
+                    &this.palette,
+                    this.focused,
+                    pad,
+                    this.search.as_mut(),
+                    focus.as_ref(),
+                );
+            },
+            None => {
+                frame.instances.clear();
+                frame.atlas.clear_uploads();
+            },
+        }
+    }
+
+    fn reset_atlas(mut self: Pin<&mut Self>) {
+        if let Some(frame) = &mut self.as_mut().rust_mut().frame {
+            frame.atlas.clear();
+        }
+    }
+
+    fn frame_instances(&self) -> &[u8] {
+        self.frame.as_ref().map_or(&[], |f| f.instance_bytes())
+    }
+
+    fn frame_instance_count(&self) -> u32 {
+        self.frame.as_ref().map_or(0, |f| f.instances.len() as u32)
+    }
+
+    fn frame_uploads(&self) -> &[u32] {
+        self.frame.as_ref().map_or(&[], |f| &f.atlas.uploads)
+    }
+
+    fn frame_upload_data(&self) -> &[u8] {
+        self.frame.as_ref().map_or(&[], |f| &f.atlas.upload_data)
+    }
+
+    fn frame_clear_color(&self) -> u32 {
+        let c = self.frame.as_ref().map_or(crate::colors::BACKGROUND, |f| f.clear_color);
+        (c.r as u32) << 16 | (c.g as u32) << 8 | c.b as u32
+    }
+}
+
+/// The current search match, stored relative to the top of the scrollback.
+///
+/// alacritty_terminal numbers lines from the top of the *screen*, so every line pushed into the
+/// history (new output, or the screen getting shorter) shifts all line numbers. Counting from the
+/// top of the history instead keeps the match pinned to the same text.
+#[derive(Clone, Copy)]
+struct FocusedMatch {
+    start: (i64, Column),
+    end: (i64, Column),
+}
+
+impl FocusedMatch {
+    fn new<T>(term: &Term<T>, m: &Match) -> Self {
+        let history = term.grid().history_size() as i64;
+        Self {
+            start: (m.start().line.0 as i64 + history, m.start().column),
+            end: (m.end().line.0 as i64 + history, m.end().column),
+        }
+    }
+
+    fn to_match<T>(self, term: &Term<T>) -> Match {
+        let history = term.grid().history_size() as i64;
+        let point = |(line, column): (i64, Column)| Point::new(Line((line - history) as i32), column);
+        point(self.start)..=point(self.end)
+    }
+}
+
+/// Bottom-right (`bottom`) or top-left cell of the visible part of the grid.
+fn viewport_corner<T>(term: &Term<T>, bottom: bool) -> Point {
+    let offset = term.grid().display_offset() as i32;
+    if bottom {
+        Point::new(Line(term.screen_lines() as i32 - 1 - offset), term.last_column())
+    } else {
+        Point::new(Line(-offset), Column(0))
+    }
+}

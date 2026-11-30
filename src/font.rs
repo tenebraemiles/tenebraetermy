@@ -1,0 +1,399 @@
+//! Font discovery, cell metrics, per-cell shaping and glyph rasterization.
+//!
+//! Built on cosmic-text, which provides system font discovery (fontdb),
+//! automatic font fallback, HarfBuzz-compatible shaping and swash rasterization.
+
+use std::collections::HashMap;
+use std::sync::{LazyLock, Mutex};
+
+use cosmic_text::{
+    Attrs, Buffer, CacheKey, Family, FontSystem, Metrics, Shaping, Style, SwashCache,
+    SwashContent, Weight, Wrap,
+};
+
+/// Preferred monospace families, in order. The first one installed wins.
+const PREFERRED_FAMILIES: &[&str] = &[
+    "JetBrains Mono",
+    "JetBrainsMono Nerd Font",
+    "Fira Code",
+    "Cascadia Code",
+    "Hack",
+    "Source Code Pro",
+    "DejaVu Sans Mono",
+    "Noto Sans Mono",
+    "Liberation Mono",
+    "Ubuntu Mono",
+];
+
+/// Font size in points (logical pixels) before DPI scaling.
+pub const DEFAULT_FONT_SIZE: f32 = 13.0;
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+pub enum FontStyle {
+    Regular,
+    Bold,
+    Italic,
+    BoldItalic,
+}
+
+impl FontStyle {
+    pub fn new(bold: bool, italic: bool) -> Self {
+        match (bold, italic) {
+            (false, false) => Self::Regular,
+            (true, false) => Self::Bold,
+            (false, true) => Self::Italic,
+            (true, true) => Self::BoldItalic,
+        }
+    }
+}
+
+/// A shaped glyph, positioned relative to the cell origin's baseline.
+#[derive(Clone, Copy)]
+pub struct ShapedGlyph {
+    pub key: CacheKey,
+    pub x: i32,
+    pub y: i32,
+}
+
+/// A rasterized glyph bitmap in RGBA8 (premultiplied).
+pub struct RasterGlyph {
+    pub width: u32,
+    pub height: u32,
+    pub left: i32,
+    pub top: i32,
+    pub is_color: bool,
+    pub data: Vec<u8>,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct CellMetrics {
+    pub width: f32,
+    pub height: f32,
+    /// Distance from the top of the cell to the baseline.
+    pub baseline: f32,
+    /// Distance below the baseline to the underline's top edge.
+    pub underline_offset: f32,
+    pub stroke: f32,
+    /// Distance above the baseline to the strikeout's top edge.
+    pub strikeout_offset: f32,
+}
+
+/// The system font database, shared by every terminal tab (loading it is expensive).
+struct SharedFonts {
+    system: Mutex<FontSystem>,
+    family: String,
+    emoji_family: Option<String>,
+}
+
+static SHARED: LazyLock<SharedFonts> = LazyLock::new(|| {
+    let system = FontSystem::new();
+    let family = pick_family(&system);
+    let emoji_family =
+        EMOJI_FAMILIES.iter().find(|n| is_installed(&system, n)).map(|n| (*n).to_owned());
+    log::info!("using font family: {family} (emoji: {emoji_family:?})");
+    SharedFonts { system: Mutex::new(system), family, emoji_family }
+});
+
+/// Load the system font database ahead of time (e.g. on a background thread at startup).
+pub fn preload() {
+    LazyLock::force(&SHARED);
+}
+
+fn system() -> std::sync::MutexGuard<'static, FontSystem> {
+    SHARED.system.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// The family used when none is configured (or the configured one isn't installed).
+pub fn default_family() -> String {
+    SHARED.family.clone()
+}
+
+/// Installed monospaced font families that can display text, sorted and deduplicated.
+pub fn monospace_families() -> Vec<String> {
+    let mut system = system();
+    let candidates: Vec<(cosmic_text::fontdb::ID, String)> = system
+        .db()
+        .faces()
+        .filter(|f| f.monospaced)
+        .filter_map(|f| f.families.first().map(|(name, _)| (f.id, name.clone())))
+        .collect();
+    // Skip symbol/emoji fonts flagged as monospaced (e.g. Noto Color Emoji): they have no letters.
+    let mut families: Vec<String> = candidates
+        .into_iter()
+        .filter(|(id, _)| {
+            system.get_font(*id, Weight::NORMAL).is_some_and(|font| {
+                let charmap = font.as_swash().charmap();
+                charmap.map('M') != 0 && charmap.map('a') != 0
+            })
+        })
+        .map(|(_, name)| name)
+        .collect();
+    families.sort_by_key(|f| f.to_lowercase());
+    families.dedup();
+    families
+}
+
+pub struct Fonts {
+    swash: SwashCache,
+    family: String,
+    /// Actual weights of the family's regular and bold faces (see `family_weights`).
+    regular_weight: Weight,
+    bold_weight: Weight,
+    size: f32,
+    pub metrics: CellMetrics,
+    char_cache: HashMap<(char, FontStyle), Vec<ShapedGlyph>>,
+    shape_cache: HashMap<(String, FontStyle), Vec<ShapedGlyph>>,
+}
+
+impl Fonts {
+    /// `family` may be empty or uninstalled, in which case the default family is used.
+    pub fn new(family: &str, size: f32) -> Self {
+        let mut fonts = Self {
+            swash: SwashCache::new(),
+            family: String::new(),
+            regular_weight: Weight::NORMAL,
+            bold_weight: Weight::BOLD,
+            size,
+            metrics: CellMetrics {
+                width: 1.0,
+                height: 1.0,
+                baseline: 1.0,
+                underline_offset: 1.0,
+                stroke: 1.0,
+                strikeout_offset: 1.0,
+            },
+            char_cache: HashMap::new(),
+            shape_cache: HashMap::new(),
+        };
+        fonts.set_font(family, size);
+        fonts
+    }
+
+    /// Change the font family and pixel size.
+    pub fn set_font(&mut self, family: &str, size: f32) {
+        self.family = resolve_family(family);
+        (self.regular_weight, self.bold_weight) = family_weights(&self.family);
+        self.set_size(size);
+    }
+
+    /// Change the pixel size and recompute cell metrics. Invalidates shaping caches.
+    pub fn set_size(&mut self, size: f32) {
+        self.size = size.clamp(4.0, 200.0);
+        self.char_cache.clear();
+        self.shape_cache.clear();
+        self.swash.image_cache.clear();
+        self.metrics = self.compute_metrics();
+    }
+
+    fn compute_metrics(&mut self) -> CellMetrics {
+        let size = self.size;
+        let query = cosmic_text::fontdb::Query {
+            families: &[Family::Name(&self.family)],
+            ..Default::default()
+        };
+        let mut system = system();
+        let font = system.db().query(&query).and_then(|id| system.get_font(id, self.regular_weight));
+        drop(system);
+
+        let Some(font) = font else {
+            // Extremely unlikely: fall back to a guess.
+            return CellMetrics {
+                width: (size * 0.6).round(),
+                height: (size * 1.25).ceil(),
+                baseline: (size * 0.95).round(),
+                underline_offset: (size * 0.1).round(),
+                stroke: (size / 14.0).round().max(1.0),
+                strikeout_offset: (size * 0.3).round(),
+            };
+        };
+
+        let swash = font.as_swash();
+        let m = swash.metrics(&[]);
+        let scale = size / m.units_per_em as f32;
+        let ascent = m.ascent * scale;
+        let descent = m.descent.abs() * scale;
+        let leading = m.leading * scale;
+
+        let glyph_id = swash.charmap().map('M');
+        let advance = swash.glyph_metrics(&[]).scale(size).advance_width(glyph_id);
+        let width = if advance > 0.0 { advance } else { size * 0.6 };
+
+        let height = (ascent + descent + leading).ceil().max(1.0);
+        let baseline = (ascent + leading / 2.0).round();
+        let stroke = (m.stroke_size * scale).round().max(1.0);
+        let underline_offset = (-m.underline_offset * scale).round().max(1.0);
+        let strikeout_offset = if m.strikeout_offset > 0.0 {
+            (m.strikeout_offset * scale).round()
+        } else {
+            (m.x_height * scale / 2.0).round()
+        };
+
+        CellMetrics {
+            width: width.round().max(1.0),
+            height,
+            baseline,
+            underline_offset: underline_offset.min(height - baseline - stroke).max(0.0),
+            stroke,
+            strikeout_offset,
+        }
+    }
+
+    /// Shape the text of a single cell (a base char plus any combining characters).
+    pub fn shape(&mut self, c: char, zerowidth: Option<&[char]>, style: FontStyle) -> &[ShapedGlyph] {
+        match zerowidth {
+            None | Some([]) => {
+                if !self.char_cache.contains_key(&(c, style)) {
+                    let glyphs =
+                        self.shape_uncached(c.encode_utf8(&mut [0; 4]), style, is_emoji(c, &[]));
+                    self.char_cache.insert((c, style), glyphs);
+                }
+                &self.char_cache[&(c, style)]
+            },
+            Some(zw) => {
+                let mut text = String::with_capacity(4 * (zw.len() + 1));
+                text.push(c);
+                text.extend(zw);
+                let key = (text, style);
+                if !self.shape_cache.contains_key(&key) {
+                    let glyphs = self.shape_uncached(&key.0, style, is_emoji(c, zw));
+                    self.shape_cache.insert(key.clone(), glyphs);
+                }
+                &self.shape_cache[&key]
+            },
+        }
+    }
+
+    fn shape_uncached(&mut self, text: &str, style: FontStyle, emoji: bool) -> Vec<ShapedGlyph> {
+        let (weight, slant) = match style {
+            FontStyle::Regular => (self.regular_weight, Style::Normal),
+            FontStyle::Bold => (self.bold_weight, Style::Normal),
+            FontStyle::Italic => (self.regular_weight, Style::Italic),
+            FontStyle::BoldItalic => (self.bold_weight, Style::Italic),
+        };
+        // Emoji go straight to the color emoji font; everything else uses the primary
+        // family, with cosmic-text's automatic fallback for missing glyphs.
+        let (family, weight) = match &SHARED.emoji_family {
+            Some(name) if emoji => (name.as_str(), Weight::NORMAL),
+            _ => (self.family.as_str(), weight),
+        };
+        let attrs = Attrs::new().family(Family::Name(family)).weight(weight).style(slant);
+
+        let mut system = system();
+        let mut buffer = Buffer::new(&mut system, Metrics::new(self.size, self.metrics.height));
+        buffer.set_wrap(Wrap::None);
+        buffer.set_text(text, &attrs, Shaping::Advanced, None);
+        buffer.shape_until_scroll(&mut system, false);
+
+        let mut out = Vec::new();
+        for run in buffer.layout_runs() {
+            for glyph in run.glyphs {
+                let physical = glyph.physical((0.0, 0.0), 1.0);
+                out.push(ShapedGlyph { key: physical.cache_key, x: physical.x, y: physical.y });
+            }
+        }
+        out
+    }
+
+    /// Rasterize a glyph to premultiplied RGBA8. Returns `None` for empty glyphs.
+    pub fn rasterize(&mut self, key: CacheKey) -> Option<RasterGlyph> {
+        let image = self.swash.get_image_uncached(&mut system(), key)?;
+        let width = image.placement.width;
+        let height = image.placement.height;
+        if width == 0 || height == 0 {
+            return None;
+        }
+
+        let pixels = (width * height) as usize;
+        let mut data = Vec::with_capacity(pixels * 4);
+        let is_color = match image.content {
+            SwashContent::Mask => {
+                for &a in &image.data[..pixels] {
+                    data.extend_from_slice(&[a, a, a, a]);
+                }
+                false
+            },
+            SwashContent::SubpixelMask => {
+                for px in image.data.as_chunks::<4>().0.iter().take(pixels) {
+                    let a = ((px[0] as u16 + px[1] as u16 + px[2] as u16) / 3) as u8;
+                    data.extend_from_slice(&[a, a, a, a]);
+                }
+                false
+            },
+            SwashContent::Color => {
+                for px in image.data.as_chunks::<4>().0.iter().take(pixels) {
+                    let a = px[3] as u16;
+                    let pm = |c: u8| ((c as u16 * a + 127) / 255) as u8;
+                    data.extend_from_slice(&[pm(px[0]), pm(px[1]), pm(px[2]), px[3]]);
+                }
+                true
+            },
+        };
+
+        Some(RasterGlyph {
+            width,
+            height,
+            left: image.placement.left,
+            top: image.placement.top,
+            is_color,
+            data,
+        })
+    }
+}
+
+const EMOJI_FAMILIES: &[&str] = &["Noto Color Emoji", "Twemoji", "JoyPixels", "Apple Color Emoji"];
+
+/// Whether a cell should be rendered with the color emoji font.
+fn is_emoji(c: char, zerowidth: &[char]) -> bool {
+    zerowidth.contains(&'\u{FE0F}') || matches!(c as u32, 0x1F000..=0x1FAFF)
+}
+
+/// The weights to request for regular and bold text in `family`.
+///
+/// cosmic-text only uses a named family when one of its faces has *exactly* the requested
+/// weight; otherwise every character falls back to some other font. Many fonts don't use the
+/// standard 400/700 (Terminess's "Regular" is 500, for example), so pick the family's real
+/// weights: the face closest to 400 for regular text and closest to 700 for bold.
+fn family_weights(family: &str) -> (Weight, Weight) {
+    let system = system();
+    let weights: Vec<u16> = system
+        .db()
+        .faces()
+        .filter(|f| f.families.iter().any(|(n, _)| n.eq_ignore_ascii_case(family)))
+        .map(|f| f.weight.0)
+        .collect();
+    let closest = |target: u16| {
+        weights.iter().copied().min_by_key(|w| (w.abs_diff(target), *w)).map_or(Weight(target), Weight)
+    };
+    let regular = closest(400);
+    let bold = closest(700);
+    // A family without a real bold face: request a weight that exists rather than losing the family.
+    (regular, if bold.0 > regular.0 { bold } else { regular })
+}
+
+fn resolve_family(family: &str) -> String {
+    if family.is_empty() || !is_installed(&system(), family) {
+        default_family()
+    } else {
+        family.to_owned()
+    }
+}
+
+fn is_installed(system: &FontSystem, name: &str) -> bool {
+    system
+        .db()
+        .faces()
+        .any(|f| f.families.iter().any(|(n, _)| n.eq_ignore_ascii_case(name)))
+}
+
+fn pick_family(system: &FontSystem) -> String {
+    let db = system.db();
+    if let Some(name) = PREFERRED_FAMILIES.iter().find(|n| is_installed(system, n)) {
+        return (*name).to_owned();
+    }
+
+    // Any monospaced face will do.
+    db.faces()
+        .find(|f| f.monospaced)
+        .and_then(|f| f.families.first().map(|(n, _)| n.clone()))
+        .unwrap_or_else(|| "monospace".to_owned())
+}
