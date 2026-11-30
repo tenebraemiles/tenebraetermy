@@ -209,7 +209,7 @@ impl FrameBuilder {
             }
 
             if selection.is_some_and(|s| s.contains_cell(&indexed, cursor.point, cursor.shape)) {
-                bg = colors::SELECTION_BG;
+                bg = palette.selection();
             }
 
             let is_cursor = row == cursor_row && col == cursor_col;

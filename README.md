@@ -49,9 +49,24 @@ Right click opens a menu with **Copy**, **Cut**, **Paste** and **Settings…** (
 use the mouse, like vim or htop). Middle click pastes from the clipboard. **Cut** copies the selection
 and deselects it, since text already printed in a terminal can't be removed.
 
-**Settings** has the font family (installed monospace fonts), the font size, an option to swap
-the middle and right buttons, and the scrollback length (default 10,000 lines, or unlimited). Settings apply to all tabs and are saved in
-`~/.config/tenebraetermy/tenebraetermy.conf`.
+**Settings** (right-click menu) is organized in categories:
+
+- **Appearance** — font family (installed monospace fonts), size in points (matching other Qt/KDE
+  apps), and background opacity (10–100 %, previewed live; only the default background becomes
+  see-through, text and colored backgrounds stay solid)
+- **Theme** — terminal color schemes, previewed live: **Tenebrae** (default), Eclipse, Ember,
+  Abyss, Moss and Daylight (light)
+- **Window** — on startup, remember the last window size (and maximized state) or always start
+  maximized
+- **Mouse** — swap the middle and right buttons
+- **Scrollback** — lines kept in memory (default 10,000) or unlimited
+- **Keyboard Shortcuts** — every application shortcut, with a primary and an alternate key; click
+  one and press the new combination. Shortcuts need Ctrl, Alt or Meta (or a function key) so normal
+  typing keeps reaching the terminal; a combination assigned to a new action is removed from the old
+  one; **Restore Defaults** brings back the built-in set
+
+Settings apply to all tabs and are saved in `~/.config/tenebraetermy/tenebraetermy.conf`. The
+**Defaults** button resets every setting (press OK to apply, Cancel to keep your settings).
 
 ## Search
 
@@ -71,11 +86,15 @@ previous / next match, wrapping around; **Esc** closes the search.
 | `src/session.rs`        | `TerminalSession` QObject: one shell + terminal state per tab  |
 | `src/frame.rs`          | Builds per-frame GPU quads from the terminal grid              |
 | `src/font.rs`, `atlas.rs`, `boxdraw.rs` | Fonts, glyph atlas packing, procedural box drawing |
+| `src/colors.rs`         | Color themes and color resolution                              |
+| `src/shortcuts.rs`      | Configurable shortcut actions and their defaults               |
 | `shaders/`              | GLSL shaders, compiled by `qsb` at build time                  |
 | `assets/`               | App icon (detailed + small-size SVG), `.desktop` entry          |
 | `scripts/install-user.sh` | Per-user install of binary, icons and launcher entry         |
 
 ## Shortcuts
+
+Defaults below; the application shortcuts can be changed in **Settings → Keyboard Shortcuts**.
 
 | Keys                           | Action                          |
 | ------------------------------ | ------------------------------- |

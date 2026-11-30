@@ -17,10 +17,11 @@ use alacritty_terminal::term::{ClipboardType, Term, TermMode, viewport_to_point}
 use cxx_qt::{CxxQtType, Threading};
 use cxx_qt_lib::{QRectF, QString, QStringList};
 
-use crate::colors::Palette;
+use crate::colors::{self, Palette};
 use crate::font::{self, DEFAULT_FONT_SIZE};
 use crate::frame::FrameBuilder;
 use crate::input::{self, Mods, MouseAction, qt};
+use crate::shortcuts::{Action, Shortcuts};
 use crate::terminal::{TermSize, Terminal, UNLIMITED_HISTORY};
 
 #[cxx_qt::bridge]
@@ -32,6 +33,12 @@ pub mod qobject {
         type QRectF = cxx_qt_lib::QRectF;
         include!("cxx-qt-lib/qstringlist.h");
         type QStringList = cxx_qt_lib::QStringList;
+
+        include!("keys.h");
+        #[cxx_name = "keySequenceText"]
+        fn key_sequence_text(key: i32, modifiers: u32) -> QString;
+        #[cxx_name = "keySequenceDisplay"]
+        fn key_sequence_display(portable: &QString) -> QString;
 
         include!("app.h");
         /// Create the Qt application (desktop style, Vulkan when available), load the QML
@@ -118,6 +125,47 @@ pub mod qobject {
         #[cxx_name = "clearSearch"]
         fn clear_search(self: Pin<&mut TerminalSession>);
 
+        /// Opacity of the default background, from 0 (fully transparent) to 1 (opaque).
+        /// Text and explicitly colored cells stay opaque.
+        /// Replace the shortcut bindings. Entries are `"action-id\tkey sequence"`.
+        #[qinvokable]
+        #[cxx_name = "setShortcuts"]
+        fn set_shortcuts(self: Pin<&mut TerminalSession>, bindings: &QStringList);
+
+        /// Default bindings in the same `"action-id\tkey sequence"` form (primary first).
+        #[qinvokable]
+        #[cxx_name = "defaultShortcuts"]
+        fn default_shortcuts(self: &TerminalSession) -> QStringList;
+
+        /// Portable text for a key press (Qt key code + modifiers), for recording shortcuts.
+        #[qinvokable]
+        #[cxx_name = "keySequenceText"]
+        fn key_sequence_text_for(self: &TerminalSession, key: i32, modifiers: u32) -> QString;
+
+        /// Human-readable form of a stored shortcut.
+        #[qinvokable]
+        #[cxx_name = "keySequenceDisplay"]
+        fn key_sequence_display_for(self: &TerminalSession, portable: &QString) -> QString;
+
+        /// Switch the color theme (unknown ids fall back to the default theme).
+        #[qinvokable]
+        #[cxx_name = "setTheme"]
+        fn set_theme(self: Pin<&mut TerminalSession>, id: &QString);
+
+        /// Built-in themes as `"id\tName"` entries; the first is the default.
+        #[qinvokable]
+        fn themes(self: &TerminalSession) -> QStringList;
+
+        /// A theme's colors for previews, as "#rrggbb": background, foreground, cursor, selection,
+        /// then the 16 ANSI colors.
+        #[qinvokable]
+        #[cxx_name = "themeColors"]
+        fn theme_colors(self: &TerminalSession, id: &QString) -> QStringList;
+
+        #[qinvokable]
+        #[cxx_name = "setBackgroundOpacity"]
+        fn set_background_opacity(self: Pin<&mut TerminalSession>, opacity: f64);
+
         /// Installed monospaced font families.
         #[qinvokable]
         #[cxx_name = "monospaceFamilies"]
@@ -129,13 +177,26 @@ pub mod qobject {
 
         // The methods below are plain C++ methods used by TerminalView.
 
-        /// Viewport size in device pixels, plus the device pixel ratio.
-        fn resize(self: Pin<&mut TerminalSession>, width: f64, height: f64, dpr: f64);
+        /// Viewport size in device pixels, the device pixel ratio, and the screen's logical DPI
+        /// (used to convert font sizes from points to pixels, exactly as Qt does).
+        fn resize(
+            self: Pin<&mut TerminalSession>,
+            width: f64,
+            height: f64,
+            dpr: f64,
+            logical_dpi: f64,
+        );
 
         /// Returns a `KeyAction` code.
+        /// `sequence` is the key press as a Qt portable-text key sequence, used to match shortcuts.
         #[cxx_name = "keyPress"]
-        fn key_press(self: Pin<&mut TerminalSession>, key: i32, modifiers: u32, text: &QString)
-        -> i32;
+        fn key_press(
+            self: Pin<&mut TerminalSession>,
+            key: i32,
+            modifiers: u32,
+            text: &QString,
+            sequence: &QString,
+        ) -> i32;
 
         /// Text committed by an input method.
         #[cxx_name = "commitText"]
@@ -189,7 +250,7 @@ pub mod qobject {
         #[cxx_name = "frameUploadData"]
         fn frame_upload_data(self: &TerminalSession) -> &[u8];
 
-        /// Background color as 0xRRGGBB.
+        /// Background color as 0xAARRGGBB (straight alpha = background opacity).
         #[cxx_name = "frameClearColor"]
         fn frame_clear_color(self: &TerminalSession) -> u32;
     }
@@ -268,6 +329,7 @@ pub struct SessionRust {
     terminal: Option<Terminal>,
     frame: Option<FrameBuilder>,
     palette: Palette,
+    theme_id: &'static str,
     focused: bool,
     exited: bool,
     dpr: f64,
@@ -275,6 +337,8 @@ pub struct SessionRust {
     /// Font size from settings; per-tab zoom (Ctrl+=/-) changes `font_pt`, Ctrl+0 returns here.
     base_pt: f32,
     font_pt: f32,
+    /// Pixels per point at device pixel ratio 1: the screen's logical DPI / 72.
+    px_per_pt: f32,
     font_family: String,
     /// When set, the middle button opens the menu and the right button pastes.
     swap_mouse_buttons: bool,
@@ -283,6 +347,8 @@ pub struct SessionRust {
     /// Active search, and the current ("focused") match.
     search: Option<RegexSearch>,
     search_focus: Option<FocusedMatch>,
+    background_opacity: f32,
+    shortcuts: Shortcuts,
     mouse: Mouse,
 }
 
@@ -298,17 +364,21 @@ impl Default for SessionRust {
             terminal: None,
             frame: None,
             palette: Palette::default(),
+            theme_id: colors::DEFAULT_THEME,
             focused: false,
             exited: false,
             dpr: 1.0,
             size_px: (0.0, 0.0),
             base_pt: DEFAULT_FONT_SIZE,
             font_pt: DEFAULT_FONT_SIZE,
+            px_per_pt: 96.0 / 72.0,
             font_family: String::new(),
             swap_mouse_buttons: false,
             history_lines: 10_000,
             search: None,
             search_focus: None,
+            background_opacity: 1.0,
+            shortcuts: Shortcuts::default(),
             mouse: Mouse::default(),
         }
     }
@@ -343,6 +413,12 @@ impl cxx_qt::Initialize for TerminalSession {
 }
 
 impl SessionRust {
+    /// Font size in device pixels. Sizes are in points, like everywhere else in Qt/KDE, so the
+    /// terminal matches the settings preview and other applications at the same size.
+    fn font_px(&self) -> f32 {
+        self.font_pt * self.px_per_pt * self.dpr as f32
+    }
+
     fn padding(&self) -> f32 {
         (PADDING * self.dpr).round() as f32
     }
@@ -450,18 +526,21 @@ impl qobject::TerminalSession {
         }
     }
 
-    fn resize(mut self: Pin<&mut Self>, width: f64, height: f64, dpr: f64) {
+    fn resize(mut self: Pin<&mut Self>, width: f64, height: f64, dpr: f64, logical_dpi: f64) {
         if width < 1.0 || height < 1.0 {
             return;
         }
-        let dpr_changed = (dpr - self.dpr).abs() > f64::EPSILON;
+        let px_per_pt = if logical_dpi > 0.0 { (logical_dpi / 72.0) as f32 } else { 96.0 / 72.0 };
+        let scale_changed = (dpr - self.dpr).abs() > f64::EPSILON
+            || (px_per_pt - self.px_per_pt).abs() > f32::EPSILON;
         {
             let mut this = self.as_mut().rust_mut();
             this.size_px = (width, height);
             this.dpr = dpr;
-            let font_px = this.font_pt * dpr as f32;
+            this.px_per_pt = px_per_pt;
+            let font_px = this.font_px();
             match &mut this.frame {
-                Some(frame) if dpr_changed => frame.set_font_size(font_px),
+                Some(frame) if scale_changed => frame.set_font_size(font_px),
                 Some(_) => {},
                 None => this.frame = Some(FrameBuilder::new(&this.font_family, font_px)),
             }
@@ -530,7 +609,7 @@ impl qobject::TerminalSession {
         {
             let mut this = self.as_mut().rust_mut();
             this.font_pt = pt.clamp(5.0, 72.0);
-            let px = this.font_pt * this.dpr as f32;
+            let px = this.font_px();
             if let Some(frame) = &mut this.frame {
                 frame.set_font_size(px);
             }
@@ -636,6 +715,37 @@ impl qobject::TerminalSession {
         self.redraw_requested();
     }
 
+    fn set_background_opacity(mut self: Pin<&mut Self>, opacity: f64) {
+        let opacity = if opacity.is_finite() { opacity.clamp(0.0, 1.0) as f32 } else { 1.0 };
+        if (opacity - self.background_opacity).abs() > f32::EPSILON {
+            self.as_mut().rust_mut().background_opacity = opacity;
+            self.redraw_requested();
+        }
+    }
+
+    fn set_theme(mut self: Pin<&mut Self>, id: &QString) {
+        let theme = colors::theme(&id.to_string());
+        if theme.id != self.theme_id {
+            let mut this = self.as_mut().rust_mut();
+            this.theme_id = theme.id;
+            this.palette = Palette::new(theme);
+            self.redraw_requested();
+        }
+    }
+
+    fn themes(&self) -> QStringList {
+        colors::THEMES.iter().map(|t| QString::from(&format!("{}\t{}", t.id, t.name))).collect()
+    }
+
+    fn theme_colors(&self, id: &QString) -> QStringList {
+        let theme = colors::theme(&id.to_string());
+        [theme.background, theme.foreground, theme.cursor, theme.selection]
+            .iter()
+            .chain(theme.ansi.iter())
+            .map(|c| QString::from(&format!("#{c:06x}")))
+            .collect()
+    }
+
     fn has_selection(&self) -> bool {
         self.terminal
             .as_ref()
@@ -661,7 +771,7 @@ impl qobject::TerminalSession {
             this.font_family = family.to_string();
             this.base_pt = (size as f32).clamp(5.0, 72.0);
             this.font_pt = this.base_pt;
-            let px = this.font_pt * this.dpr as f32;
+            let px = this.font_px();
             let family = this.font_family.clone();
             if let Some(frame) = &mut this.frame {
                 frame.set_font(&family, px);
@@ -678,57 +788,23 @@ impl qobject::TerminalSession {
         QString::from(&font::default_family())
     }
 
-    fn key_press(mut self: Pin<&mut Self>, key: i32, modifiers: u32, text: &QString) -> i32 {
-        let mods = Mods(modifiers);
-        let (ctrl, shift) = (mods.ctrl(), mods.shift());
-        let is = |c: char| key == c as i32;
-
-        // Application shortcuts.
-        let action = match key {
-            _ if ctrl && shift && is('T') => KeyAction::NewTab,
-            _ if ctrl && shift && is('W') => KeyAction::CloseTab,
-            qt::KEY_PAGE_DOWN if ctrl && !shift => KeyAction::NextTab,
-            qt::KEY_TAB if ctrl && !shift => KeyAction::NextTab,
-            qt::KEY_PAGE_UP if ctrl && !shift => KeyAction::PreviousTab,
-            qt::KEY_BACKTAB if ctrl => KeyAction::PreviousTab,
-            _ if ctrl && shift && is('F') => KeyAction::Find,
-            _ if ctrl && shift && is('C') => {
-                self.as_mut().copy();
-                KeyAction::Handled
-            },
-            _ if ctrl && shift && is('V') => {
-                self.as_mut().paste();
-                KeyAction::Handled
-            },
-            qt::KEY_INSERT if shift && !ctrl => {
-                self.as_mut().paste();
-                KeyAction::Handled
-            },
-            _ if ctrl && (is('=') || is('+')) => {
-                let pt = self.font_pt + 1.0;
-                self.as_mut().set_font_size(pt);
-                KeyAction::Handled
-            },
-            _ if ctrl && !shift && is('-') => {
-                let pt = self.font_pt - 1.0;
-                self.as_mut().set_font_size(pt);
-                KeyAction::Handled
-            },
-            _ if ctrl && !shift && is('0') => {
-                let pt = self.base_pt;
-                self.as_mut().set_font_size(pt);
-                KeyAction::Handled
-            },
-            qt::KEY_PAGE_UP if shift && !ctrl => self.as_mut().scroll_and_redraw(Scroll::PageUp),
-            qt::KEY_PAGE_DOWN if shift && !ctrl => self.as_mut().scroll_and_redraw(Scroll::PageDown),
-            qt::KEY_HOME if shift && !ctrl => self.as_mut().scroll_and_redraw(Scroll::Top),
-            qt::KEY_END if shift && !ctrl => self.as_mut().scroll_and_redraw(Scroll::Bottom),
-            _ => {
+    fn key_press(
+        mut self: Pin<&mut Self>,
+        key: i32,
+        modifiers: u32,
+        text: &QString,
+        sequence: &QString,
+    ) -> i32 {
+        // Application shortcuts (configurable in Settings) take precedence over the terminal.
+        let action = match self.shortcuts.lookup(&sequence.to_string()) {
+            Some(shortcut) => self.as_mut().run_shortcut(shortcut),
+            None => {
                 let Some(terminal) = &self.terminal else {
                     return KeyAction::Ignored as i32;
                 };
                 let mode = *terminal.term.lock().mode();
-                let Some(bytes) = input::encode_key(key, mods, &text.to_string(), mode) else {
+                let Some(bytes) = input::encode_key(key, Mods(modifiers), &text.to_string(), mode)
+                else {
                     return KeyAction::Ignored as i32;
                 };
                 {
@@ -743,6 +819,56 @@ impl qobject::TerminalSession {
         // Typing jumps back to the live output; keep the scroll bar in sync.
         self.as_mut().update_scroll_state();
         action as i32
+    }
+
+    /// Perform a shortcut action. Tab and search actions are handled by the UI (returned codes).
+    fn run_shortcut(mut self: Pin<&mut Self>, action: Action) -> KeyAction {
+        match action {
+            Action::NewTab => return KeyAction::NewTab,
+            Action::CloseTab => return KeyAction::CloseTab,
+            Action::NextTab => return KeyAction::NextTab,
+            Action::PreviousTab => return KeyAction::PreviousTab,
+            Action::Find => return KeyAction::Find,
+            Action::Copy => self.as_mut().copy(),
+            Action::Paste => self.as_mut().paste(),
+            Action::ZoomIn => {
+                let pt = self.font_pt + 1.0;
+                self.as_mut().set_font_size(pt);
+            },
+            Action::ZoomOut => {
+                let pt = self.font_pt - 1.0;
+                self.as_mut().set_font_size(pt);
+            },
+            Action::ZoomReset => {
+                let pt = self.base_pt;
+                self.as_mut().set_font_size(pt);
+            },
+            Action::ScrollPageUp => return self.as_mut().scroll_and_redraw(Scroll::PageUp),
+            Action::ScrollPageDown => return self.as_mut().scroll_and_redraw(Scroll::PageDown),
+            Action::ScrollTop => return self.as_mut().scroll_and_redraw(Scroll::Top),
+            Action::ScrollBottom => return self.as_mut().scroll_and_redraw(Scroll::Bottom),
+        }
+        KeyAction::Handled
+    }
+
+    fn set_shortcuts(mut self: Pin<&mut Self>, bindings: &QStringList) {
+        let entries: Vec<String> = bindings.iter().map(|b| b.to_string()).collect();
+        let shortcuts = Shortcuts::from_bindings(
+            entries.iter().filter_map(|entry| entry.split_once('\t')),
+        );
+        self.as_mut().rust_mut().shortcuts = shortcuts;
+    }
+
+    fn default_shortcuts(&self) -> QStringList {
+        Shortcuts::default_entries().iter().map(QString::from).collect()
+    }
+
+    fn key_sequence_text_for(&self, key: i32, modifiers: u32) -> QString {
+        qobject::key_sequence_text(key, modifiers)
+    }
+
+    fn key_sequence_display_for(&self, portable: &QString) -> QString {
+        qobject::key_sequence_display(portable)
     }
 
     fn scroll_and_redraw(self: Pin<&mut Self>, scroll: Scroll) -> KeyAction {
@@ -983,7 +1109,8 @@ impl qobject::TerminalSession {
 
     fn frame_clear_color(&self) -> u32 {
         let c = self.frame.as_ref().map_or(crate::colors::BACKGROUND, |f| f.clear_color);
-        (c.r as u32) << 16 | (c.g as u32) << 8 | c.b as u32
+        let alpha = (self.background_opacity * 255.0).round() as u32;
+        alpha << 24 | (c.r as u32) << 16 | (c.g as u32) << 8 | c.b as u32
     }
 }
 

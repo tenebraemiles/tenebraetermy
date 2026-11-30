@@ -14,6 +14,7 @@ mod font;
 mod frame;
 mod input;
 mod session;
+mod shortcuts;
 mod terminal;
 
 fn main() {

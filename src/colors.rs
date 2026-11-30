@@ -1,4 +1,4 @@
-//! Default color palette and color resolution for terminal cells.
+//! Color themes and color resolution for terminal cells.
 
 use alacritty_terminal::term::color::{COUNT, Colors};
 use alacritty_terminal::vte::ansi::{Color, NamedColor, Rgb};
@@ -7,43 +7,142 @@ const fn rgb(hex: u32) -> Rgb {
     Rgb { r: (hex >> 16) as u8, g: (hex >> 8) as u8, b: hex as u8 }
 }
 
-/// Base 16 ANSI colors (dark theme).
-const ANSI: [Rgb; 16] = [
-    rgb(0x1d1f28), // black
-    rgb(0xf37f97), // red
-    rgb(0x5adecd), // green
-    rgb(0xf2a272), // yellow
-    rgb(0x8897f4), // blue
-    rgb(0xc574dd), // magenta
-    rgb(0x79e6f3), // cyan
-    rgb(0xbdbdc5), // white
-    rgb(0x414458), // bright black
-    rgb(0xff4971), // bright red
-    rgb(0x18e3c8), // bright green
-    rgb(0xff8037), // bright yellow
-    rgb(0x556fff), // bright blue
-    rgb(0xb043d1), // bright magenta
-    rgb(0x3fdcee), // bright cyan
-    rgb(0xfdfdfd), // bright white
+/// A terminal color theme. Colors are 0xRRGGBB.
+pub struct Theme {
+    /// Stable id stored in the settings.
+    pub id: &'static str,
+    pub name: &'static str,
+    pub background: u32,
+    pub foreground: u32,
+    /// Used for bold text in the default color.
+    pub bright_foreground: u32,
+    pub cursor: u32,
+    pub selection: u32,
+    /// Black, red, green, yellow, blue, magenta, cyan, white, then their bright variants.
+    pub ansi: [u32; 16],
+}
+
+pub const DEFAULT_THEME: &str = "tenebrae";
+
+/// Built-in themes (all original). The first one is the default.
+pub const THEMES: &[Theme] = &[
+    // Deep night blue-black with periwinkle, cyan and magenta accents.
+    Theme {
+        id: "tenebrae",
+        name: "Tenebrae",
+        background: 0x111218,
+        foreground: 0xdcdce4,
+        bright_foreground: 0xffffff,
+        cursor: 0xe8e8f0,
+        selection: 0x3a3d55,
+        ansi: [
+            0x1d1f28, 0xf37f97, 0x5adecd, 0xf2a272, 0x8897f4, 0xc574dd, 0x79e6f3, 0xbdbdc5,
+            0x414458, 0xff4971, 0x18e3c8, 0xff8037, 0x556fff, 0xb043d1, 0x3fdcee, 0xfdfdfd,
+        ],
+    },
+    // Near-black with violet and corona-glow accents, like the application icon.
+    Theme {
+        id: "eclipse",
+        name: "Eclipse",
+        background: 0x0b0a12,
+        foreground: 0xd6d2f0,
+        bright_foreground: 0xf6f3ff,
+        cursor: 0xc574dd,
+        selection: 0x2e2547,
+        ansi: [
+            0x1a1726, 0xff5d8f, 0x7ee0b5, 0xf5c66a, 0x7c8cff, 0xc574dd, 0x6fdcf0, 0xc9c4e0,
+            0x3b3552, 0xff86ab, 0xa2f0cf, 0xffdb8f, 0xa3aeff, 0xdc9bf0, 0x9ff0ff, 0xf4f1ff,
+        ],
+    },
+    // Warm charcoal with firelight oranges.
+    Theme {
+        id: "ember",
+        name: "Ember",
+        background: 0x17120f,
+        foreground: 0xe8d8c8,
+        bright_foreground: 0xfff4e8,
+        cursor: 0xff9f43,
+        selection: 0x3d2b20,
+        ansi: [
+            0x2a211c, 0xe5534b, 0x9fc26b, 0xe8a33d, 0x6f9fd8, 0xc77dbb, 0x5fb3a8, 0xcbb8a6,
+            0x4a3b32, 0xff7a6b, 0xbde08a, 0xffc266, 0x93bcf0, 0xe0a0d6, 0x84d3c8, 0xf6ebe0,
+        ],
+    },
+    // Deep ocean teal-blue.
+    Theme {
+        id: "abyss",
+        name: "Abyss",
+        background: 0x08141c,
+        foreground: 0xcfe3ea,
+        bright_foreground: 0xf2fbfe,
+        cursor: 0x4fd6be,
+        selection: 0x173445,
+        ansi: [
+            0x0f2430, 0xef6f6c, 0x5cd6a0, 0xe9c46a, 0x4d9de0, 0xb38bd9, 0x3fc1c9, 0xb8ccd4,
+            0x2a4656, 0xff9693, 0x84f0c0, 0xffdc8a, 0x7dbaf0, 0xd0aef0, 0x6fe0e6, 0xeef7fa,
+        ],
+    },
+    // Muted forest greens and earth tones.
+    Theme {
+        id: "moss",
+        name: "Moss",
+        background: 0x161a14,
+        foreground: 0xd5dcc8,
+        bright_foreground: 0xf4f7ee,
+        cursor: 0xa6c97a,
+        selection: 0x2f3a28,
+        ansi: [
+            0x232a1f, 0xd9665b, 0x96c46b, 0xd6b25e, 0x6b9bc3, 0xb087b8, 0x6fb7a0, 0xb9c0ad,
+            0x3d4736, 0xf28b80, 0xb5e08c, 0xf0cd7d, 0x8fb8de, 0xcda6d6, 0x91d4bd, 0xeef2e6,
+        ],
+    },
+    // Light theme for bright rooms.
+    Theme {
+        id: "daylight",
+        name: "Daylight",
+        background: 0xf7f7f2,
+        foreground: 0x2b2d38,
+        bright_foreground: 0x000000,
+        cursor: 0x3b4cc0,
+        selection: 0xcfd6f5,
+        ansi: [
+            0x2b2d38, 0xc0392b, 0x2e8b57, 0xa86f00, 0x2f5fb3, 0x8e44ad, 0x1b8a96, 0xb4b6be,
+            0x6b6e7c, 0xe04a3a, 0x3fa96a, 0xc98a00, 0x4a7ad8, 0xa85cc8, 0x23a4b2, 0x8a8d99,
+        ],
+    },
 ];
 
-pub const FOREGROUND: Rgb = rgb(0xdcdce4);
-pub const BACKGROUND: Rgb = rgb(0x111218);
-pub const CURSOR: Rgb = rgb(0xe8e8f0);
-pub const SELECTION_BG: Rgb = rgb(0x3a3d55);
+/// The theme with this id, or the default one.
+pub fn theme(id: &str) -> &'static Theme {
+    THEMES.iter().find(|t| t.id == id).unwrap_or(&THEMES[0])
+}
+
+/// Background before any theme is applied (the default theme's).
+pub const BACKGROUND: Rgb = rgb(THEMES[0].background);
 /// Search results: every match, and the focused one (the one the arrows move between).
+/// Bright enough with dark text to stand out on light and dark themes alike.
 pub const SEARCH_MATCH_BG: Rgb = rgb(0xe5c07b);
 pub const SEARCH_FOCUS_BG: Rgb = rgb(0xff8037);
 pub const SEARCH_FG: Rgb = rgb(0x111218);
 
+/// All 269 terminal colors for one theme.
 pub struct Palette {
     colors: [Rgb; COUNT],
+    selection: Rgb,
 }
 
 impl Default for Palette {
     fn default() -> Self {
+        Self::new(theme(DEFAULT_THEME))
+    }
+}
+
+impl Palette {
+    pub fn new(theme: &Theme) -> Self {
         let mut colors = [Rgb::default(); COUNT];
-        colors[..16].copy_from_slice(&ANSI);
+        for (slot, &hex) in colors.iter_mut().zip(theme.ansi.iter()) {
+            *slot = rgb(hex);
+        }
 
         // 6x6x6 color cube.
         let level = |v: u8| if v == 0 { 0 } else { v * 40 + 55 };
@@ -62,16 +161,21 @@ impl Default for Palette {
             colors[232 + i as usize] = Rgb { r: v, g: v, b: v };
         }
 
-        colors[NamedColor::Foreground as usize] = FOREGROUND;
-        colors[NamedColor::Background as usize] = BACKGROUND;
-        colors[NamedColor::Cursor as usize] = CURSOR;
-        colors[NamedColor::BrightForeground as usize] = rgb(0xffffff);
-        colors[NamedColor::DimForeground as usize] = dim(FOREGROUND);
+        let foreground = rgb(theme.foreground);
+        colors[NamedColor::Foreground as usize] = foreground;
+        colors[NamedColor::Background as usize] = rgb(theme.background);
+        colors[NamedColor::Cursor as usize] = rgb(theme.cursor);
+        colors[NamedColor::BrightForeground as usize] = rgb(theme.bright_foreground);
+        colors[NamedColor::DimForeground as usize] = dim(foreground);
         for i in 0..8 {
-            colors[NamedColor::DimBlack as usize + i] = dim(ANSI[i]);
+            colors[NamedColor::DimBlack as usize + i] = dim(rgb(theme.ansi[i]));
         }
 
-        Self { colors }
+        Self { colors, selection: rgb(theme.selection) }
+    }
+
+    pub fn selection(&self) -> Rgb {
+        self.selection
     }
 }
 
@@ -111,4 +215,20 @@ impl Palette {
 
 pub fn to_f32(c: Rgb) -> [f32; 4] {
     [c.r as f32 / 255.0, c.g as f32 / 255.0, c.b as f32 / 255.0, 1.0]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn themes_are_consistent() {
+        assert_eq!(THEMES[0].id, DEFAULT_THEME, "the default theme must come first");
+        for (i, theme) in THEMES.iter().enumerate() {
+            assert!(THEMES[..i].iter().all(|t| t.id != theme.id), "duplicate theme id {}", theme.id);
+            assert_eq!(super::theme(theme.id).id, theme.id);
+            assert_ne!(theme.foreground, theme.background, "{}: unreadable text", theme.id);
+        }
+        assert_eq!(super::theme("no-such-theme").id, DEFAULT_THEME);
+    }
 }

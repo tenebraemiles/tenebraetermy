@@ -4,6 +4,7 @@
 #include <QtCore/QDir>
 #include <QtCore/QFileInfo>
 #include <QtCore/QLibraryInfo>
+#include <QtCore/QStandardPaths>
 #include <QtCore/QUrl>
 #include <QtCore/QtGlobal>
 #include <QtGui/QIcon>
@@ -90,12 +91,18 @@ inline int runApplication()
     QApplication::setApplicationName(QStringLiteral("tenebraetermy"));
     QApplication::setApplicationDisplayName(QStringLiteral("Tenebraetermy"));
     // Matches assets/tenebraetermy.desktop: on Wayland this is the app id the taskbar uses to find
-    // the launcher entry (and its icon).
-    QApplication::setDesktopFileName(QStringLiteral("tenebraetermy"));
+    // the launcher entry (and its icon). Only claim it when the entry is installed
+    // (scripts/install-user.sh): Qt registers the id with the desktop portal, which rejects ids
+    // without a .desktop file. Without it, Wayland still uses the executable name, the same id.
+    const QString desktopFile = QStringLiteral("tenebraetermy.desktop");
+    if (!QStandardPaths::locate(QStandardPaths::ApplicationsLocation, desktopFile).isEmpty())
+        QApplication::setDesktopFileName(QStringLiteral("tenebraetermy"));
     QApplication::setWindowIcon(appIcon());
 
     applyDesktopStyle();
     preferVulkan();
+    // Give windows an alpha channel so the terminal background can be translucent.
+    QQuickWindow::setDefaultAlphaBuffer(true);
 
     QQmlApplicationEngine engine;
     engine.load(QUrl(QStringLiteral("qrc:/qt/qml/com/tenebrae/term/qml/main.qml")));

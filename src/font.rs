@@ -25,8 +25,8 @@ const PREFERRED_FAMILIES: &[&str] = &[
     "Ubuntu Mono",
 ];
 
-/// Font size in points (logical pixels) before DPI scaling.
-pub const DEFAULT_FONT_SIZE: f32 = 13.0;
+/// Default font size in points (KDE's standard monospace size).
+pub const DEFAULT_FONT_SIZE: f32 = 10.0;
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 pub enum FontStyle {

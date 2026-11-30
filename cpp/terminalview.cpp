@@ -2,7 +2,9 @@
 
 #include <QtCore/QFile>
 #include <QtGui/QKeyEvent>
+#include <QtGui/QKeySequence>
 #include <QtGui/QMatrix4x4>
+#include <QtGui/QScreen>
 #include <QtQuick/QQuickWindow>
 #include <rhi/qrhi.h>
 
@@ -126,8 +128,13 @@ public:
         auto data = session->frameUploadData();
         m_uploadData.assign(data.begin(), data.end());
 
+        // The render target holds premultiplied alpha (see the fragment shader), so the clear
+        // color must be premultiplied too.
         const quint32 c = session->frameClearColor();
-        m_clearColor = QColor((c >> 16) & 0xff, (c >> 8) & 0xff, c & 0xff);
+        const float alpha = float((c >> 24) & 0xff) / 255.0f;
+        m_clearColor = QColor::fromRgbF(float((c >> 16) & 0xff) / 255.0f * alpha,
+                                        float((c >> 8) & 0xff) / 255.0f * alpha,
+                                        float(c & 0xff) / 255.0f * alpha, alpha);
     }
 
     void render(QRhiCommandBuffer *cb) override
@@ -219,6 +226,8 @@ TerminalView::TerminalView(QQuickItem *parent)
     setFlag(ItemAcceptsInputMethod, true);
     setAcceptedMouseButtons(Qt::AllButtons);
     setAcceptHoverEvents(true);
+    // Blend the rendered texture (premultiplied alpha) so a translucent background shows through.
+    setAlphaBlending(true);
     setCursor(Qt::IBeamCursor);
     connect(m_session, &TerminalSession::redrawRequested, this, &QQuickItem::update);
 }
@@ -236,7 +245,9 @@ qreal TerminalView::devicePixelRatio() const
 void TerminalView::updateSessionSize()
 {
     const qreal dpr = devicePixelRatio();
-    m_session->resize(qRound(width() * dpr), qRound(height() * dpr), dpr);
+    // The same logical DPI Qt uses to turn point sizes into pixels for its own text.
+    const qreal dpi = window() && window()->screen() ? window()->screen()->logicalDotsPerInchY() : 96.0;
+    m_session->resize(qRound(width() * dpr), qRound(height() * dpr), dpr, dpi);
 }
 
 bool TerminalView::event(QEvent *event)
@@ -251,7 +262,9 @@ bool TerminalView::event(QEvent *event)
 
 void TerminalView::keyPressEvent(QKeyEvent *event)
 {
-    switch (m_session->keyPress(event->key(), modifiers(event->modifiers()), event->text())) {
+    // The key press as a portable key sequence ("Ctrl+Shift+T"), matched against the shortcuts.
+    const QString sequence = QKeySequence(event->keyCombination()).toString(QKeySequence::PortableText);
+    switch (m_session->keyPress(event->key(), modifiers(event->modifiers()), event->text(), sequence)) {
     case NewTab:
         Q_EMIT newTabRequested();
         break;
