@@ -3,6 +3,8 @@ name = "tenebraetermy"
 version = "0.1.0"
 edition = "2024"
 description = "GPU-accelerated terminal emulator"
+license = "GPL-3.0-or-later"
+repository = "https://github.com/tenebraemiles/tenebraetermy"
 
 [dependencies]
 alacritty_terminal = "0.26"
