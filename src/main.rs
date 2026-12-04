@@ -16,6 +16,7 @@ mod input;
 mod session;
 mod shortcuts;
 mod terminal;
+mod themes;
 
 fn main() {
     env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("warn")).init();

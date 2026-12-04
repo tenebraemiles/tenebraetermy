@@ -45,25 +45,51 @@ Rendering uses Vulkan when it works on the machine. To force a backend, set `QSG
 
 ## Mouse and settings
 
-Right click opens a menu with **Copy**, **Cut**, **Paste** and **Settings…** (hold Shift in apps that
-use the mouse, like vim or htop). Middle click pastes from the clipboard. **Cut** copies the selection
-and deselects it, since text already printed in a terminal can't be removed.
+Right click opens a menu with **Copy**, **Paste**, **Split** and **Close Pane**, **Find…** and
+**Settings…** (hold Shift in apps that use the mouse, like vim or htop). Middle click pastes from
+the clipboard.
 
-**Settings** (right-click menu) is organized in categories:
+## Split panes
 
-- **Appearance** — font family (installed monospace fonts), size in points (matching other Qt/KDE
-  apps), and background opacity (10–100 %, previewed live; only the default background becomes
-  see-through, text and colored backgrounds stay solid)
+Each tab can hold several terminals: split the focused pane **left / right** (Ctrl+Shift+E) or
+**top / bottom** (Ctrl+Shift+O), as often as you like; drag the dividers to resize. **Alt+arrow
+keys** move the focus to the pane in that direction, and **Ctrl+Shift+X** closes the focused pane
+(its neighbor takes the space; closing the last pane closes the tab). A pane also closes when its
+shell exits. New panes start in the focused pane's folder, like new tabs.
+
+**Settings** (right-click menu) opens its own window, organized in categories. The options are the
+ones most widely shared by popular terminals (Konsole, GNOME Terminal, Alacritty, Kitty, WezTerm,
+Windows Terminal, iTerm2, foot, Ghostty):
+
+- **General** — command to run instead of the login shell; starting folder (where Tenebraetermy was
+  started, home, or a chosen folder); new tabs in the current tab's folder; ask before closing a
+  tab or the window while a program is running
+- **Appearance** — a live preview drawn by the terminal's own renderer (so it looks exactly like
+  the terminal), font family (installed monospace fonts), size in points (matching other Qt/KDE
+  apps), line spacing, padding, bold text in bright colors, and background opacity (10–100 %,
+  previewed live; only the default background becomes see-through)
+- **Cursor** — block, I-beam or underline; blinking (programs like vim can still change it)
 - **Theme** — terminal color schemes, previewed live: **Tenebrae** (default), Eclipse, Ember,
-  Abyss, Moss and Daylight (light)
-- **Window** — on startup, remember the last window size (and maximized state) or always start
-  maximized
-- **Mouse** — swap the middle and right buttons
-- **Scrollback** — lines kept in memory (default 10,000) or unlimited
+  Abyss, Moss and Daylight (light). **New**, **Copy**, **Edit**, rename and **Delete** your own
+  themes; built-in themes can be edited too (**Restore Original** undoes that). The theme editor
+  has every color (background, text, bold text, cursor, selection and the 16 terminal colors) with
+  your desktop's color picker or a `#rrggbb` field, a sample terminal, and live preview. Your
+  themes are saved one per file in `~/.config/tenebraetermy/themes/` (readable JSON, e.g.
+  `my-theme.json`, named after the theme), so they're easy to back up, share or edit by hand —
+  theme files dropped into that folder appear in Settings. Edits to built-in themes are kept in
+  the configuration file
+- **Window & Tabs** — on startup, remember the last window size (and maximized state), always start
+  maximized, or open at a size in columns × rows (e.g. 80 × 24); tab bar always shown or only with
+  several tabs
+- **Mouse & Clipboard** — swap the middle and right buttons, copy on select, ask before pasting
+  several lines, hide the pointer while typing, mouse wheel speed, word separators for double-click
+- **Scrollback** — lines kept in memory (default 10,000) or unlimited; jump to the bottom on new output
+- **Bell** — system bell sound (your desktop's bell), flash, both, or nothing; mark the tab and ask
+  for attention when a bell rings in the background
 - **Keyboard Shortcuts** — every application shortcut, with a primary and an alternate key; click
   one and press the new combination. Shortcuts need Ctrl, Alt or Meta (or a function key) so normal
   typing keeps reaching the terminal; a combination assigned to a new action is removed from the old
-  one; **Restore Defaults** brings back the built-in set
+  one; **Restore Default Shortcuts** brings back the built-in set
 
 Settings apply to all tabs and are saved in `~/.config/tenebraetermy/tenebraetermy.conf`. The
 **Defaults** button resets every setting (press OK to apply, Cancel to keep your settings).
@@ -107,7 +133,10 @@ Defaults below; the application shortcuts can be changed in **Settings → Keybo
 | Ctrl+Shift+C / Ctrl+Shift+V    | Copy / paste clipboard          |
 | Shift+Insert                   | Paste clipboard                 |
 | Select with mouse              | Copy to primary selection       |
-| Right click                    | Context menu (copy, cut, paste, settings) |
+| Ctrl+Shift+E / Ctrl+Shift+O    | Split pane left/right / top/bottom |
+| Ctrl+Shift+X                   | Close pane                      |
+| Alt+Left/Right/Up/Down         | Focus the pane in that direction |
+| Right click                    | Context menu (copy, paste, split, find, settings) |
 | Middle click                   | Paste clipboard                 |
 | Double / triple click          | Select word / line              |
 | Ctrl+drag                      | Block selection                 |

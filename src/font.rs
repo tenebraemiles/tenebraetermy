@@ -48,11 +48,20 @@ impl FontStyle {
 }
 
 /// A shaped glyph, positioned relative to the cell origin's baseline.
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 pub struct ShapedGlyph {
-    pub key: CacheKey,
-    pub x: i32,
-    pub y: i32,
+    /// The glyph as laid out relative to the cell's origin on the baseline. Its exact on-screen
+    /// position (and so the sub-pixel variant to rasterize) is resolved when drawing.
+    pub glyph: cosmic_text::LayoutGlyph,
+}
+
+impl ShapedGlyph {
+    /// Rasterization key and whole-pixel position for this glyph with the cell's baseline origin
+    /// at (`x`, `y`): the fractional part of `x` selects a sub-pixel-shifted rasterization.
+    pub fn place(&self, x: f32, y: f32) -> (CacheKey, i32, i32) {
+        let physical = self.glyph.physical((x, y), 1.0);
+        (physical.cache_key, physical.x, physical.y)
+    }
 }
 
 /// A rasterized glyph bitmap in RGBA8 (premultiplied).
@@ -93,6 +102,24 @@ static SHARED: LazyLock<SharedFonts> = LazyLock::new(|| {
     log::info!("using font family: {family} (emoji: {emoji_family:?})");
     SharedFonts { system: Mutex::new(system), family, emoji_family }
 });
+
+/// Font metrics from the GUI toolkit for a font at a pixel size.
+#[derive(Clone, Copy, Debug)]
+pub struct ReferenceMetrics {
+    pub advance: f32,
+    pub ascent: f32,
+    pub descent: f32,
+    pub leading: f32,
+}
+
+type ReferenceMetricsFn = fn(&str, f32) -> Option<ReferenceMetrics>;
+static REFERENCE_METRICS: std::sync::OnceLock<ReferenceMetricsFn> = std::sync::OnceLock::new();
+
+/// Use the GUI toolkit's metrics (when available) for cell width, baseline and line height, so the
+/// terminal's text is sized and spaced exactly like the same font elsewhere on the desktop.
+pub fn set_reference_metrics(provider: ReferenceMetricsFn) {
+    let _ = REFERENCE_METRICS.set(provider);
+}
 
 /// Load the system font database ahead of time (e.g. on a background thread at startup).
 pub fn preload() {
@@ -136,6 +163,8 @@ pub fn monospace_families() -> Vec<String> {
 pub struct Fonts {
     swash: SwashCache,
     family: String,
+    /// Extra space between lines, in device pixels (setting "line spacing").
+    line_spacing: f32,
     /// Actual weights of the family's regular and bold faces (see `family_weights`).
     regular_weight: Weight,
     bold_weight: Weight,
@@ -151,6 +180,7 @@ impl Fonts {
         let mut fonts = Self {
             swash: SwashCache::new(),
             family: String::new(),
+            line_spacing: 0.0,
             regular_weight: Weight::NORMAL,
             bold_weight: Weight::BOLD,
             size,
@@ -176,6 +206,15 @@ impl Fonts {
         self.set_size(size);
     }
 
+    /// Extra space between lines in device pixels; the text stays vertically centered.
+    pub fn set_line_spacing(&mut self, px: f32) {
+        let px = px.clamp(0.0, 200.0).round();
+        if px != self.line_spacing {
+            self.line_spacing = px;
+            self.metrics = self.compute_metrics();
+        }
+    }
+
     /// Change the pixel size and recompute cell metrics. Invalidates shaping caches.
     pub fn set_size(&mut self, size: f32) {
         self.size = size.clamp(4.0, 200.0);
@@ -186,6 +225,26 @@ impl Fonts {
     }
 
     fn compute_metrics(&mut self) -> CellMetrics {
+        let mut metrics = self.compute_font_metrics();
+        if let Some(reference) = REFERENCE_METRICS.get().and_then(|f| f(&self.family, self.size)) {
+            // The toolkit's own metrics for this font and size; rows stay whole pixels.
+            let leading = reference.leading.max(0.0).round();
+            metrics.width = reference.advance.max(1.0);
+            metrics.height = (reference.ascent + reference.descent + leading).ceil().max(1.0);
+            metrics.baseline = reference.ascent.round() + (leading / 2.0).floor();
+            metrics.underline_offset = metrics
+                .underline_offset
+                .min(metrics.height - metrics.baseline - metrics.stroke)
+                .max(0.0);
+        }
+        // Extra line spacing: taller cells with the text centered in them.
+        let half = (self.line_spacing / 2.0).floor();
+        metrics.height += self.line_spacing;
+        metrics.baseline += half;
+        metrics
+    }
+
+    fn compute_font_metrics(&mut self) -> CellMetrics {
         let size = self.size;
         let query = cosmic_text::fontdb::Query {
             families: &[Family::Name(&self.family)],
@@ -218,8 +277,9 @@ impl Fonts {
         let advance = swash.glyph_metrics(&[]).scale(size).advance_width(glyph_id);
         let width = if advance > 0.0 { advance } else { size * 0.6 };
 
-        let height = (ascent + descent + leading).ceil().max(1.0);
-        let baseline = (ascent + leading / 2.0).round();
+        // Line height as Qt computes it (QFontMetrics::height): ascent and descent each rounded up.
+        let height = (ascent.ceil() + descent.ceil() + leading.round()).max(1.0);
+        let baseline = ascent.ceil() + (leading.round() / 2.0).floor();
         let stroke = (m.stroke_size * scale).round().max(1.0);
         let underline_offset = (-m.underline_offset * scale).round().max(1.0);
         let strikeout_offset = if m.strikeout_offset > 0.0 {
@@ -229,7 +289,9 @@ impl Fonts {
         };
 
         CellMetrics {
-            width: width.round().max(1.0),
+            // The exact advance (not rounded to whole pixels), so lines are as long as Qt's text;
+            // glyphs are drawn with sub-pixel positioning to stay sharp.
+            width: width.max(1.0),
             height,
             baseline,
             underline_offset: underline_offset.min(height - baseline - stroke).max(0.0),
@@ -287,8 +349,7 @@ impl Fonts {
         let mut out = Vec::new();
         for run in buffer.layout_runs() {
             for glyph in run.glyphs {
-                let physical = glyph.physical((0.0, 0.0), 1.0);
-                out.push(ShapedGlyph { key: physical.cache_key, x: physical.x, y: physical.y });
+                out.push(ShapedGlyph { glyph: glyph.clone() });
             }
         }
         out

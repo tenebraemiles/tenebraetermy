@@ -14,6 +14,8 @@ class TerminalView : public QQuickRhiItem
     Q_OBJECT
     QML_ELEMENT
     Q_PROPERTY(TerminalSession *session READ session CONSTANT)
+    // Hide the mouse pointer while typing; it comes back when the mouse moves.
+    Q_PROPERTY(bool hidePointerWhileTyping MEMBER m_hidePointerWhileTyping NOTIFY hidePointerWhileTypingChanged)
 
 public:
     explicit TerminalView(QQuickItem *parent = nullptr);
@@ -21,11 +23,7 @@ public:
     TerminalSession *session() const { return m_session; }
 
 Q_SIGNALS:
-    void newTabRequested();
-    void closeTabRequested();
-    void nextTabRequested();
-    void previousTabRequested();
-    void findRequested();
+    void hidePointerWhileTypingChanged();
     // Open the context menu at this position (item coordinates).
     void contextMenuRequested(QPointF position);
 
@@ -50,6 +48,10 @@ protected:
 private:
     qreal devicePixelRatio() const;
     void updateSessionSize();
+    void showPointer();
 
     TerminalSession *m_session;
+    bool m_hidePointerWhileTyping = true;
+    bool m_pointerHidden = false;
+    ulong m_lastPressTimestamp = 0;
 };

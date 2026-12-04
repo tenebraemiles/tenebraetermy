@@ -1,6 +1,7 @@
 import QtCore
 import QtQuick
 import QtQuick.Controls
+import QtQuick.Dialogs
 import QtQuick.Layouts
 import com.tenebrae.term
 
@@ -14,7 +15,9 @@ ApplicationWindow {
         views.count; // re-evaluate when tabs are added or removed
         return views.itemAt(tabBar.currentIndex);
     }
-    property Item currentView: currentPage ? currentPage.view : null
+    // The focused pane of the current tab, and its terminal.
+    property Item currentPane: currentPage ? currentPage.activePane : null
+    property Item currentView: currentPane ? currentPane.view : null
 
     width: 960
     height: 620
@@ -34,6 +37,11 @@ ApplicationWindow {
         property bool unlimitedHistory: false
         property int backgroundOpacity: 100   // percent
         property string theme: "tenebrae"      // color theme id (see src/colors.rs)
+        // Edits to built-in themes as JSON {id: colors}; colors are 21 "#rrggbb" values in the order
+        // of ThemeColors::to_list. User-made themes are files in the "themes" folder next to this
+        // settings file (see src/themes.rs); `customThemes` is where older versions kept them.
+        property string customThemes: "[]"
+        property string themeOverrides: "{}"
         // Window on startup: "remember" (last size and maximized state) or "maximized".
         property string windowStartup: "remember"
         property bool startMaximized: false   // older setting, migrated to windowStartup
@@ -43,6 +51,35 @@ ApplicationWindow {
         property bool windowMaximized: false
         // Customized shortcuts as JSON {"action-id": ["primary", "alternate"]}; empty = defaults.
         property string shortcuts: ""
+
+        // General
+        property string command: ""                 // empty: the login shell
+        property string startDirectory: "launch"    // "launch", "home" or "custom"
+        property string customDirectory: ""
+        property bool newTabsInCurrentDirectory: true
+        property bool confirmClose: true
+        // Appearance
+        property int lineSpacing: 0                 // extra pixels between lines
+        property int padding: 4                     // pixels around the text
+        property bool boldIsBright: true
+        // Cursor
+        property int cursorShape: 0                 // 0 block, 1 I-beam, 2 underline
+        property bool cursorBlink: true
+        // Window & tabs ("fixed" startup size uses these)
+        property int initialColumns: 80
+        property int initialRows: 24
+        property string tabBar: "always"            // "always" or "multiple"
+        // Mouse & clipboard
+        property bool copyOnSelect: false
+        property bool warnMultilinePaste: true
+        property bool hidePointerWhileTyping: true
+        property int wheelLines: 3
+        property string wordSeparators: ""          // empty: the default separators
+        // Scrollback
+        property bool scrollOnOutput: false
+        // Bell
+        property string bellMode: "sound"           // "sound", "visual", "both" or "off"
+        property bool bellAttention: true
     }
 
     // Shortcut actions shown in Settings. The ids and default keys live in src/shortcuts.rs.
@@ -60,11 +97,18 @@ ApplicationWindow {
         { id: "scroll-page-up", name: "Scroll up one page" },
         { id: "scroll-page-down", name: "Scroll down one page" },
         { id: "scroll-top", name: "Scroll to top" },
-        { id: "scroll-bottom", name: "Scroll to bottom" }
+        { id: "scroll-bottom", name: "Scroll to bottom" },
+        { id: "split-left-right", name: "Split pane left / right" },
+        { id: "split-top-bottom", name: "Split pane top / bottom" },
+        { id: "close-pane", name: "Close pane" },
+        { id: "focus-pane-left", name: "Focus pane to the left" },
+        { id: "focus-pane-right", name: "Focus pane to the right" },
+        { id: "focus-pane-up", name: "Focus pane above" },
+        { id: "focus-pane-down", name: "Focus pane below" }
     ]
     // Effective shortcuts: {"action-id": ["primary", "alternate"]} in Qt portable text.
     property var shortcutMap: ({})
-    property var shortcutSession: null   // any session, for the key-sequence helpers
+    property var helperSession: null   // any session, for the key-sequence and theme helpers
 
     function defaultShortcutMap(session) {
         const map = {};
@@ -76,7 +120,7 @@ ApplicationWindow {
     }
 
     function loadShortcuts(session) {
-        shortcutSession = session;
+        helperSession = session;
         const defaults = defaultShortcutMap(session);
         let saved = {};
         try { saved = settings.shortcuts ? JSON.parse(settings.shortcuts) : {}; } catch (e) { saved = {}; }
@@ -101,7 +145,7 @@ ApplicationWindow {
     }
 
     function displayShortcut(sequence) {
-        return sequence && shortcutSession ? shortcutSession.keySequenceDisplay(sequence) : "";
+        return sequence && helperSession ? helperSession.keySequenceDisplay(sequence) : "";
     }
 
     function tooltipWithShortcut(text, id) {
@@ -110,34 +154,402 @@ ApplicationWindow {
     }
 
     function applySettingsTo(view) {
-        if (!shortcutSession)
+        if (!helperSession) {
             loadShortcuts(view.session);
+            loadUserThemes();
+        }
         view.session.applySettings(settings.fontFamily, settings.fontSize, settings.swapMouseButtons,
                                    settings.unlimitedHistory ? -1 : settings.historyLines);
         view.session.setBackgroundOpacity(settings.backgroundOpacity / 100);
-        view.session.setTheme(settings.theme);
+        view.session.setThemeColors(themeColorsFor(settings.theme));
         view.session.setShortcuts(shortcutBindings(shortcutMap));
+        view.session.setCursorStyle(settings.cursorShape, settings.cursorBlink);
+        view.session.setWordSeparators(settings.wordSeparators !== ""
+                                       ? settings.wordSeparators : view.session.defaultWordSeparators());
+        view.session.setTextLayout(settings.lineSpacing, settings.padding, settings.boldIsBright);
+        view.session.setBehavior(settings.copyOnSelect, settings.wheelLines, settings.scrollOnOutput,
+                                 settings.warnMultilinePaste);
+        view.hidePointerWhileTyping = settings.hidePointerWhileTyping;
+    }
+
+    function urlToPath(url) {
+        return decodeURIComponent(url.toString().replace(/^file:\/\//, ""));
+    }
+
+    // Folder for the first tab (and new tabs when they don't follow the current tab).
+    function startDirectory() {
+        if (settings.startDirectory === "home")
+            return urlToPath(StandardPaths.writableLocation(StandardPaths.HomeLocation));
+        if (settings.startDirectory === "custom")
+            return settings.customDirectory;
+        return ""; // the folder Tenebraetermy was started from
+    }
+
+    // Names of programs running in any tab (other than the shells themselves).
+    // Every pane of every tab (or of one tab).
+    function allPanes() {
+        let found = [];
+        for (let i = 0; i < views.count; ++i)
+            found = found.concat(views.itemAt(i).panes());
+        return found;
+    }
+
+    function runningPrograms(panes) {
+        const names = [];
+        for (const pane of panes || allPanes()) {
+            const name = pane.view.session.runningProgram();
+            if (name !== "" && !names.includes(name))
+                names.push(name);
+        }
+        return names;
+    }
+
+    function pageForUid(uid) {
+        for (let i = 0; i < views.count; ++i)
+            if (views.itemAt(i).uid === uid)
+                return views.itemAt(i);
+        return null;
+    }
+
+    // Close a tab on the user's request, asking first if a program is still running in it.
+    function requestCloseTab(uid) {
+        const page = pageForUid(uid);
+        const running = page && settings.confirmClose ? runningPrograms(page.panes()) : [];
+        if (running.length === 0) {
+            closeTab(uid);
+            return;
+        }
+        confirmDialog.ask("Close Tab?",
+                          "Still running in this tab: " + running.join(", ") + ". Close it anyway?",
+                          "Close Tab", "tab-close", () => closeTab(uid), null);
+    }
+
+    // --- Panes ---------------------------------------------------------------------------------
+
+    function createPane(page, directory, isRoot) {
+        // Parented to the tab page (also as QObject parent), so the pane lives as long as the tab
+        // even while it moves between split views.
+        const properties = { tabPage: page, directory: directory };
+        if (isRoot)
+            properties["anchors.fill"] = page;
+        return paneComponent.createObject(page, properties);
+    }
+
+    function indexInSplit(split, item) {
+        for (let i = 0; i < split.count; ++i)
+            if (split.itemAt(i) === item)
+                return i;
+        return -1;
+    }
+
+    // A SplitView sizes each item from its preferred size (only the last item fills what's left),
+    // so every item placed in a split needs one.
+
+    // Give every item of a split view the same share of `total` (default: the split's own size).
+    function equalizeSplit(split, total) {
+        const horizontal = split.orientation === Qt.Horizontal;
+        const size = total !== undefined ? total : (horizontal ? split.width : split.height);
+        const share = size / Math.max(1, split.count);
+        for (let i = 0; i < split.count; ++i) {
+            if (horizontal)
+                split.itemAt(i).SplitView.preferredWidth = share;
+            else
+                split.itemAt(i).SplitView.preferredHeight = share;
+        }
+    }
+
+    // Give `item` (already in the split `owner`) a size that was measured from what it replaces.
+    // Attached SplitView properties only work on items that are already in the split.
+    function takeOverSize(item, size, owner) {
+        if (owner.orientation === Qt.Horizontal)
+            item.SplitView.preferredWidth = size.width;
+        else
+            item.SplitView.preferredHeight = size.height;
+    }
+
+    // Split a pane: Qt.Horizontal puts the new pane on the right, Qt.Vertical below.
+    function splitPane(pane, orientation) {
+        const page = pane.tabPage;
+        const directory = settings.newTabsInCurrentDirectory ? pane.view.session.currentDirectory() : "";
+        const newPane = createPane(page, directory, false);
+        const owner = pane.ownerSplit;
+        if (owner && owner.orientation === orientation) {
+            // Same direction as the surrounding split: just add a neighbor.
+            owner.insertItem(indexInSplit(owner, pane) + 1, newPane);
+            newPane.ownerSplit = owner;
+            equalizeSplit(owner);
+        } else {
+            // Replace the pane with a split holding it and the new pane. The split takes over the
+            // pane's space, and the two halves are sized from that (the live sizes are still
+            // settling at this point).
+            const area = orientation === Qt.Horizontal ? pane.width : pane.height;
+            const split = splitComponent.createObject(page, { orientation: orientation });
+            if (owner) {
+                const paneSize = { width: pane.width, height: pane.height };
+                const index = indexInSplit(owner, pane);
+                owner.takeItem(index);
+                owner.insertItem(index, split);
+                takeOverSize(split, paneSize, owner);
+                split.ownerSplit = owner;
+            } else {
+                pane.anchors.fill = undefined;
+                split.anchors.fill = page;
+                page.root = split;
+            }
+            split.addItem(pane);
+            split.addItem(newPane);
+            pane.ownerSplit = split;
+            newPane.ownerSplit = split;
+            equalizeSplit(split, area);
+        }
+        page.paneCount = page.panes().length;
+        Qt.callLater(() => newPane.view.forceActiveFocus());
+    }
+
+    // Close a pane on the user's request, asking first if a program is still running in it.
+    function requestClosePane(pane) {
+        const program = settings.confirmClose ? pane.view.session.runningProgram() : "";
+        if (program === "") {
+            closePane(pane);
+            return;
+        }
+        confirmDialog.ask("Close Pane?",
+                          "“" + program + "” is still running in this pane. Close it anyway?",
+                          "Close Pane", "view-close", () => closePane(pane), null);
+    }
+
+    function closePane(pane) {
+        const page = pane.tabPage;
+        const owner = pane.ownerSplit;
+        if (!owner) {
+            // The tab's only pane: close the tab.
+            closeTab(page.uid);
+            return;
+        }
+        const wasActive = page.activePane === pane;
+        const ownerArea = owner.orientation === Qt.Horizontal ? owner.width : owner.height;
+        owner.takeItem(indexInSplit(owner, pane));
+        pane.destroy();
+        if (owner.count > 1) {
+            // The remaining neighbors share the freed space.
+            equalizeSplit(owner, ownerArea);
+        } else {
+            // A split with one item left is replaced by that item, which takes over its space.
+            const remaining = owner.takeItem(0);
+            const outer = owner.ownerSplit;
+            if (outer) {
+                const ownerSize = { width: owner.width, height: owner.height };
+                const index = indexInSplit(outer, owner);
+                outer.takeItem(index);
+                outer.insertItem(index, remaining);
+                takeOverSize(remaining, ownerSize, outer);
+                remaining.ownerSplit = outer;
+            } else {
+                remaining.parent = page;
+                remaining.anchors.fill = page;
+                remaining.ownerSplit = null;
+                page.root = remaining;
+            }
+            owner.destroy();
+        }
+        const left = page.panes().filter(p => p !== pane);
+        page.paneCount = left.length;
+        if (wasActive && left.length > 0) {
+            page.activePane = left[0];
+            Qt.callLater(() => { if (page.activePane) page.activePane.view.forceActiveFocus(); });
+        }
+    }
+
+    // Move the focus to the nearest pane in a direction (dx, dy: -1, 0 or 1).
+    function focusPane(pane, dx, dy) {
+        const page = pane.tabPage;
+        const rectOf = item => {
+            const p = item.mapToItem(page, 0, 0);
+            return { x: p.x, y: p.y, w: item.width, h: item.height };
+        };
+        const r = rectOf(pane);
+        let best = null;
+        let bestDistance = Infinity;
+        for (const other of page.panes()) {
+            if (other === pane)
+                continue;
+            const o = rectOf(other);
+            // Only panes lying entirely on that side.
+            if ((dx > 0 && o.x < r.x + r.w - 1) || (dx < 0 && o.x + o.w > r.x + 1)
+                    || (dy > 0 && o.y < r.y + r.h - 1) || (dy < 0 && o.y + o.h > r.y + 1))
+                continue;
+            const distance = Math.abs(o.x + o.w / 2 - (r.x + r.w / 2)) + Math.abs(o.y + o.h / 2 - (r.y + r.h / 2));
+            if (distance < bestDistance) {
+                best = other;
+                bestDistance = distance;
+            }
+        }
+        if (best)
+            best.view.forceActiveFocus();
+    }
+
+    // Shortcuts for interface actions, coming from a pane's session (ids in src/shortcuts.rs).
+    function runAction(action, pane) {
+        switch (action) {
+        case "new-tab": newTab(); break;
+        case "close-tab": Qt.callLater(requestCloseTab, pane.tabPage.uid); break;
+        case "next-tab": cycleTab(1); break;
+        case "previous-tab": cycleTab(-1); break;
+        case "find": pane.openSearch(); break;
+        case "split-left-right": splitPane(pane, Qt.Horizontal); break;
+        case "split-top-bottom": splitPane(pane, Qt.Vertical); break;
+        case "close-pane": Qt.callLater(requestClosePane, pane); break;
+        case "focus-pane-left": focusPane(pane, -1, 0); break;
+        case "focus-pane-right": focusPane(pane, 1, 0); break;
+        case "focus-pane-up": focusPane(pane, 0, -1); break;
+        case "focus-pane-down": focusPane(pane, 0, 1); break;
+        }
+    }
+
+    // The terminal bell: sound, flash, and attention for tabs or windows in the background.
+    property real lastBell: 0
+    function ringBell(pane) {
+        const page = pane.tabPage;
+        const now = Date.now();
+        if (now - lastBell < 150)
+            return; // programs can ring many times in a row
+        lastBell = now;
+        const mode = settings.bellMode;
+        if (mode === "sound" || mode === "both")
+            pane.view.session.beep();
+        if (mode === "visual" || mode === "both")
+            pane.flash();
+        if (settings.bellAttention && mode !== "off") {
+            if (page !== currentPage)
+                tabs.setProperty(page.index, "bell", true);
+            if (!window.active)
+                window.alert(0);
+        }
+    }
+
+    // "Open with a size of N columns x M rows": applied once the first tab knows its cell size.
+    property bool fixedSizePending: false
+    function applyFixedSize(pane) {
+        if (!fixedSizePending)
+            return;
+        const grid = pane.view.session.gridPixelSize(settings.initialColumns, settings.initialRows);
+        if (grid.width <= 0)
+            return;
+        fixedSizePending = false;
+        // Everything around the terminal (tab bar, scroll bar...) keeps its size.
+        width = Math.ceil(grid.width + width - pane.view.width);
+        height = Math.ceil(grid.height + height - pane.view.height);
     }
 
     function applySettingsToAll() {
-        for (let i = 0; i < views.count; ++i)
-            applySettingsTo(views.itemAt(i).view);
+        for (const pane of allPanes())
+            applySettingsTo(pane.view);
     }
 
-    // Live preview of a color theme on every tab, without saving it.
+    // --- Themes --------------------------------------------------------------------------------
+    // A theme is { id, name, colors, builtin, modified, original }. Built-in themes come from
+    // src/colors.rs (`original`); edits to them and user-made themes are stored in the settings.
+
+    property var builtinThemeCache: []
+
+    function builtinThemes() {
+        if (builtinThemeCache.length === 0 && helperSession) {
+            builtinThemeCache = helperSession.themes().map(entry => {
+                const [id, name] = entry.split("\t");
+                return { id: id, name: name, colors: helperSession.themeColors(id) };
+            });
+        }
+        return builtinThemeCache;
+    }
+
+    function parseJson(text, fallback) {
+        try {
+            const value = JSON.parse(text);
+            return value === null || value === undefined ? fallback : value;
+        } catch (e) {
+            return fallback;
+        }
+    }
+
+    // User-made themes from their files: [{ id (= file name), name, colors }].
+    property var userThemes: []
+
+    function loadUserThemes() {
+        userThemes = parseJson(helperSession.loadUserThemes(), []);
+        migrateCustomThemes();
+    }
+
+    // Write the user's themes to their files. Returns { oldId: newId } (file names follow theme
+    // names), or null if saving failed (the themes are then kept for this session only).
+    function saveUserThemes(themes) {
+        const reply = parseJson(helperSession.saveUserThemes(JSON.stringify(themes)), {});
+        if (!Array.isArray(reply.themes)) {
+            console.warn("Saving themes failed:", reply.error);
+            userThemes = themes;
+            return null;
+        }
+        const ids = {};
+        themes.forEach((t, i) => ids[t.id] = reply.themes[i].id);
+        userThemes = reply.themes;
+        return ids;
+    }
+
+    // Older versions kept user themes in the settings file: move them into theme files.
+    function migrateCustomThemes() {
+        const legacy = parseJson(settings.customThemes, [])
+            .filter(t => t && typeof t.id === "string" && Array.isArray(t.colors))
+            .map(t => ({ id: t.id, name: String(t.name || "Untitled"), colors: t.colors }));
+        if (legacy.length === 0)
+            return;
+        // Existing theme files are part of the list, so saving keeps them.
+        const ids = saveUserThemes(userThemes.concat(legacy));
+        if (!ids)
+            return; // keep the old setting and try again next time
+        if (ids[settings.theme])
+            settings.theme = ids[settings.theme];
+        settings.customThemes = "[]";
+    }
+
+    // All themes as saved: built-in ones (with any edits), then user-made ones.
+    function savedThemes() {
+        const overrides = parseJson(settings.themeOverrides, {});
+        const builtins = builtinThemes().map(t => ({
+            id: t.id, name: t.name, builtin: true, original: t.colors.slice(),
+            colors: (Array.isArray(overrides[t.id]) ? overrides[t.id] : t.colors).slice(),
+            modified: Array.isArray(overrides[t.id])
+        }));
+        const custom = userThemes.map(t => ({ id: t.id, name: t.name, builtin: false, modified: false,
+                                              colors: t.colors.slice() }));
+        return builtins.concat(custom);
+    }
+
+    function themeColorsFor(id, themes) {
+        const list = themes || savedThemes();
+        const theme = list.find(t => t.id === id) || list[0];
+        return theme ? theme.colors : [];
+    }
+
+    // Live preview of theme colors on every pane, without saving them.
+    function previewThemeColors(colors) {
+        for (const pane of allPanes())
+            pane.view.session.setThemeColors(colors);
+    }
+
     function previewTheme(id) {
-        for (let i = 0; i < views.count; ++i)
-            views.itemAt(i).view.session.setTheme(id);
+        previewThemeColors(themeColorsFor(id));
     }
 
     // Live preview of the background opacity (percent) on every tab, without saving it.
     function previewBackgroundOpacity(percent) {
-        for (let i = 0; i < views.count; ++i)
-            views.itemAt(i).view.session.setBackgroundOpacity(percent / 100);
+        for (const pane of allPanes())
+            pane.view.session.setBackgroundOpacity(percent / 100);
     }
 
     function newTab() {
-        tabs.append({ uid: nextUid++, title: "" });
+        // New tabs can start in the current tab's folder.
+        const directory = settings.newTabsInCurrentDirectory && currentView
+                          ? currentView.session.currentDirectory() : "";
+        tabs.append({ uid: nextUid++, title: "", directory: directory, bell: false });
         tabBar.currentIndex = tabs.count - 1;
     }
 
@@ -182,7 +594,22 @@ ApplicationWindow {
     onWidthChanged: if (trackGeometry) geometrySaver.restart()
     onHeightChanged: if (trackGeometry) geometrySaver.restart()
     onVisibilityChanged: if (trackGeometry) geometrySaver.restart()
-    onClosing: saveGeometry()
+    // Closing the window asks first if programs are still running.
+    property bool closeConfirmed: false
+    onClosing: close => {
+        if (settings.confirmClose && !closeConfirmed) {
+            const running = runningPrograms();
+            if (running.length > 0) {
+                close.accepted = false;
+                confirmDialog.ask("Close Tenebraetermy?",
+                                  "Still running: " + running.join(", ") + ". Close all tabs anyway?",
+                                  "Close Window", "window-close",
+                                  () => { window.closeConfirmed = true; window.close(); }, null);
+                return;
+            }
+        }
+        saveGeometry();
+    }
 
     function cycleTab(step) {
         if (tabs.count > 0)
@@ -190,6 +617,13 @@ ApplicationWindow {
     }
 
     onCurrentViewChanged: if (currentView) currentView.forceActiveFocus()
+    Connections {
+        target: tabBar
+        function onCurrentIndexChanged() {
+            if (tabBar.currentIndex >= 0 && tabBar.currentIndex < tabs.count)
+                tabs.setProperty(tabBar.currentIndex, "bell", false);
+        }
+    }
     Component.onCompleted: {
         // Settings are loaded by now (they're read while the components are created).
         if (settings.startMaximized) {
@@ -199,7 +633,9 @@ ApplicationWindow {
         }
         width = Math.max(400, settings.windowWidth);
         height = Math.max(250, settings.windowHeight);
-        if (settings.windowStartup === "maximized" || settings.windowMaximized)
+        fixedSizePending = settings.windowStartup === "fixed";
+        if (settings.windowStartup === "maximized"
+                || (settings.windowStartup === "remember" && settings.windowMaximized))
             showMaximized();
         else
             show();
@@ -210,6 +646,8 @@ ApplicationWindow {
     ListModel { id: tabs }
 
     header: ToolBar {
+        visible: settings.tabBar === "always" || tabs.count > 1
+
         RowLayout {
             anchors.fill: parent
             spacing: 0
@@ -228,6 +666,7 @@ ApplicationWindow {
                         required property int index
                         required property int uid
                         required property string title
+                        required property bool bell
 
                         width: Math.max(140, Math.min(260, tabBar.width / Math.max(1, tabs.count)))
                         focusPolicy: Qt.NoFocus
@@ -242,7 +681,8 @@ ApplicationWindow {
                             anchors.leftMargin: closeButton.width + 8
                             anchors.rightMargin: 4
                             anchors.verticalCenter: parent.verticalCenter
-                            text: tab.title
+                            // A bell rang in this tab while it was in the background.
+                            text: (tab.bell ? "🔔 " : "") + tab.title
                             elide: Text.ElideRight
                             horizontalAlignment: Text.AlignHCenter
                             opacity: tab.checked ? 1 : 0.75
@@ -261,7 +701,7 @@ ApplicationWindow {
                             flat: true
                             focusPolicy: Qt.NoFocus
                             visible: tab.hovered || tab.checked
-                            onClicked: window.closeTab(tab.uid)
+                            onClicked: window.requestCloseTab(tab.uid)
                             ToolTip.visible: hovered
                             ToolTip.delay: 600
                             ToolTip.text: window.tooltipWithShortcut("Close tab", "close-tab")
@@ -270,7 +710,7 @@ ApplicationWindow {
                         // Middle click closes the tab, like in browsers.
                         TapHandler {
                             acceptedButtons: Qt.MiddleButton
-                            onTapped: window.closeTab(tab.uid)
+                            onTapped: window.requestCloseTab(tab.uid)
                         }
                     }
                 }
@@ -282,8 +722,8 @@ ApplicationWindow {
                 display: AbstractButton.IconOnly
                 focusPolicy: Qt.NoFocus
                 checkable: true
-                checked: window.currentPage ? window.currentPage.searchOpen : false
-                onClicked: if (window.currentPage) window.currentPage.toggleSearch()
+                checked: window.currentPane ? window.currentPane.searchOpen : false
+                onClicked: if (window.currentPane) window.currentPane.toggleSearch()
                 ToolTip.visible: hovered
                 ToolTip.delay: 600
                 ToolTip.text: window.tooltipWithShortcut("Find", "find")
@@ -302,6 +742,247 @@ ApplicationWindow {
         }
     }
 
+    // A terminal pane: the terminal with its scroll bar, and a search bar below. A tab holds one or
+    // more panes, split side by side or stacked (see the tab page below and splitPane()).
+    component TerminalPane: ColumnLayout {
+        id: pane
+
+        // The tab page this pane belongs to, and the split view holding it (null at the tab's root).
+        required property Item tabPage
+        property Item ownerSplit: null
+        property string directory: ""
+        readonly property bool isTerminalPane: true
+        readonly property alias view: view
+
+        // Visual bell.
+        function flash() {
+            bellFlash.restart();
+        }
+
+        property bool searchOpen: false
+        // Result of the last search call: 1 found, 0 no match, -1 invalid, -2 empty.
+        property int searchStatus: -2
+
+        function openSearch() {
+            searchOpen = true;
+            searchField.forceActiveFocus();
+            searchField.selectAll();
+            if (searchField.text !== "")
+                searchStatus = view.session.setSearch(searchField.text);
+        }
+
+        function closeSearch() {
+            searchOpen = false;
+            view.session.clearSearch();
+            view.forceActiveFocus();
+        }
+
+        function toggleSearch() {
+            if (searchOpen) closeSearch(); else openSearch();
+        }
+
+        function findNext(up) {
+            if (searchStatus === 1 || searchStatus === 0)
+                searchStatus = view.session.searchNext(up) ? 1 : 0;
+        }
+
+        spacing: 0
+
+        RowLayout {
+            Layout.fillWidth: true
+            Layout.fillHeight: true
+            spacing: 0
+
+            TerminalView {
+                id: view
+
+                Layout.fillWidth: true
+                Layout.fillHeight: true
+
+                onContextMenuRequested: position => contextMenu.openFor(pane, position)
+                onActiveFocusChanged: if (activeFocus) pane.tabPage.activePane = pane
+
+                Component.onCompleted: {
+                    window.applySettingsTo(view);
+                    // Settings first, so the shell starts with the final size and options.
+                    session.setStartup(settings.command,
+                                       pane.directory !== "" ? pane.directory : window.startDirectory());
+                }
+
+                Connections {
+                    target: view.session
+                    function onTitleChanged() { pane.tabPage.updateTitle() }
+                    function onExited() { Qt.callLater(window.closePane, pane) }
+                    function onActionRequested(action) { window.runAction(action, pane) }
+                    function onBell() { window.ringBell(pane) }
+                    function onScreenLinesChanged() { window.applyFixedSize(pane) }
+                    function onPasteConfirmationRequested(lines) {
+                        confirmDialog.ask("Paste " + lines + " Lines?",
+                                          "The text has " + lines + " lines. Pasting it into a shell "
+                                          + "may run several commands at once.",
+                                          "Paste", "edit-paste",
+                                          () => view.session.confirmPaste(true),
+                                          () => view.session.confirmPaste(false));
+                    }
+                }
+
+                // Cursor blinking (the session only blinks when the cursor style asks for it).
+                Timer {
+                    interval: 530
+                    repeat: true
+                    running: view.activeFocus
+                    onTriggered: view.session.blinkTick()
+                }
+
+                // With several panes in a tab, the inactive ones are slightly dimmed.
+                Rectangle {
+                    anchors.fill: parent
+                    color: "black"
+                    opacity: 0.18
+                    visible: pane.tabPage.paneCount > 1 && pane.tabPage.activePane !== pane
+                }
+
+                // Visual bell: a quick flash over the terminal.
+                Rectangle {
+                    id: bellFlashRect
+                    anchors.fill: parent
+                    color: view.palette.text
+                    opacity: 0
+
+                    NumberAnimation {
+                        id: bellFlash
+                        target: bellFlashRect
+                        property: "opacity"
+                        from: 0.25
+                        to: 0
+                        duration: 180
+                    }
+                }
+            }
+
+            ScrollBar {
+                id: scrollBar
+
+                // Total scrollable lines: history above the screen plus the screen itself.
+                readonly property int totalLines: view.session.historySize + view.session.screenLines
+
+                Layout.fillHeight: true
+                orientation: Qt.Vertical
+                policy: ScrollBar.AlwaysOn
+                minimumSize: 0.04
+
+                // `position` and `size` are set imperatively rather than bound: styles (e.g.
+                // KDE's arrow buttons and page clicks) assign `position` from JavaScript, which
+                // would silently break a binding, and a size change can clamp `position`.
+                // Any position change not made by syncFromSession() is user input.
+                property bool syncing: false
+
+                function syncFromSession() {
+                    syncing = true;
+                    size = totalLines > 0 ? view.session.screenLines / totalLines : 1;
+                    stepSize = totalLines > 0 ? 1 / totalLines : 0;
+                    position = totalLines > 0
+                               ? (view.session.historySize - view.session.displayOffset) / totalLines : 0;
+                    syncing = false;
+                }
+
+                // Handle drag, track clicks, arrow buttons, middle-click jumps...
+                onPositionChanged: {
+                    if (syncing)
+                        return;
+                    view.session.scrollToOffset(view.session.historySize - Math.round(position * totalLines));
+                }
+
+                Component.onCompleted: syncFromSession()
+
+                Connections {
+                    target: view.session
+                    function onHistorySizeChanged() { scrollBar.syncFromSession() }
+                    function onScreenLinesChanged() { scrollBar.syncFromSession() }
+                    function onDisplayOffsetChanged() { scrollBar.syncFromSession() }
+                }
+
+                // The wheel over the bar scrolls like over the terminal (3 lines per notch).
+                WheelHandler {
+                    acceptedDevices: PointerDevice.Mouse | PointerDevice.TouchPad
+                    onWheel: event => {
+                        const lines = event.pixelDelta.y !== 0
+                                      ? Math.round(event.pixelDelta.y / 8)
+                                      : Math.round(event.angleDelta.y / 40);
+                        view.session.scrollToOffset(view.session.displayOffset + lines);
+                    }
+                }
+            }
+        }
+
+        // Search bar (Ctrl+Shift+F). Up/Down or Shift+Enter/Enter move between matches.
+        ToolBar {
+            Layout.fillWidth: true
+            position: ToolBar.Footer
+            visible: pane.searchOpen
+
+            RowLayout {
+                anchors.fill: parent
+                spacing: 4
+
+                TextField {
+                    id: searchField
+                    Layout.fillWidth: true
+                    placeholderText: "Search — regular expression; lowercase ignores case"
+                    font.family: "monospace"
+                    onTextEdited: pane.searchStatus = view.session.setSearch(text)
+                    Keys.onUpPressed: pane.findNext(true)
+                    Keys.onDownPressed: pane.findNext(false)
+                    Keys.onReturnPressed: event => pane.findNext((event.modifiers & Qt.ShiftModifier) !== 0)
+                    Keys.onEnterPressed: event => pane.findNext((event.modifiers & Qt.ShiftModifier) !== 0)
+                    Keys.onEscapePressed: pane.closeSearch()
+                }
+
+                ToolButton {
+                    icon.name: "go-up"
+                    text: "Previous Match"
+                    display: AbstractButton.IconOnly
+                    focusPolicy: Qt.NoFocus
+                    enabled: pane.searchStatus === 1
+                    onClicked: pane.findNext(true)
+                    ToolTip.visible: hovered
+                    ToolTip.delay: 600
+                    ToolTip.text: "Previous match (Up, Shift+Enter)"
+                }
+                ToolButton {
+                    icon.name: "go-down"
+                    text: "Next Match"
+                    display: AbstractButton.IconOnly
+                    focusPolicy: Qt.NoFocus
+                    enabled: pane.searchStatus === 1
+                    onClicked: pane.findNext(false)
+                    ToolTip.visible: hovered
+                    ToolTip.delay: 600
+                    ToolTip.text: "Next match (Down, Enter)"
+                }
+
+                Label {
+                    Layout.minimumWidth: implicitWidth
+                    opacity: 0.8
+                    text: pane.searchStatus === 0 ? "No matches"
+                        : pane.searchStatus === -1 ? "Invalid regular expression"
+                        : ""
+                }
+
+                ToolButton {
+                    icon.name: "dialog-close"
+                    text: "Close Search"
+                    display: AbstractButton.IconOnly
+                    focusPolicy: Qt.NoFocus
+                    onClicked: pane.closeSearch()
+                    ToolTip.visible: hovered
+                    ToolTip.delay: 600
+                    ToolTip.text: "Close (Esc)"
+                }
+            }
+        }
+    }
+
     StackLayout {
         anchors.fill: parent
         currentIndex: tabBar.currentIndex
@@ -310,212 +991,153 @@ ApplicationWindow {
             id: views
             model: tabs
 
-            // One tab page: the terminal with a scroll bar on its right, and a search bar below.
-            delegate: ColumnLayout {
+            // One tab: a tree of panes. The root is a TerminalPane or a SplitView of panes and splits.
+            delegate: Item {
                 id: page
 
                 required property int index
                 required property int uid
-                readonly property alias view: view
+                required property string directory
 
-                property bool searchOpen: false
-                // Result of the last search call: 1 found, 0 no match, -1 invalid, -2 empty.
-                property int searchStatus: -2
+                property Item root: null
+                // The pane with keyboard focus in this tab (its title is the tab's title).
+                property Item activePane: null
+                property int paneCount: 1
 
-                function openSearch() {
-                    searchOpen = true;
-                    searchField.forceActiveFocus();
-                    searchField.selectAll();
-                    if (searchField.text !== "")
-                        searchStatus = view.session.setSearch(searchField.text);
+                function panes() {
+                    const found = [];
+                    const collect = item => {
+                        if (!item)
+                            return;
+                        if (item.isTerminalPane) {
+                            found.push(item);
+                        } else {
+                            for (let i = 0; i < item.count; ++i)
+                                collect(item.itemAt(i));
+                        }
+                    };
+                    collect(root);
+                    return found;
                 }
 
-                function closeSearch() {
-                    searchOpen = false;
-                    view.session.clearSearch();
-                    view.forceActiveFocus();
+                function updateTitle() {
+                    if (activePane)
+                        tabs.setProperty(index, "title", activePane.view.session.title);
                 }
 
-                function toggleSearch() {
-                    if (searchOpen) closeSearch(); else openSearch();
-                }
+                onActivePaneChanged: updateTitle()
 
-                function findNext(up) {
-                    if (searchStatus === 1 || searchStatus === 0)
-                        searchStatus = view.session.searchNext(up) ? 1 : 0;
-                }
-
-                spacing: 0
-
-                RowLayout {
-                    Layout.fillWidth: true
-                    Layout.fillHeight: true
-                    spacing: 0
-
-                    TerminalView {
-                        id: view
-
-                        Layout.fillWidth: true
-                        Layout.fillHeight: true
-
-                        onNewTabRequested: window.newTab()
-                        onCloseTabRequested: Qt.callLater(window.closeTab, page.uid)
-                        onNextTabRequested: window.cycleTab(1)
-                        onPreviousTabRequested: window.cycleTab(-1)
-                        onContextMenuRequested: position => contextMenu.openFor(view, position)
-                        onFindRequested: page.openSearch()
-
-                        Component.onCompleted: {
-                            tabs.setProperty(page.index, "title", session.title);
-                            window.applySettingsTo(view);
-                        }
-
-                        Connections {
-                            target: view.session
-                            function onTitleChanged() { tabs.setProperty(page.index, "title", view.session.title) }
-                            function onExited() { Qt.callLater(window.closeTab, page.uid) }
-                        }
-                    }
-
-                    ScrollBar {
-                        id: scrollBar
-
-                        // Total scrollable lines: history above the screen plus the screen itself.
-                        readonly property int totalLines: view.session.historySize + view.session.screenLines
-
-                        Layout.fillHeight: true
-                        orientation: Qt.Vertical
-                        policy: ScrollBar.AlwaysOn
-                        minimumSize: 0.04
-
-                        // `position` and `size` are set imperatively rather than bound: styles (e.g.
-                        // KDE's arrow buttons and page clicks) assign `position` from JavaScript, which
-                        // would silently break a binding, and a size change can clamp `position`.
-                        // Any position change not made by syncFromSession() is user input.
-                        property bool syncing: false
-
-                        function syncFromSession() {
-                            syncing = true;
-                            size = totalLines > 0 ? view.session.screenLines / totalLines : 1;
-                            stepSize = totalLines > 0 ? 1 / totalLines : 0;
-                            position = totalLines > 0
-                                       ? (view.session.historySize - view.session.displayOffset) / totalLines : 0;
-                            syncing = false;
-                        }
-
-                        // Handle drag, track clicks, arrow buttons, middle-click jumps...
-                        onPositionChanged: {
-                            if (syncing)
-                                return;
-                            view.session.scrollToOffset(view.session.historySize - Math.round(position * totalLines));
-                        }
-
-                        Component.onCompleted: syncFromSession()
-
-                        Connections {
-                            target: view.session
-                            function onHistorySizeChanged() { scrollBar.syncFromSession() }
-                            function onScreenLinesChanged() { scrollBar.syncFromSession() }
-                            function onDisplayOffsetChanged() { scrollBar.syncFromSession() }
-                        }
-
-                        // The wheel over the bar scrolls like over the terminal (3 lines per notch).
-                        WheelHandler {
-                            acceptedDevices: PointerDevice.Mouse | PointerDevice.TouchPad
-                            onWheel: event => {
-                                const lines = event.pixelDelta.y !== 0
-                                              ? Math.round(event.pixelDelta.y / 8)
-                                              : Math.round(event.angleDelta.y / 40);
-                                view.session.scrollToOffset(view.session.displayOffset + lines);
-                            }
-                        }
-                    }
-                }
-
-                // Search bar (Ctrl+Shift+F). Up/Down or Shift+Enter/Enter move between matches.
-                ToolBar {
-                    Layout.fillWidth: true
-                    position: ToolBar.Footer
-                    visible: page.searchOpen
-
-                    RowLayout {
-                        anchors.fill: parent
-                        spacing: 4
-
-                        TextField {
-                            id: searchField
-                            Layout.fillWidth: true
-                            placeholderText: "Search — regular expression; lowercase ignores case"
-                            font.family: "monospace"
-                            onTextEdited: page.searchStatus = view.session.setSearch(text)
-                            Keys.onUpPressed: page.findNext(true)
-                            Keys.onDownPressed: page.findNext(false)
-                            Keys.onReturnPressed: event => page.findNext((event.modifiers & Qt.ShiftModifier) !== 0)
-                            Keys.onEnterPressed: event => page.findNext((event.modifiers & Qt.ShiftModifier) !== 0)
-                            Keys.onEscapePressed: page.closeSearch()
-                        }
-
-                        ToolButton {
-                            icon.name: "go-up"
-                            text: "Previous Match"
-                            display: AbstractButton.IconOnly
-                            focusPolicy: Qt.NoFocus
-                            enabled: page.searchStatus === 1
-                            onClicked: page.findNext(true)
-                            ToolTip.visible: hovered
-                            ToolTip.delay: 600
-                            ToolTip.text: "Previous match (Up, Shift+Enter)"
-                        }
-                        ToolButton {
-                            icon.name: "go-down"
-                            text: "Next Match"
-                            display: AbstractButton.IconOnly
-                            focusPolicy: Qt.NoFocus
-                            enabled: page.searchStatus === 1
-                            onClicked: page.findNext(false)
-                            ToolTip.visible: hovered
-                            ToolTip.delay: 600
-                            ToolTip.text: "Next match (Down, Enter)"
-                        }
-
-                        Label {
-                            Layout.minimumWidth: implicitWidth
-                            opacity: 0.8
-                            text: page.searchStatus === 0 ? "No matches"
-                                : page.searchStatus === -1 ? "Invalid regular expression"
-                                : ""
-                        }
-
-                        ToolButton {
-                            icon.name: "dialog-close"
-                            text: "Close Search"
-                            display: AbstractButton.IconOnly
-                            focusPolicy: Qt.NoFocus
-                            onClicked: page.closeSearch()
-                            ToolTip.visible: hovered
-                            ToolTip.delay: 600
-                            ToolTip.text: "Close (Esc)"
-                        }
-                    }
+                Component.onCompleted: {
+                    root = window.createPane(page, page.directory, true);
+                    activePane = root;
                 }
             }
         }
     }
 
+    Component {
+        id: paneComponent
+        TerminalPane {}
+    }
+
+    Component {
+        id: splitComponent
+        SplitView {
+            id: split
+
+            property Item ownerSplit: null
+
+            // A solid divider in the theme's window color (the window has an alpha channel, so a
+            // style handle without a background would let the desktop show through), highlighted
+            // while hovered or dragged.
+            handle: Rectangle {
+                implicitWidth: 4
+                implicitHeight: 4
+                color: SplitHandle.pressed || SplitHandle.hovered ? split.palette.highlight
+                                                                  : split.palette.window
+            }
+        }
+    }
+
+    // Yes/no questions: closing with running programs, multi-line paste.
+    Dialog {
+        id: confirmDialog
+
+        property string message: ""
+        property string acceptText: ""
+        property string acceptIcon: ""
+        property var acceptAction: null
+        property var rejectAction: null
+
+        function ask(heading, text, buttonText, buttonIcon, onAccept, onReject) {
+            title = heading;
+            message = text;
+            acceptText = buttonText;
+            acceptIcon = buttonIcon;
+            acceptAction = onAccept;
+            rejectAction = onReject;
+            open();
+        }
+
+        parent: Overlay.overlay
+        anchors.centerIn: parent
+        width: Math.min(480, window.width - 40)
+        modal: true
+
+        onAccepted: {
+            const action = acceptAction;
+            acceptAction = rejectAction = null;
+            if (action) action();
+        }
+        onRejected: {
+            const action = rejectAction;
+            acceptAction = rejectAction = null;
+            if (action) action();
+        }
+        onClosed: if (window.currentView && !settingsDialog.visible) window.currentView.forceActiveFocus()
+
+        Label {
+            width: parent.width
+            wrapMode: Text.WordWrap
+            text: confirmDialog.message
+        }
+
+        footer: DialogButtonBox {
+            Button {
+                text: confirmDialog.acceptText
+                icon.name: confirmDialog.acceptIcon
+                DialogButtonBox.buttonRole: DialogButtonBox.AcceptRole
+            }
+            Button {
+                text: "Cancel"
+                icon.name: "dialog-cancel"
+                DialogButtonBox.buttonRole: DialogButtonBox.RejectRole
+            }
+        }
+    }
+
+    FolderDialog {
+        id: folderDialog
+        parentWindow: settingsDialog
+        title: "Start in Folder"
+        onAccepted: customDirField.text = window.urlToPath(selectedFolder)
+    }
+
     Menu {
         id: contextMenu
 
-        property TerminalView target: null
+        // The pane the menu was opened on.
+        property Item target: null
         property bool hasSelection: false
 
-        function openFor(view, position) {
-            target = view;
-            hasSelection = view.session.hasSelection();
-            popup(view, position.x, position.y);
+        function openFor(pane, position) {
+            target = pane;
+            hasSelection = pane.view.session.hasSelection();
+            popup(pane.view, position.x, position.y);
         }
 
-        onClosed: if (target && !settingsDialog.visible && !(window.currentPage && window.currentPage.searchOpen))
-                      target.forceActiveFocus()
+        onClosed: if (target && !settingsDialog.visible && !confirmDialog.visible && !target.searchOpen)
+                      target.view.forceActiveFocus()
 
         // The shortcuts are shown in the menu. The actions are only enabled while the menu is open:
         // otherwise their window-wide shortcuts would steal keys from text fields (search, dialog).
@@ -525,20 +1147,36 @@ ApplicationWindow {
             icon.name: "edit-copy"
             shortcut: window.shortcutFor("copy")
             enabled: contextMenu.visible && contextMenu.hasSelection
-            onTriggered: contextMenu.target.session.copy()
-        }
-        Action {
-            text: "Cu&t"
-            icon.name: "edit-cut"
-            enabled: contextMenu.visible && contextMenu.hasSelection
-            onTriggered: contextMenu.target.session.cut()
+            onTriggered: contextMenu.target.view.session.copy()
         }
         Action {
             text: "&Paste"
             icon.name: "edit-paste"
             shortcut: window.shortcutFor("paste")
             enabled: contextMenu.visible
-            onTriggered: contextMenu.target.session.paste()
+            onTriggered: contextMenu.target.view.session.paste()
+        }
+        MenuSeparator {}
+        Action {
+            text: "Split &Left / Right"
+            icon.name: "view-split-left-right"
+            shortcut: window.shortcutFor("split-left-right")
+            enabled: contextMenu.visible
+            onTriggered: window.splitPane(contextMenu.target, Qt.Horizontal)
+        }
+        Action {
+            text: "Split &Top / Bottom"
+            icon.name: "view-split-top-bottom"
+            shortcut: window.shortcutFor("split-top-bottom")
+            enabled: contextMenu.visible
+            onTriggered: window.splitPane(contextMenu.target, Qt.Vertical)
+        }
+        Action {
+            text: "Close P&ane"
+            icon.name: "view-close"
+            shortcut: window.shortcutFor("close-pane")
+            enabled: contextMenu.visible && contextMenu.target !== null && contextMenu.target.tabPage.paneCount > 1
+            onTriggered: Qt.callLater(window.requestClosePane, contextMenu.target)
         }
         MenuSeparator {}
         Action {
@@ -547,18 +1185,56 @@ ApplicationWindow {
             shortcut: window.shortcutFor("find")
             enabled: contextMenu.visible
             // Open after the menu has closed, so its focus handling doesn't take focus back.
-            onTriggered: Qt.callLater(window.currentPage.openSearch)
+            onTriggered: Qt.callLater(contextMenu.target.openSearch)
         }
         Action {
             text: "&Settings…"
             icon.name: "configure"
-            onTriggered: settingsDialog.openDialog(contextMenu.target)
+            onTriggered: settingsDialog.openDialog(contextMenu.target.view)
         }
     }
 
     // Settings: categories on the left, one page per category on the right.
-    Dialog {
+    // Settings is its own (modal) window, so it keeps a usable size even when the terminal window
+    // is small. OK/Cancel/Esc and the window's close button behave like a dialog's.
+    ApplicationWindow {
         id: settingsDialog
+
+        signal accepted()
+        signal rejected()
+
+        // Set while closing through OK, so closing doesn't count as Cancel.
+        property bool closingAccepted: false
+
+        function open() {
+            closingAccepted = false;
+            show();
+            raise();
+            requestActivate();
+        }
+
+        function accept() {
+            closingAccepted = true;
+            accepted();
+            close();
+        }
+
+        function reject() {
+            close(); // onClosing reports the rejection
+        }
+
+        onClosing: {
+            if (!closingAccepted)
+                rejected();
+            closingAccepted = false;
+        }
+
+        // Esc cancels (while recording a shortcut, the shortcut button takes Esc instead).
+        Shortcut {
+            sequence: "Escape"
+            enabled: settingsDialog.recordingId === ""
+            onActivated: settingsDialog.reject()
+        }
 
         property var families: []
         property var session: null
@@ -569,6 +1245,7 @@ ApplicationWindow {
         property int recordingSlot: -1
         property string shortcutMessage: ""
         // Themes [{id, name, colors}] and the one picked in the dialog.
+        // Working copies of the themes while the dialog is open (saved on OK), and the selected one.
         property var themeList: []
         property string selectedTheme: ""
 
@@ -576,14 +1253,19 @@ ApplicationWindow {
         readonly property string clearIcon: Qt.application.layoutDirection === Qt.RightToLeft
                                             ? "edit-clear-locationbar-ltr" : "edit-clear-locationbar-rtl"
 
+        // Order matches the pages in the StackLayout below.
         readonly property var categories: [
+            { name: "General", icon: "utilities-terminal" },
             { name: "Appearance", icon: "preferences-desktop-font" },
+            { name: "Cursor", icon: "edit-select-text" },
             { name: "Theme", icon: "preferences-desktop-color" },
-            { name: "Window", icon: "preferences-system-windows" },
-            { name: "Mouse", icon: "input-mouse" },
+            { name: "Window & Tabs", icon: "preferences-system-windows" },
+            { name: "Mouse & Clipboard", icon: "input-mouse" },
             { name: "Scrollback", icon: "view-history" },
+            { name: "Bell", icon: "preferences-desktop-notification-bell" },
             { name: "Keyboard Shortcuts", icon: "preferences-desktop-keyboard-shortcut" }
         ]
+        readonly property var bellModes: ["sound", "visual", "both", "off"]
 
         function openDialog(view) {
             session = view ? view.session : null;
@@ -593,17 +1275,42 @@ ApplicationWindow {
             fontBox.currentIndex = Math.max(0, families.indexOf(current));
             sizeBox.value = settings.fontSize;
             swapBox.checked = settings.swapMouseButtons;
-            rememberRadio.checked = settings.windowStartup !== "maximized";
+            rememberRadio.checked = settings.windowStartup === "remember";
             maximizedRadio.checked = settings.windowStartup === "maximized";
+            fixedRadio.checked = settings.windowStartup === "fixed";
+            columnsBox.value = settings.initialColumns;
+            rowsBox.value = settings.initialRows;
+            tabBarBox.currentIndex = settings.tabBar === "multiple" ? 1 : 0;
+            commandField.text = settings.command;
+            dirLaunchRadio.checked = settings.startDirectory === "launch";
+            dirHomeRadio.checked = settings.startDirectory === "home";
+            dirCustomRadio.checked = settings.startDirectory === "custom";
+            customDirField.text = settings.customDirectory;
+            newTabsDirBox.checked = settings.newTabsInCurrentDirectory;
+            confirmCloseBox.checked = settings.confirmClose;
+            lineSpacingBox.value = settings.lineSpacing;
+            paddingBox.value = settings.padding;
+            boldBrightBox.checked = settings.boldIsBright;
+            cursorBlockRadio.checked = settings.cursorShape === 0;
+            cursorBeamRadio.checked = settings.cursorShape === 1;
+            cursorUnderlineRadio.checked = settings.cursorShape === 2;
+            cursorBlinkBox.checked = settings.cursorBlink;
+            copyOnSelectBox.checked = settings.copyOnSelect;
+            warnPasteBox.checked = settings.warnMultilinePaste;
+            hidePointerBox.checked = settings.hidePointerWhileTyping;
+            wheelLinesBox.value = settings.wheelLines;
+            wordSeparatorsField.text = settings.wordSeparators !== ""
+                                       ? settings.wordSeparators : (session ? session.defaultWordSeparators() : "");
+            scrollOnOutputBox.checked = settings.scrollOnOutput;
+            bellBox.currentIndex = Math.max(0, bellModes.indexOf(settings.bellMode));
+            bellAttentionBox.checked = settings.bellAttention;
             resetPending = false;
             historyBox.value = settings.historyLines;
             unlimitedBox.checked = settings.unlimitedHistory;
             opacitySlider.value = settings.backgroundOpacity;
-            themeList = session ? session.themes().map(entry => {
-                const [id, name] = entry.split("\t");
-                return { id: id, name: name, colors: session.themeColors(id) };
-            }) : [];
-            selectedTheme = settings.theme;
+            themeList = window.savedThemes();
+            selectedTheme = themeList.some(t => t.id === settings.theme) ? settings.theme : "tenebrae";
+            revealSelectedTheme();
             editShortcuts = JSON.parse(JSON.stringify(window.shortcutMap));
             stopRecording();
             shortcutMessage = "";
@@ -622,9 +1329,30 @@ ApplicationWindow {
             window.previewBackgroundOpacity(100);
             selectTheme("tenebrae");
             rememberRadio.checked = true;
+            columnsBox.value = 80;
+            rowsBox.value = 24;
+            tabBarBox.currentIndex = 0;
+            commandField.text = "";
+            dirLaunchRadio.checked = true;
+            customDirField.text = "";
+            newTabsDirBox.checked = true;
+            confirmCloseBox.checked = true;
+            lineSpacingBox.value = 0;
+            paddingBox.value = 4;
+            boldBrightBox.checked = true;
+            cursorBlockRadio.checked = true;
+            cursorBlinkBox.checked = true;
             swapBox.checked = false;
+            copyOnSelectBox.checked = false;
+            warnPasteBox.checked = true;
+            hidePointerBox.checked = true;
+            wheelLinesBox.value = 3;
+            wordSeparatorsField.text = session ? session.defaultWordSeparators() : "";
             historyBox.value = 10000;
             unlimitedBox.checked = false;
+            scrollOnOutputBox.checked = false;
+            bellBox.currentIndex = 0;
+            bellAttentionBox.checked = true;
             if (session)
                 editShortcuts = window.defaultShortcutMap(session);
             shortcutMessage = "";
@@ -633,7 +1361,100 @@ ApplicationWindow {
 
         function selectTheme(id) {
             selectedTheme = id;
-            window.previewTheme(id);
+            window.previewThemeColors(themeColors(id));
+            revealSelectedTheme();
+        }
+
+        // Keep the selected card in view (e.g. a new theme at the end of the list).
+        function revealSelectedTheme() {
+            Qt.callLater(() => {
+                const index = themeList.findIndex(t => t.id === selectedTheme);
+                if (index < 0)
+                    return;
+                // Lay out the (possibly just changed) model first, or the view can't reach new items.
+                themeGrid.forceLayout();
+                themeGrid.positionViewAtIndex(index, GridView.Contain);
+            });
+        }
+
+        function themeById(id) {
+            return themeList.find(t => t.id === id) || null;
+        }
+
+        function themeColors(id) {
+            return window.themeColorsFor(id, themeList);
+        }
+
+        // Theme list edits work on copies (OK saves them, Cancel throws them away).
+        function updateThemes(change) {
+            const list = themeList.map(t => Object.assign({}, t, { colors: t.colors.slice() }));
+            change(list);
+            themeList = list;
+        }
+
+        function uniqueThemeName(base) {
+            let name = base, n = 2;
+            while (themeList.some(t => t.name === name))
+                name = base + " " + n++;
+            return name;
+        }
+
+        // The theme selected before New/Copy, to go back to if the new theme is cancelled.
+        property string selectionBeforeNew: ""
+
+        // A new user theme with these colors; it becomes the selected theme and opens in the editor.
+        function addTheme(name, colors) {
+            selectionBeforeNew = selectedTheme;
+            const id = "custom-" + Date.now().toString(36) + "-" + Math.floor(Math.random() * 1e6).toString(36);
+            updateThemes(list => list.push({ id: id, name: uniqueThemeName(name), colors: colors.slice(),
+                                            builtin: false, modified: false }));
+            selectTheme(id);
+            themeEditor.edit(id, true);
+        }
+
+        function newTheme() {
+            addTheme("New Theme", (themeById("tenebrae") || themeList[0]).original);
+        }
+
+        function copyTheme(id) {
+            const theme = themeById(id);
+            if (theme)
+                addTheme(theme.name + " (copy)", theme.colors);
+        }
+
+        function deleteTheme(id) {
+            const theme = themeById(id);
+            if (!theme || theme.builtin)
+                return;
+            updateThemes(list => list.splice(list.findIndex(t => t.id === id), 1));
+            if (selectedTheme === id)
+                selectTheme("tenebrae");
+        }
+
+        function restoreTheme(id) {
+            updateThemes(list => {
+                const theme = list.find(t => t.id === id);
+                if (theme && theme.builtin) {
+                    theme.colors = theme.original.slice();
+                    theme.modified = false;
+                }
+            });
+            if (selectedTheme === id)
+                selectTheme(id);
+        }
+
+        // Called by the theme editor's OK.
+        function saveThemeEdit(id, name, colors) {
+            updateThemes(list => {
+                const theme = list.find(t => t.id === id);
+                if (!theme)
+                    return;
+                theme.colors = colors.slice();
+                if (theme.builtin)
+                    theme.modified = JSON.stringify(colors) !== JSON.stringify(theme.original);
+                else if (name !== "")
+                    theme.name = name;
+            });
         }
 
         function actionName(id) {
@@ -704,28 +1525,63 @@ ApplicationWindow {
             return sequence && session ? session.keySequenceDisplay(sequence) : "";
         }
 
-        parent: Overlay.overlay
-        anchors.centerIn: parent
-        width: Math.min(860, window.width - 40)
-        height: Math.min(580, window.height - 40)
-        modal: true
-        // No dimming, so the live background-opacity preview shows what you'll get.
-        dim: false
-        // While recording, Esc cancels the recording instead of closing the dialog.
-        closePolicy: recordingId !== "" ? Popup.NoAutoClose : Popup.CloseOnEscape
         title: "Settings"
+        // Windows get an alpha channel (for the terminal's background opacity), so this one needs an
+        // opaque background, and it must come from the same place as the controls' text colors (the
+        // KDE style uses Kirigami's theme colors, which can differ from Qt's palette): a Pane.
+        color: palette.window
+        background: Pane {}
+        transientParent: window
+        modality: Qt.WindowModal
+        flags: Qt.Dialog
+        width: 900
+        height: 660
+        minimumWidth: 760
+        minimumHeight: 520
 
         onAccepted: {
             settings.fontSize = sizeBox.value;
             settings.swapMouseButtons = swapBox.checked;
-            settings.windowStartup = maximizedRadio.checked ? "maximized" : "remember";
+            settings.windowStartup = maximizedRadio.checked ? "maximized"
+                                   : fixedRadio.checked ? "fixed" : "remember";
+            settings.initialColumns = columnsBox.value;
+            settings.initialRows = rowsBox.value;
+            settings.tabBar = tabBarBox.currentIndex === 1 ? "multiple" : "always";
+            settings.command = commandField.text.trim();
+            settings.startDirectory = dirHomeRadio.checked ? "home" : dirCustomRadio.checked ? "custom" : "launch";
+            settings.customDirectory = customDirField.text.trim();
+            settings.newTabsInCurrentDirectory = newTabsDirBox.checked;
+            settings.confirmClose = confirmCloseBox.checked;
+            settings.lineSpacing = lineSpacingBox.value;
+            settings.padding = paddingBox.value;
+            settings.boldIsBright = boldBrightBox.checked;
+            settings.cursorShape = cursorBeamRadio.checked ? 1 : cursorUnderlineRadio.checked ? 2 : 0;
+            settings.cursorBlink = cursorBlinkBox.checked;
+            settings.copyOnSelect = copyOnSelectBox.checked;
+            settings.warnMultilinePaste = warnPasteBox.checked;
+            settings.hidePointerWhileTyping = hidePointerBox.checked;
+            settings.wheelLines = wheelLinesBox.value;
+            // Store "default" (empty) when unchanged, so it follows future defaults.
+            settings.wordSeparators = wordSeparatorsField.text === session.defaultWordSeparators()
+                                      ? "" : wordSeparatorsField.text;
+            settings.scrollOnOutput = scrollOnOutputBox.checked;
+            settings.bellMode = bellModes[bellBox.currentIndex];
+            settings.bellAttention = bellAttentionBox.checked;
             // After "Defaults", the font goes back to the automatic choice.
             settings.fontFamily = resetPending && fontBox.currentText === session.defaultFontFamily()
                                   ? "" : fontBox.currentText;
             settings.historyLines = historyBox.value;
             settings.unlimitedHistory = unlimitedBox.checked;
             settings.backgroundOpacity = Math.round(opacitySlider.value);
-            settings.theme = selectedTheme;
+            // User themes go to their files; their ids (file names) may change with their names.
+            const ids = window.saveUserThemes(themeList.filter(t => !t.builtin)
+                                              .map(t => ({ id: t.id, name: t.name, colors: t.colors })));
+            settings.theme = ids && ids[selectedTheme] ? ids[selectedTheme] : selectedTheme;
+            const overrides = {};
+            for (const t of themeList)
+                if (t.builtin && t.modified)
+                    overrides[t.id] = t.colors;
+            settings.themeOverrides = JSON.stringify(overrides);
             // Store "use the defaults" (empty) when nothing was customized, so a reset configuration
             // keeps following the built-in defaults.
             const shortcutsJson = JSON.stringify(editShortcuts);
@@ -738,10 +1594,12 @@ ApplicationWindow {
             window.previewBackgroundOpacity(settings.backgroundOpacity);
             window.previewTheme(settings.theme);
         }
-        onClosed: {
+        onVisibleChanged: {
+            if (visible)
+                return;
             stopRecording();
-            if (window.currentPage) {
-                if (window.currentPage.searchOpen) window.currentPage.openSearch();
+            if (window.currentPane) {
+                if (window.currentPane.searchOpen) window.currentPane.openSearch();
                 else window.currentView.forceActiveFocus();
             }
         }
@@ -806,13 +1664,39 @@ ApplicationWindow {
             opacity: 0.7
         }
 
+        // A settings page: title plus content, scrollable when it doesn't fit.
+        component SettingsPage: ScrollView {
+            id: pageView
+
+            default property alias content: pageColumn.data
+            property string title
+
+            clip: true
+            contentWidth: availableWidth
+
+            ColumnLayout {
+                id: pageColumn
+                width: pageView.availableWidth
+                spacing: 10
+
+                PageTitle { text: pageView.title }
+            }
+        }
+
+        component FormGrid: GridLayout {
+            Layout.fillWidth: true
+            columns: 2
+            columnSpacing: 12
+            rowSpacing: 10
+        }
+
         // Shown after "Defaults" until the dialog is closed.
         footer: ColumnLayout {
             spacing: 0
             Label {
                 Layout.fillWidth: true
-                Layout.leftMargin: settingsDialog.leftPadding
-                Layout.rightMargin: settingsDialog.rightPadding
+                Layout.leftMargin: 12
+                Layout.rightMargin: 12
                 Layout.topMargin: 6
                 visible: settingsDialog.resetPending
                 wrapMode: Text.WordWrap
@@ -821,6 +1705,7 @@ ApplicationWindow {
             }
             DialogButtonBox {
                 Layout.fillWidth: true
+                Layout.margins: 6
                 standardButtons: DialogButtonBox.Ok | DialogButtonBox.Cancel | DialogButtonBox.RestoreDefaults
                 onAccepted: settingsDialog.accept()
                 onRejected: settingsDialog.reject()
@@ -830,6 +1715,7 @@ ApplicationWindow {
 
         RowLayout {
             anchors.fill: parent
+            anchors.margins: 12
             spacing: 12
 
             // Category list.
@@ -863,18 +1749,81 @@ ApplicationWindow {
                 Layout.fillHeight: true
                 currentIndex: categoryList.currentIndex
 
+                // General.
+                SettingsPage {
+                    title: "General"
+
+                    FormGrid {
+                        Label { text: "Command:" }
+                        TextField {
+                            id: commandField
+                            Layout.fillWidth: true
+                            placeholderText: "Your login shell"
+                        }
+                        Hint {
+                            text: "Leave empty to run your login shell. Anything else runs through /bin/sh, "
+                                  + "e.g. “fish”, “tmux new -A -s main” or “ssh my-server”. Applies to new tabs."
+                        }
+
+                        Label {
+                            Layout.alignment: Qt.AlignTop
+                            Layout.topMargin: 6
+                            text: "Start in:"
+                        }
+                        ColumnLayout {
+                            Layout.fillWidth: true
+                            ButtonGroup { id: directoryGroup }
+                            RadioButton {
+                                id: dirLaunchRadio
+                                ButtonGroup.group: directoryGroup
+                                text: "The folder Tenebraetermy was started from"
+                            }
+                            RadioButton {
+                                id: dirHomeRadio
+                                ButtonGroup.group: directoryGroup
+                                text: "Home folder"
+                            }
+                            RowLayout {
+                                Layout.fillWidth: true
+                                RadioButton {
+                                    id: dirCustomRadio
+                                    ButtonGroup.group: directoryGroup
+                                    text: "This folder:"
+                                }
+                                TextField {
+                                    id: customDirField
+                                    Layout.fillWidth: true
+                                    enabled: dirCustomRadio.checked
+                                    placeholderText: "/path/to/folder"
+                                }
+                                Button {
+                                    text: "Browse…"
+                                    icon.name: "document-open-folder"
+                                    enabled: dirCustomRadio.checked
+                                    onClicked: folderDialog.open()
+                                }
+                            }
+                        }
+
+                        Item { implicitWidth: 1 }
+                        CheckBox {
+                            id: newTabsDirBox
+                            text: "New tabs open in the current tab's folder"
+                        }
+
+                        Item { implicitWidth: 1 }
+                        CheckBox {
+                            id: confirmCloseBox
+                            text: "Ask before closing a tab or the window while a program is running"
+                        }
+                    }
+                }
+
                 // Appearance.
-                ColumnLayout {
-                    spacing: 10
+                SettingsPage {
+                    title: "Appearance"
 
-                    PageTitle { text: "Appearance" }
-
-                    GridLayout {
-                        Layout.fillWidth: true
-                        columns: 2
-                        columnSpacing: 12
-                        rowSpacing: 10
-
+                    FormGrid {
                         Label { text: "Font:" }
                         ComboBox {
                             id: fontBox
@@ -891,17 +1840,116 @@ ApplicationWindow {
                             editable: true
                         }
 
+                        // Preview: a real terminal view (no shell) showing sample output, so it is
+                        // rendered exactly like the terminal. Follows the controls live.
                         Frame {
                             Layout.columnSpan: 2
                             Layout.fillWidth: true
+                            padding: 1
 
-                            Label {
+                            TerminalView {
+                                id: fontPreview
+
+                                // Rows of sample text; the height follows the font and spacing.
+                                readonly property int rows: 4
+                                property real neededHeight: 90
+
+                                // The Frame around it sizes itself from the implicit size.
                                 width: parent.width
-                                text: "The quick brown fox jumps over the lazy dog  0O 1lI {}[] ->"
-                                font.family: fontBox.currentText
-                                font.pointSize: sizeBox.value
-                                elide: Text.ElideRight
+                                implicitHeight: neededHeight
+                                height: neededHeight
+                                // Display only: no keyboard focus, no clicks.
+                                enabled: false
+
+                                function refresh() {
+                                    if (!settingsDialog.visible)
+                                        return;
+                                    session.applySettings(fontBox.currentText, sizeBox.value, false, 100);
+                                    session.setTextLayout(lineSpacingBox.value, paddingBox.value, boldBrightBox.checked);
+                                    session.setThemeColors(settingsDialog.themeColors(settingsDialog.selectedTheme));
+                                    session.setBackgroundOpacity(opacitySlider.value / 100);
+                                    const size = session.gridPixelSize(10, rows);
+                                    if (size.height > 0)
+                                        neededHeight = Math.ceil(size.height);
+                                }
+
+                                Component.onCompleted: {
+                                    session.setCursorStyle(0, false);
+                                    session.setDisplayText(
+                                        "\x1b[?25lThe quick brown fox jumps over the lazy dog  0O 1lI {}[] ->\n"
+                                        + "\x1b[32muser@host\x1b[0m:\x1b[34m~/projects\x1b[0m$ ls --color\n"
+                                        + "\x1b[1;34msrc\x1b[0m  build.sh  \x1b[1mbold\x1b[0m  \x1b[3mitalic\x1b[0m  "
+                                        + "\x1b[31merror\x1b[0m  \x1b[33mwarning\x1b[0m  ┌─┬─┐ ░▒▓█\n"
+                                        + "\x1b[32muser@host\x1b[0m:\x1b[34m~/projects\x1b[0m$");
+                                    refresh();
+                                }
+
+                                Connections {
+                                    target: fontPreview.session
+                                    // Cell size known (or changed): fit the preview's height to the rows.
+                                    function onScreenLinesChanged() { fontPreview.refresh() }
+                                }
                             }
+
+                            // Everything the preview depends on.
+                            Connections {
+                                target: fontBox
+                                function onCurrentTextChanged() { fontPreview.refresh() }
+                            }
+                            Connections {
+                                target: sizeBox
+                                function onValueChanged() { fontPreview.refresh() }
+                            }
+                            Connections {
+                                target: lineSpacingBox
+                                function onValueChanged() { fontPreview.refresh() }
+                            }
+                            Connections {
+                                target: paddingBox
+                                function onValueChanged() { fontPreview.refresh() }
+                            }
+                            Connections {
+                                target: boldBrightBox
+                                function onCheckedChanged() { fontPreview.refresh() }
+                            }
+                            Connections {
+                                target: opacitySlider
+                                function onValueChanged() { fontPreview.refresh() }
+                            }
+                            Connections {
+                                target: settingsDialog
+                                function onSelectedThemeChanged() { fontPreview.refresh() }
+                                function onThemeListChanged() { fontPreview.refresh() }
+                                function onVisibleChanged() { fontPreview.refresh() }
+                            }
+                        }
+
+                        Label { text: "Line spacing:" }
+                        RowLayout {
+                            SpinBox {
+                                id: lineSpacingBox
+                                from: 0
+                                to: 20
+                                editable: true
+                            }
+                            Label { text: "pixels" }
+                        }
+
+                        Label { text: "Padding:" }
+                        RowLayout {
+                            SpinBox {
+                                id: paddingBox
+                                from: 0
+                                to: 40
+                                editable: true
+                            }
+                            Label { text: "pixels around the text" }
+                        }
+
+                        Item { implicitWidth: 1 }
+                        CheckBox {
+                            id: boldBrightBox
+                            text: "Show bold text in bright colors"
                         }
 
                         Label { text: "Background opacity:" }
@@ -930,8 +1978,34 @@ ApplicationWindow {
                                   + "the previous value."
                         }
                     }
+                }
 
-                    Item { Layout.fillHeight: true }
+                // Cursor.
+                SettingsPage {
+                    title: "Cursor"
+
+                    FormGrid {
+                        Label {
+                            Layout.alignment: Qt.AlignTop
+                            Layout.topMargin: 6
+                            text: "Shape:"
+                        }
+                        ColumnLayout {
+                            RadioButton { id: cursorBlockRadio; text: "█  Block" }
+                            RadioButton { id: cursorBeamRadio; text: "▏  I-beam" }
+                            RadioButton { id: cursorUnderlineRadio; text: "▁  Underline" }
+                        }
+
+                        Item { implicitWidth: 1 }
+                        CheckBox {
+                            id: cursorBlinkBox
+                            text: "Blinking cursor"
+                        }
+
+                        Hint {
+                            text: "Programs such as vim can still change the cursor while they run."
+                        }
+                    }
                 }
 
                 // Theme.
@@ -940,8 +2014,9 @@ ApplicationWindow {
 
                     PageTitle { text: "Theme" }
                     Hint {
-                        text: "Colors used inside the terminal. Click a theme to preview it; Cancel "
-                              + "restores the previous one."
+                        text: "Colors used inside the terminal. Click a theme to preview it, double-click "
+                              + "to edit it. Built-in themes can be edited and restored; new and copied "
+                              + "themes are yours to change, rename or delete. Cancel undoes all changes."
                     }
 
                     GridView {
@@ -953,6 +2028,8 @@ ApplicationWindow {
                         cellHeight: 132
                         model: settingsDialog.themeList
                         ScrollBar.vertical: ScrollBar { id: themeScrollBar }
+                        // Scrolling only works once the page is shown and laid out.
+                        onVisibleChanged: if (visible) settingsDialog.revealSelectedTheme()
 
                         // A card drawn in the theme's own colors.
                         delegate: Item {
@@ -987,6 +2064,14 @@ ApplicationWindow {
                                             color: card.colors[1]
                                             font.bold: true
                                             elide: Text.ElideRight
+                                        }
+                                        // "edited" for a changed built-in theme, "custom" for user themes.
+                                        Label {
+                                            visible: !card.modelData.builtin || card.modelData.modified
+                                            text: card.modelData.builtin ? "edited" : "custom"
+                                            color: card.colors[1]
+                                            opacity: 0.6
+                                            font.italic: true
                                         }
                                         Label {
                                             visible: card.selected
@@ -1033,43 +2118,118 @@ ApplicationWindow {
                                     Item { Layout.fillHeight: true }
                                 }
 
-                                TapHandler { onTapped: settingsDialog.selectTheme(card.modelData.id) }
+                                TapHandler {
+                                    onTapped: settingsDialog.selectTheme(card.modelData.id)
+                                    onDoubleTapped: themeEditor.edit(card.modelData.id)
+                                }
                             }
+                        }
+                    }
+
+                    RowLayout {
+                        id: themeActions
+                        Layout.fillWidth: true
+                        readonly property var current: settingsDialog.themeById(settingsDialog.selectedTheme)
+
+                        Button {
+                            text: "New…"
+                            icon.name: "list-add"
+                            onClicked: settingsDialog.newTheme()
+                        }
+                        Button {
+                            text: "Copy…"
+                            icon.name: "edit-copy"
+                            enabled: themeActions.current !== null
+                            onClicked: settingsDialog.copyTheme(settingsDialog.selectedTheme)
+                        }
+                        Button {
+                            text: "Edit…"
+                            icon.name: "document-edit"
+                            enabled: themeActions.current !== null
+                            onClicked: themeEditor.edit(settingsDialog.selectedTheme)
+                        }
+                        Item { Layout.fillWidth: true }
+                        Button {
+                            text: "Restore Original"
+                            icon.name: "edit-undo"
+                            visible: themeActions.current !== null && themeActions.current.builtin
+                            enabled: visible && themeActions.current.modified
+                            onClicked: settingsDialog.restoreTheme(settingsDialog.selectedTheme)
+                        }
+                        Button {
+                            text: "Delete"
+                            icon.name: "edit-delete"
+                            visible: themeActions.current !== null && !themeActions.current.builtin
+                            onClicked: settingsDialog.deleteTheme(settingsDialog.selectedTheme)
                         }
                     }
                 }
 
-                // Window.
-                ColumnLayout {
-                    spacing: 10
-
-                    PageTitle { text: "Window" }
+                // Window & tabs.
+                SettingsPage {
+                    title: "Window & Tabs"
 
                     Label { text: "When Tenebraetermy starts:" }
+                    ButtonGroup { id: startupGroup }
                     RadioButton {
                         id: rememberRadio
+                        ButtonGroup.group: startupGroup
                         text: "Remember the last window size"
-                        checked: true
                     }
                     RadioButton {
                         id: maximizedRadio
+                        ButtonGroup.group: startupGroup
                         text: "Start maximized"
+                    }
+                    RowLayout {
+                        RadioButton {
+                            id: fixedRadio
+                            ButtonGroup.group: startupGroup
+                            text: "Open with a size of"
+                        }
+                        SpinBox {
+                            id: columnsBox
+                            from: 20
+                            to: 500
+                            editable: true
+                            enabled: fixedRadio.checked
+                        }
+                        Label { text: "columns ×" }
+                        SpinBox {
+                            id: rowsBox
+                            from: 5
+                            to: 200
+                            editable: true
+                            enabled: fixedRadio.checked
+                        }
+                        Label { text: "rows" }
                     }
                     Hint {
                         text: maximizedRadio.checked
                               ? "The window always opens maximized. Takes effect the next time it starts."
-                              : "The window opens with the size it had when you last used it, maximized "
-                                + "if it was maximized."
+                              : fixedRadio.checked
+                                ? "The window opens just large enough for that many columns and rows "
+                                  + "(80 × 24 is the classic terminal size). Takes effect the next time it starts."
+                                : "The window opens with the size it had when you last used it, maximized "
+                                  + "if it was maximized."
                     }
 
-                    Item { Layout.fillHeight: true }
+                    RowLayout {
+                        Layout.topMargin: 8
+                        Label { text: "Tab bar:" }
+                        ComboBox {
+                            id: tabBarBox
+                            model: ["Always show", "Show only with more than one tab"]
+                        }
+                    }
+                    Hint {
+                        text: "When the tab bar is hidden, use the keyboard shortcuts for new tabs and Find."
+                    }
                 }
 
-                // Mouse.
-                ColumnLayout {
-                    spacing: 10
-
-                    PageTitle { text: "Mouse" }
+                // Mouse & clipboard.
+                SettingsPage {
+                    title: "Mouse & Clipboard"
 
                     CheckBox {
                         id: swapBox
@@ -1080,19 +2240,59 @@ ApplicationWindow {
                               ? "Middle button opens the context menu, right button pastes from the clipboard."
                               : "Right button opens the context menu, middle button pastes from the clipboard."
                     }
-                    Hint {
-                        text: "In programs that use the mouse (vim, htop…), hold Shift to select text or "
-                              + "open the menu."
+
+                    CheckBox {
+                        id: copyOnSelectBox
+                        text: "Copy selected text to the clipboard automatically"
+                    }
+                    CheckBox {
+                        id: warnPasteBox
+                        text: "Ask before pasting text with several lines"
+                    }
+                    CheckBox {
+                        id: hidePointerBox
+                        text: "Hide the mouse pointer while typing"
                     }
 
-                    Item { Layout.fillHeight: true }
+                    RowLayout {
+                        Label { text: "Mouse wheel scrolls" }
+                        SpinBox {
+                            id: wheelLinesBox
+                            from: 1
+                            to: 20
+                            editable: true
+                        }
+                        Label { text: "lines per step" }
+                    }
+
+                    RowLayout {
+                        Layout.fillWidth: true
+                        Label { text: "Word separators:" }
+                        TextField {
+                            id: wordSeparatorsField
+                            Layout.fillWidth: true
+                            font.family: "monospace"
+                        }
+                        ToolButton {
+                            icon.name: "edit-undo"
+                            text: "Default Word Separators"
+                            display: AbstractButton.IconOnly
+                            onClicked: wordSeparatorsField.text = settingsDialog.session.defaultWordSeparators()
+                            ToolTip.visible: hovered
+                            ToolTip.delay: 600
+                            ToolTip.text: "Restore the default separators"
+                        }
+                    }
+                    Hint {
+                        text: "Double-click selects a word; these characters end it. Triple-click selects a "
+                              + "whole line. In programs that use the mouse (vim, htop…), hold Shift to "
+                              + "select text or open the menu."
+                    }
                 }
 
                 // Scrollback.
-                ColumnLayout {
-                    spacing: 10
-
-                    PageTitle { text: "Scrollback" }
+                SettingsPage {
+                    title: "Scrollback"
 
                     RowLayout {
                         spacing: 8
@@ -1121,7 +2321,48 @@ ApplicationWindow {
                               : "Lines of output kept for scrolling back and searching (default 10,000)."
                     }
 
-                    Item { Layout.fillHeight: true }
+                    CheckBox {
+                        id: scrollOnOutputBox
+                        Layout.topMargin: 8
+                        text: "Jump to the bottom when new output arrives"
+                    }
+                    Hint {
+                        text: "When off, you can read older output while a program keeps printing. Typing "
+                              + "always jumps to the bottom."
+                    }
+                }
+
+                // Bell.
+                SettingsPage {
+                    title: "Bell"
+
+                    RowLayout {
+                        Label { text: "When a program rings the bell:" }
+                        ComboBox {
+                            id: bellBox
+                            model: ["Play the system bell sound", "Flash the terminal", "Sound and flash",
+                                    "Do nothing"]
+                        }
+                    }
+                    Hint {
+                        text: "The sound is the bell set in your desktop's notification settings."
+                    }
+
+                    CheckBox {
+                        id: bellAttentionBox
+                        text: "Mark the tab and ask for attention when a bell rings in the background"
+                        enabled: bellBox.currentIndex !== 3
+                    }
+
+                    Button {
+                        text: "Test Bell"
+                        icon.name: "preferences-desktop-notification-bell"
+                        onClicked: {
+                            const mode = settingsDialog.bellModes[bellBox.currentIndex];
+                            if (mode === "sound" || mode === "both") settingsDialog.session.beep();
+                            if (mode === "visual" || mode === "both") window.currentPane.flash();
+                        }
+                    }
                 }
 
                 // Keyboard shortcuts.
@@ -1213,6 +2454,302 @@ ApplicationWindow {
                         }
                     }
                 }
+            }
+        }
+    }
+
+    // Theme editor: a modal window over Settings. Edits go to the Settings dialog's working copy of
+    // the themes (OK there saves them). Colors use the list order of ThemeColors::to_list.
+    ApplicationWindow {
+        id: themeEditor
+
+        property string themeId: ""
+        property bool builtinTheme: false
+        property var colors: []
+        property bool closingAccepted: false
+        // A theme just made with New/Copy: cancelling the editor removes it again.
+        property bool isNewTheme: false
+
+        readonly property var sections: [
+            { title: "General", slots: [
+                { slot: 0, label: "Background" },
+                { slot: 1, label: "Text" },
+                { slot: 20, label: "Bold text" },
+                { slot: 2, label: "Cursor" },
+                { slot: 3, label: "Selection" }
+            ] },
+            { title: "Normal colors", slots: colorSlots(4) },
+            { title: "Bright colors", slots: colorSlots(12) }
+        ]
+
+        function colorSlots(first) {
+            return ["Black", "Red", "Green", "Yellow", "Blue", "Magenta", "Cyan", "White"]
+                .map((label, i) => ({ slot: first + i, label: label }));
+        }
+
+        function edit(id, isNew) {
+            const theme = settingsDialog.themeById(id);
+            if (!theme)
+                return;
+            themeId = id;
+            builtinTheme = theme.builtin;
+            nameField.text = theme.name;
+            colors = theme.colors.slice();
+            isNewTheme = isNew === true;
+            window.previewThemeColors(colors);
+            closingAccepted = false;
+            show();
+            raise();
+            requestActivate();
+        }
+
+        function setColor(slot, value) {
+            const list = colors.slice();
+            list[slot] = value;
+            colors = list;
+            window.previewThemeColors(colors);
+        }
+
+        function pickColor(slot) {
+            colorPicker.slot = slot;
+            colorPicker.selectedColor = colors[slot];
+            colorPicker.open();
+        }
+
+        function accept() {
+            settingsDialog.saveThemeEdit(themeId, nameField.text.trim(), colors);
+            closingAccepted = true;
+            close();
+        }
+
+        title: (builtinTheme ? "Edit Built-in Theme" : "Edit Theme") + " — " + nameField.text
+        transientParent: settingsDialog
+        modality: Qt.WindowModal
+        flags: Qt.Dialog
+        color: palette.window
+        background: Pane {}
+        width: 860
+        height: 640
+        minimumWidth: 720
+        minimumHeight: 480
+
+        // Closing without OK (Cancel, Esc, the close button) discards the edits, and a theme that
+        // was just created goes away again.
+        onClosing: {
+            if (!closingAccepted && isNewTheme) {
+                settingsDialog.deleteTheme(themeId);
+                settingsDialog.selectTheme(settingsDialog.selectionBeforeNew);
+            }
+            closingAccepted = false;
+            isNewTheme = false;
+            // Back to previewing the theme selected in Settings.
+            window.previewThemeColors(settingsDialog.themeColors(settingsDialog.selectedTheme));
+        }
+
+        Shortcut {
+            sequence: "Escape"
+            onActivated: themeEditor.close()
+        }
+
+        ColorDialog {
+            id: colorPicker
+            property int slot: -1
+            parentWindow: themeEditor
+            title: "Choose Color"
+            onAccepted: themeEditor.setColor(slot, String(selectedColor).toLowerCase())
+        }
+
+        // One color: label, swatch (click to pick) and hex value (type to set).
+        component ColorRow: RowLayout {
+            id: row
+            required property int slot
+            required property string label
+            spacing: 8
+
+            Label {
+                Layout.preferredWidth: 110
+                text: row.label + ":"
+            }
+            Rectangle {
+                implicitWidth: 52
+                implicitHeight: 24
+                radius: 3
+                color: themeEditor.colors[row.slot] || "black"
+                border.width: 1
+                border.color: Qt.rgba(0.5, 0.5, 0.5, 0.7)
+
+                HoverHandler { cursorShape: Qt.PointingHandCursor }
+                TapHandler { onTapped: themeEditor.pickColor(row.slot) }
+                ToolTip.visible: hoverArea.hovered
+                ToolTip.delay: 600
+                ToolTip.text: "Choose a color"
+                HoverHandler { id: hoverArea }
+            }
+            TextField {
+                id: hexField
+                Layout.preferredWidth: 100
+                font.family: "monospace"
+                validator: RegularExpressionValidator { regularExpression: /#?[0-9a-fA-F]{0,6}/ }
+                // Accept "#rrggbb" (the # is optional); anything else goes back to the current color.
+                onEditingFinished: {
+                    const value = (text.startsWith("#") ? text : "#" + text).toLowerCase();
+                    if (/^#[0-9a-f]{6}$/.test(value))
+                        themeEditor.setColor(row.slot, value);
+                    text = themeEditor.colors[row.slot] || "";
+                }
+                Component.onCompleted: text = themeEditor.colors[row.slot] || ""
+                Connections {
+                    target: themeEditor
+                    function onColorsChanged() {
+                        if (!hexField.activeFocus)
+                            hexField.text = themeEditor.colors[row.slot] || "";
+                    }
+                }
+            }
+        }
+
+        ColumnLayout {
+            anchors.fill: parent
+            anchors.margins: 12
+            spacing: 10
+
+            RowLayout {
+                Layout.fillWidth: true
+                Label { text: "Name:" }
+                TextField {
+                    id: nameField
+                    Layout.fillWidth: true
+                    enabled: !themeEditor.builtinTheme
+                    placeholderText: "Theme name"
+                }
+            }
+            Label {
+                Layout.fillWidth: true
+                visible: themeEditor.builtinTheme
+                wrapMode: Text.WordWrap
+                opacity: 0.7
+                text: "Built-in themes keep their name; your changes can be undone with “Restore "
+                      + "Original”. Use Copy to make a separately named version."
+            }
+
+            RowLayout {
+                Layout.fillWidth: true
+                Layout.fillHeight: true
+                spacing: 16
+
+                // The colors.
+                ScrollView {
+                    id: colorScroll
+                    Layout.fillHeight: true
+                    Layout.preferredWidth: 330
+                    clip: true
+                    contentWidth: availableWidth
+
+                    ColumnLayout {
+                        width: colorScroll.availableWidth
+                        spacing: 6
+
+                        Repeater {
+                            model: themeEditor.sections
+                            delegate: ColumnLayout {
+                                id: section
+                                required property var modelData
+                                spacing: 6
+                                Layout.bottomMargin: 8
+
+                                Label {
+                                    text: section.modelData.title
+                                    font.bold: true
+                                }
+                                Repeater {
+                                    model: section.modelData.slots
+                                    delegate: ColorRow {
+                                        required property var modelData
+                                        slot: modelData.slot
+                                        label: modelData.label
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // A sample terminal in the theme being edited.
+                Rectangle {
+                    id: sample
+                    Layout.fillWidth: true
+                    Layout.fillHeight: true
+                    radius: 4
+                    color: themeEditor.colors[0] || "black"
+                    border.width: 1
+                    border.color: Qt.rgba(0.5, 0.5, 0.5, 0.45)
+
+                    function c(slot) { return themeEditor.colors[slot] || "white"; }
+                    function span(slot, text) { return "<span style='color:" + c(slot) + "'>" + text + "</span>"; }
+
+                    ColumnLayout {
+                        anchors.fill: parent
+                        anchors.margins: 14
+                        spacing: 4
+
+                        Repeater {
+                            model: [
+                                sample.span(6, "user@host") + ":" + sample.span(8, "~/projects") + "$ ls",
+                                sample.span(8, "<b>src</b>") + "  " + sample.span(6, "build.sh") + "  README.md  "
+                                    + sample.span(10, "link") + "  " + sample.span(9, "archive.tar"),
+                                sample.span(6, "user@host") + ":" + sample.span(8, "~/projects") + "$ make",
+                                sample.span(5, "error:") + " file not found",
+                                sample.span(7, "warning:") + " option is deprecated",
+                                sample.span(20, "<b>bold text</b>") + "  " + sample.span(9, "magenta")
+                                    + "  " + sample.span(10, "cyan"),
+                                "<span style='background-color:" + sample.c(3) + "'>selected text</span> and plain text",
+                                sample.span(6, "user@host") + ":" + sample.span(8, "~/projects") + "$ "
+                                    + sample.span(2, "█")
+                            ]
+                            delegate: Text {
+                                required property string modelData
+                                Layout.fillWidth: true
+                                textFormat: Text.RichText
+                                font.family: settings.fontFamily !== "" ? settings.fontFamily : "monospace"
+                                font.pointSize: 11
+                                color: sample.c(1)
+                                elide: Text.ElideRight
+                                text: modelData
+                            }
+                        }
+
+                        Item { Layout.fillHeight: true }
+
+                        // The 16 colors.
+                        Repeater {
+                            model: 2
+                            delegate: Row {
+                                id: sampleRow
+                                required property int index
+                                spacing: 4
+                                Repeater {
+                                    model: 8
+                                    delegate: Rectangle {
+                                        required property int index
+                                        width: 26
+                                        height: 16
+                                        radius: 2
+                                        color: sample.c(4 + sampleRow.index * 8 + index)
+                                        border.width: 1
+                                        border.color: Qt.rgba(0.5, 0.5, 0.5, 0.35)
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            DialogButtonBox {
+                Layout.fillWidth: true
+                standardButtons: DialogButtonBox.Ok | DialogButtonBox.Cancel
+                onAccepted: themeEditor.accept()
+                onRejected: themeEditor.close()
             }
         }
     }

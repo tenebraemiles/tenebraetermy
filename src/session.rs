@@ -14,15 +14,16 @@ use alacritty_terminal::index::{Boundary, Column, Direction, Line, Point, Side};
 use alacritty_terminal::selection::{Selection, SelectionType};
 use alacritty_terminal::term::search::{Match, RegexSearch};
 use alacritty_terminal::term::{ClipboardType, Term, TermMode, viewport_to_point};
+use alacritty_terminal::vte::ansi::{CursorShape, CursorStyle};
 use cxx_qt::{CxxQtType, Threading};
-use cxx_qt_lib::{QRectF, QString, QStringList};
+use cxx_qt_lib::{QRectF, QSizeF, QString, QStringList};
 
 use crate::colors::{self, Palette};
 use crate::font::{self, DEFAULT_FONT_SIZE};
-use crate::frame::FrameBuilder;
+use crate::frame::{FrameBuilder, FrameOptions};
 use crate::input::{self, Mods, MouseAction, qt};
 use crate::shortcuts::{Action, Shortcuts};
-use crate::terminal::{TermSize, Terminal, UNLIMITED_HISTORY};
+use crate::terminal::{DEFAULT_WORD_SEPARATORS, Startup, TermOptions, TermSize, Terminal, UNLIMITED_HISTORY};
 
 #[cxx_qt::bridge]
 pub mod qobject {
@@ -33,14 +34,27 @@ pub mod qobject {
         type QRectF = cxx_qt_lib::QRectF;
         include!("cxx-qt-lib/qstringlist.h");
         type QStringList = cxx_qt_lib::QStringList;
+        include!("cxx-qt-lib/qsizef.h");
+        type QSizeF = cxx_qt_lib::QSizeF;
 
         include!("keys.h");
         #[cxx_name = "keySequenceText"]
         fn key_sequence_text(key: i32, modifiers: u32) -> QString;
         #[cxx_name = "keySequenceDisplay"]
         fn key_sequence_display(portable: &QString) -> QString;
+        /// Qt's metrics for a font at a pixel size: advance of "M", ascent, descent, leading.
+        #[cxx_name = "qtFontMetrics"]
+        fn qt_font_metrics(family: &QString, pixel_size: f64, out: &mut [f64]) -> bool;
 
         include!("app.h");
+        /// The settings file's path (user themes are stored in a "themes" folder next to it).
+        #[cxx_name = "configFilePath"]
+        fn config_file_path() -> QString;
+
+        /// Ring the desktop's bell sound (Wayland: xdg-system-bell; KDE plays its bell sound).
+        #[cxx_name = "systemBeep"]
+        fn system_beep();
+
         /// Create the Qt application (desktop style, Vulkan when available), load the QML
         /// interface and run the event loop. Returns the exit code.
         #[cxx_name = "runApplication"]
@@ -75,15 +89,26 @@ pub mod qobject {
         #[qsignal]
         fn exited(self: Pin<&mut TerminalSession>);
 
+        /// The program rang the terminal bell.
+        #[qsignal]
+        fn bell(self: Pin<&mut TerminalSession>);
+
+        /// A shortcut for something the interface does (new tab, split, find...): the action id
+        /// from `src/shortcuts.rs`, e.g. "new-tab" or "split-left-right".
+        #[qsignal]
+        #[cxx_name = "actionRequested"]
+        fn action_requested(self: Pin<&mut TerminalSession>, action: &QString);
+
+        /// A multi-line paste is waiting for `confirmPaste` (setting "warn on multi-line paste").
+        #[qsignal]
+        #[cxx_name = "pasteConfirmationRequested"]
+        fn paste_confirmation_requested(self: Pin<&mut TerminalSession>, lines: i32);
+
         #[qinvokable]
         fn copy(self: Pin<&mut TerminalSession>);
 
         #[qinvokable]
         fn paste(self: Pin<&mut TerminalSession>);
-
-        /// Copy the selection and deselect it (terminal output itself can't be removed).
-        #[qinvokable]
-        fn cut(self: Pin<&mut TerminalSession>);
 
         /// Scroll so the view is `offset` lines up from the bottom (clamped to the history).
         #[qinvokable]
@@ -147,17 +172,112 @@ pub mod qobject {
         #[cxx_name = "keySequenceDisplay"]
         fn key_sequence_display_for(self: &TerminalSession, portable: &QString) -> QString;
 
-        /// Switch the color theme (unknown ids fall back to the default theme).
+        /// What to run and where. The shell starts once this has been called and the view has a
+        /// size. `command` empty = the login shell; `directory` empty = the current directory.
         #[qinvokable]
-        #[cxx_name = "setTheme"]
-        fn set_theme(self: Pin<&mut TerminalSession>, id: &QString);
+        #[cxx_name = "setStartup"]
+        fn set_startup(self: Pin<&mut TerminalSession>, command: &QString, directory: &QString);
+
+        /// Show `text` without starting a shell (a preview, rendered exactly like a terminal).
+        /// Line breaks may be plain "\n"; escape sequences (colors, bold...) work as in a terminal.
+        #[qinvokable]
+        #[cxx_name = "setDisplayText"]
+        fn set_display_text(self: Pin<&mut TerminalSession>, text: &QString);
+
+        /// Cursor shape (0 block, 1 I-beam, 2 underline) and blinking, unless a program sets its own.
+        #[qinvokable]
+        #[cxx_name = "setCursorStyle"]
+        fn set_cursor_style(self: Pin<&mut TerminalSession>, shape: i32, blinking: bool);
+
+        /// Characters that end a word for double-click selection.
+        #[qinvokable]
+        #[cxx_name = "setWordSeparators"]
+        fn set_word_separators(self: Pin<&mut TerminalSession>, separators: &QString);
+
+        #[qinvokable]
+        #[cxx_name = "defaultWordSeparators"]
+        fn default_word_separators(self: &TerminalSession) -> QString;
+
+        /// Extra line spacing and padding (logical pixels), and bold text in bright colors.
+        #[qinvokable]
+        #[cxx_name = "setTextLayout"]
+        fn set_text_layout(
+            self: Pin<&mut TerminalSession>,
+            line_spacing: f64,
+            padding: f64,
+            bold_is_bright: bool,
+        );
+
+        /// Copy selections to the clipboard too, lines per mouse wheel step, jump to the bottom
+        /// on new output, and ask before pasting several lines.
+        #[qinvokable]
+        #[cxx_name = "setBehavior"]
+        fn set_behavior(
+            self: Pin<&mut TerminalSession>,
+            copy_on_select: bool,
+            wheel_lines: i32,
+            scroll_on_output: bool,
+            warn_multiline_paste: bool,
+        );
+
+        /// Answer to `pasteConfirmationRequested`.
+        #[qinvokable]
+        #[cxx_name = "confirmPaste"]
+        fn confirm_paste(self: Pin<&mut TerminalSession>, accept: bool);
+
+        /// Advance the cursor blink (call periodically while focused).
+        #[qinvokable]
+        #[cxx_name = "blinkTick"]
+        fn blink_tick(self: Pin<&mut TerminalSession>);
+
+        /// Name of the program running in the foreground (e.g. "vim"), or "" at the shell prompt.
+        #[qinvokable]
+        #[cxx_name = "runningProgram"]
+        fn running_program(self: &TerminalSession) -> QString;
+
+        /// The shell's current directory, or "".
+        #[qinvokable]
+        #[cxx_name = "currentDirectory"]
+        fn current_directory(self: &TerminalSession) -> QString;
+
+        /// Size in logical pixels the view needs for `columns` x `rows` cells (0x0 if unknown).
+        #[qinvokable]
+        #[cxx_name = "gridPixelSize"]
+        fn grid_pixel_size(self: &TerminalSession, columns: i32, rows: i32) -> QSizeF;
+
+        #[qinvokable]
+        fn beep(self: &TerminalSession);
+
+        /// The folder with the user's theme files.
+        #[qinvokable]
+        #[cxx_name = "themesDirectory"]
+        fn themes_directory(self: &TerminalSession) -> QString;
+
+        /// The user's themes from their files, as JSON `[{id, name, colors}]` (ids are the file
+        /// names, colors in the order of `themeColors`).
+        #[qinvokable]
+        #[cxx_name = "loadUserThemes"]
+        fn load_user_themes(self: &TerminalSession) -> QString;
+
+        /// Write the user's themes (JSON `[{id, name, colors}]`), one file each, removing files of
+        /// themes that are gone. Returns JSON `{"themes": [...]}` with the final ids (file names
+        /// follow the theme names), or `{"error": "..."}`.
+        #[qinvokable]
+        #[cxx_name = "saveUserThemes"]
+        fn save_user_themes(self: &TerminalSession, themes: &QString) -> QString;
+
+        /// Use these theme colors (the list order of `themeColors`). Built-in and user-made themes
+        /// both arrive this way; invalid entries keep the default theme's colors.
+        #[qinvokable]
+        #[cxx_name = "setThemeColors"]
+        fn set_theme_colors(self: Pin<&mut TerminalSession>, colors: &QStringList);
 
         /// Built-in themes as `"id\tName"` entries; the first is the default.
         #[qinvokable]
         fn themes(self: &TerminalSession) -> QStringList;
 
-        /// A theme's colors for previews, as "#rrggbb": background, foreground, cursor, selection,
-        /// then the 16 ANSI colors.
+        /// A built-in theme's colors as "#rrggbb": background, foreground, cursor, selection, the
+        /// 16 ANSI colors (normal then bright), and the bold-text foreground.
         #[qinvokable]
         #[cxx_name = "themeColors"]
         fn theme_colors(self: &TerminalSession, id: &QString) -> QStringList;
@@ -187,7 +307,7 @@ pub mod qobject {
             logical_dpi: f64,
         );
 
-        /// Returns a `KeyAction` code.
+        /// Returns 1 if the key was used (typed or a shortcut), 0 if it was ignored.
         /// `sequence` is the key press as a Qt portable-text key sequence, used to match shortcuts.
         #[cxx_name = "keyPress"]
         fn key_press(
@@ -221,6 +341,10 @@ pub mod qobject {
             pixel_delta: i32,
             modifiers: u32,
         );
+
+        /// Maximum time between clicks of a double/triple click (the desktop's setting).
+        #[cxx_name = "setDoubleClickInterval"]
+        fn set_double_click_interval(self: Pin<&mut TerminalSession>, milliseconds: i32);
 
         #[cxx_name = "setFocused"]
         fn set_focused(self: Pin<&mut TerminalSession>, focused: bool);
@@ -269,21 +393,17 @@ pub mod qobject {
 
 use qobject::TerminalSession;
 
-/// Result of `keyPress`, mirrored in `terminalview.cpp`.
+/// Result of `keyPress`.
 #[repr(i32)]
 enum KeyAction {
     Ignored = 0,
     Handled = 1,
-    NewTab = 2,
-    CloseTab = 3,
-    NextTab = 4,
-    PreviousTab = 5,
-    Find = 6,
 }
 
-/// Padding around the grid, in logical pixels.
-const PADDING: f64 = 4.0;
-const DOUBLE_CLICK: Duration = Duration::from_millis(400);
+/// Default padding around the grid, in logical pixels.
+const DEFAULT_PADDING: f64 = 4.0;
+/// Double-click interval until the view passes the desktop's setting.
+const DEFAULT_DOUBLE_CLICK: Duration = Duration::from_millis(400);
 
 fn vertex_shader() -> &'static [u8] {
     include_bytes!(concat!(env!("OUT_DIR"), "/terminal.vert.qsb"))
@@ -329,7 +449,7 @@ pub struct SessionRust {
     terminal: Option<Terminal>,
     frame: Option<FrameBuilder>,
     palette: Palette,
-    theme_id: &'static str,
+    theme_colors: colors::ThemeColors,
     focused: bool,
     exited: bool,
     dpr: f64,
@@ -342,14 +462,29 @@ pub struct SessionRust {
     font_family: String,
     /// When set, the middle button opens the menu and the right button pastes.
     swap_mouse_buttons: bool,
-    /// Scrollback length in lines.
-    history_lines: usize,
+    /// What to run (None until `setStartup`; the shell waits for it).
+    startup: Option<Startup>,
+    /// Text to show instead of running a shell (`setDisplayText`).
+    display_text: Option<String>,
+    /// Scrollback length, cursor style and word separators.
+    term_options: TermOptions,
+    /// Line spacing and padding in logical pixels.
+    line_spacing: f64,
+    padding: f64,
+    copy_on_select: bool,
+    wheel_lines: f64,
+    scroll_on_output: bool,
+    warn_multiline_paste: bool,
+    pending_paste: Option<String>,
+    /// Whether a blinking cursor is in its visible phase.
+    cursor_blink_on: bool,
     /// Active search, and the current ("focused") match.
     search: Option<RegexSearch>,
     search_focus: Option<FocusedMatch>,
     background_opacity: f32,
     shortcuts: Shortcuts,
     mouse: Mouse,
+    double_click: Duration,
 }
 
 impl Default for SessionRust {
@@ -364,7 +499,7 @@ impl Default for SessionRust {
             terminal: None,
             frame: None,
             palette: Palette::default(),
-            theme_id: colors::DEFAULT_THEME,
+            theme_colors: colors::ThemeColors::from(colors::theme(colors::DEFAULT_THEME)),
             focused: false,
             exited: false,
             dpr: 1.0,
@@ -374,12 +509,23 @@ impl Default for SessionRust {
             px_per_pt: 96.0 / 72.0,
             font_family: String::new(),
             swap_mouse_buttons: false,
-            history_lines: 10_000,
+            startup: None,
+            display_text: None,
+            term_options: TermOptions::default(),
+            line_spacing: 0.0,
+            padding: DEFAULT_PADDING,
+            copy_on_select: false,
+            wheel_lines: 3.0,
+            scroll_on_output: false,
+            warn_multiline_paste: true,
+            pending_paste: None,
+            cursor_blink_on: true,
             search: None,
             search_focus: None,
             background_opacity: 1.0,
             shortcuts: Shortcuts::default(),
             mouse: Mouse::default(),
+            double_click: DEFAULT_DOUBLE_CLICK,
         }
     }
 }
@@ -405,8 +551,22 @@ fn default_title() -> String {
         .unwrap_or_else(|| "shell".to_owned())
 }
 
+/// Qt's own font metrics, used by the font module to lay out cells exactly like Qt lays out text.
+fn qt_reference_metrics(family: &str, pixel_size: f32) -> Option<font::ReferenceMetrics> {
+    let mut out = [0.0f64; 4];
+    qobject::qt_font_metrics(&QString::from(family), pixel_size as f64, &mut out).then(|| {
+        font::ReferenceMetrics {
+            advance: out[0] as f32,
+            ascent: out[1] as f32,
+            descent: out[2] as f32,
+            leading: out[3] as f32,
+        }
+    })
+}
+
 impl cxx_qt::Initialize for TerminalSession {
     fn initialize(mut self: Pin<&mut Self>) {
+        font::set_reference_metrics(qt_reference_metrics);
         let thread = self.qt_thread();
         self.as_mut().rust_mut().thread = Some(thread);
     }
@@ -416,11 +576,25 @@ impl SessionRust {
     /// Font size in device pixels. Sizes are in points, like everywhere else in Qt/KDE, so the
     /// terminal matches the settings preview and other applications at the same size.
     fn font_px(&self) -> f32 {
-        self.font_pt * self.px_per_pt * self.dpr as f32
+        // Like Qt: the point size becomes a whole number of logical pixels (16 pt at 96 DPI is
+        // 21 px, not 21.33), then the device pixel ratio applies. This keeps the terminal's text
+        // exactly as large as the same font in Qt/KDE applications and the settings preview.
+        (self.font_pt * self.px_per_pt).round() * self.dpr as f32
     }
 
     fn padding(&self) -> f32 {
-        (PADDING * self.dpr).round() as f32
+        (self.padding * self.dpr).round() as f32
+    }
+
+    fn apply_term_options(&mut self) {
+        let options = self.term_options.clone();
+        if let Some(terminal) = &mut self.terminal {
+            terminal.set_options(options);
+        }
+    }
+
+    fn line_spacing_px(&self) -> f32 {
+        (self.line_spacing * self.dpr) as f32
     }
 
     fn mode(&self) -> TermMode {
@@ -492,6 +666,9 @@ impl qobject::TerminalSession {
         match event {
             Event::Wakeup => {
                 self.wakeup_pending.store(false, Ordering::Release);
+                if self.scroll_on_output {
+                    self.scroll(Scroll::Bottom);
+                }
                 self.refresh();
             },
             Event::MouseCursorDirty | Event::CursorBlinkingChange => self.redraw_requested(),
@@ -516,7 +693,7 @@ impl qobject::TerminalSession {
                     self.write(format(terminal.window_size_info()).into_bytes());
                 }
             },
-            Event::Bell => {},
+            Event::Bell => self.bell(),
             Event::ChildExit(_) | Event::Exit => {
                 if !self.exited {
                     self.as_mut().rust_mut().exited = true;
@@ -539,10 +716,18 @@ impl qobject::TerminalSession {
             this.dpr = dpr;
             this.px_per_pt = px_per_pt;
             let font_px = this.font_px();
+            let spacing = this.line_spacing_px();
             match &mut this.frame {
-                Some(frame) if scale_changed => frame.set_font_size(font_px),
+                Some(frame) if scale_changed => {
+                    frame.set_font_size(font_px);
+                    frame.set_line_spacing(spacing);
+                },
                 Some(_) => {},
-                None => this.frame = Some(FrameBuilder::new(&this.font_family, font_px)),
+                None => {
+                    let mut frame = FrameBuilder::new(&this.font_family, font_px);
+                    frame.set_line_spacing(spacing);
+                    this.frame = Some(frame);
+                },
             }
         }
         self.as_mut().update_grid();
@@ -554,15 +739,21 @@ impl qobject::TerminalSession {
             return;
         };
         let cell = frame.cell();
-        let (cw, ch) = (cell.width as u16, cell.height as u16);
+        let (cw, ch) = (cell.width.round() as u16, cell.height.round() as u16);
 
         if let Some(terminal) = self.as_mut().rust_mut().terminal.as_mut() {
             terminal.resize(size, cw, ch);
-        } else if let Some(thread) = self.thread.clone() {
+        } else if let (Some(thread), Some(text)) = (self.thread.clone(), self.display_text.clone()) {
+            let proxy = EventProxy { thread, wakeup_pending: self.wakeup_pending.clone() };
+            let options = self.term_options.clone();
+            let terminal = Terminal::new_display(proxy, size, cw, ch, options, &text);
+            self.as_mut().rust_mut().terminal = Some(terminal);
+        } else if let (Some(thread), Some(startup)) = (self.thread.clone(), self.startup.clone()) {
             // Start the shell only once the real size is known, so it never sees a bogus size.
             let proxy = EventProxy { thread, wakeup_pending: self.wakeup_pending.clone() };
             log::debug!("starting shell with {size:?}");
-            match Terminal::new(proxy, size, cw, ch, 0, self.history_lines) {
+            let options = self.term_options.clone();
+            match Terminal::new(proxy, size, cw, ch, &startup, options) {
                 Ok(terminal) => self.as_mut().rust_mut().terminal = Some(terminal),
                 Err(e) => {
                     log::error!("failed to spawn shell: {e}");
@@ -623,18 +814,34 @@ impl qobject::TerminalSession {
         }
     }
 
-    fn paste(mut self: Pin<&mut Self>) {
+    fn paste(self: Pin<&mut Self>) {
         let text = qobject::clipboard_text(false).to_string();
+        self.paste_checked(text);
+    }
+
+    /// Paste, first asking for confirmation if the text has several lines and the setting is on.
+    fn paste_checked(mut self: Pin<&mut Self>, text: String) {
+        if text.is_empty() {
+            return;
+        }
+        let lines = text.trim_end_matches(['\n', '\r']).lines().count();
+        if self.warn_multiline_paste && lines > 1 {
+            self.as_mut().rust_mut().pending_paste = Some(text);
+            self.paste_confirmation_requested(lines as i32);
+            return;
+        }
         self.paste_text(&text);
         self.as_mut().update_scroll_state();
     }
 
-    fn cut(mut self: Pin<&mut Self>) {
-        self.as_mut().copy();
-        if let Some(terminal) = &self.terminal {
-            terminal.term.lock().selection = None;
+    fn confirm_paste(mut self: Pin<&mut Self>, accept: bool) {
+        // Declining just drops the pending text.
+        if let Some(text) = self.as_mut().rust_mut().pending_paste.take()
+            && accept
+        {
+            self.paste_text(&text);
+            self.as_mut().update_scroll_state();
         }
-        self.redraw_requested();
     }
 
     fn set_search(mut self: Pin<&mut Self>, pattern: &QString) -> i32 {
@@ -723,12 +930,129 @@ impl qobject::TerminalSession {
         }
     }
 
-    fn set_theme(mut self: Pin<&mut Self>, id: &QString) {
-        let theme = colors::theme(&id.to_string());
-        if theme.id != self.theme_id {
+    fn set_startup(mut self: Pin<&mut Self>, command: &QString, directory: &QString) {
+        let command = command.to_string();
+        let directory = directory.to_string();
+        let startup = Startup {
+            command: Some(command.trim().to_owned()).filter(|c| !c.is_empty()),
+            working_directory: Some(directory.trim()).filter(|d| !d.is_empty()).map(Into::into),
+        };
+        self.as_mut().rust_mut().startup = Some(startup);
+        // Starts the shell if the view already has a size.
+        self.update_grid();
+    }
+
+    fn set_display_text(mut self: Pin<&mut Self>, text: &QString) {
+        // A terminal needs "\r\n" to start the next line at the left edge.
+        let text = text.to_string().replace("\r\n", "\n").replace('\n', "\r\n");
+        {
             let mut this = self.as_mut().rust_mut();
-            this.theme_id = theme.id;
-            this.palette = Palette::new(theme);
+            this.display_text = Some(text);
+            if let Some(terminal) = this.terminal.take() {
+                terminal.shutdown();
+            }
+        }
+        self.update_grid();
+    }
+
+    fn set_cursor_style(mut self: Pin<&mut Self>, shape: i32, blinking: bool) {
+        let shape = match shape {
+            1 => CursorShape::Beam,
+            2 => CursorShape::Underline,
+            _ => CursorShape::Block,
+        };
+        {
+            let mut this = self.as_mut().rust_mut();
+            this.term_options.cursor_style = CursorStyle { shape, blinking };
+            this.cursor_blink_on = true;
+            this.apply_term_options();
+        }
+        self.redraw_requested();
+    }
+
+    fn set_word_separators(mut self: Pin<&mut Self>, separators: &QString) {
+        let mut this = self.as_mut().rust_mut();
+        this.term_options.word_separators = separators.to_string();
+        this.apply_term_options();
+    }
+
+    fn default_word_separators(&self) -> QString {
+        QString::from(DEFAULT_WORD_SEPARATORS)
+    }
+
+    fn set_text_layout(mut self: Pin<&mut Self>, line_spacing: f64, padding: f64, bold_is_bright: bool) {
+        {
+            let mut this = self.as_mut().rust_mut();
+            this.line_spacing = line_spacing.clamp(0.0, 40.0);
+            this.padding = padding.clamp(0.0, 100.0);
+            this.palette.bold_is_bright = bold_is_bright;
+            let spacing = this.line_spacing_px();
+            if let Some(frame) = &mut this.frame {
+                frame.set_line_spacing(spacing);
+            }
+        }
+        // Cell height and padding decide how many rows and columns fit.
+        self.update_grid();
+    }
+
+    fn set_behavior(
+        mut self: Pin<&mut Self>,
+        copy_on_select: bool,
+        wheel_lines: i32,
+        scroll_on_output: bool,
+        warn_multiline_paste: bool,
+    ) {
+        let mut this = self.as_mut().rust_mut();
+        this.copy_on_select = copy_on_select;
+        this.wheel_lines = wheel_lines.clamp(1, 50) as f64;
+        this.scroll_on_output = scroll_on_output;
+        this.warn_multiline_paste = warn_multiline_paste;
+    }
+
+    fn blink_tick(mut self: Pin<&mut Self>) {
+        let blinking = self.focused
+            && self.terminal.as_ref().is_some_and(|t| t.term.lock().cursor_style().blinking);
+        let visible = !blinking || !self.cursor_blink_on;
+        if visible != self.cursor_blink_on {
+            self.as_mut().rust_mut().cursor_blink_on = visible;
+            self.redraw_requested();
+        }
+    }
+
+    fn running_program(&self) -> QString {
+        let name = self.terminal.as_ref().and_then(|t| t.foreground_program());
+        QString::from(&name.unwrap_or_default())
+    }
+
+    fn current_directory(&self) -> QString {
+        let dir = self.terminal.as_ref().and_then(|t| t.current_directory());
+        QString::from(&dir.map(|d| d.to_string_lossy().into_owned()).unwrap_or_default())
+    }
+
+    fn grid_pixel_size(&self, columns: i32, rows: i32) -> QSizeF {
+        let Some(frame) = &self.frame else { return QSizeF::new(0.0, 0.0) };
+        let cell = frame.cell();
+        let pad = 2.0 * self.padding() as f64;
+        // One extra device pixel so rounding never loses a column or row.
+        let width = columns.max(2) as f64 * cell.width as f64 + pad + 1.0;
+        let height = rows.max(1) as f64 * cell.height as f64 + pad + 1.0;
+        QSizeF::new(width / self.dpr, height / self.dpr)
+    }
+
+    fn beep(&self) {
+        qobject::system_beep();
+    }
+
+    fn set_theme_colors(mut self: Pin<&mut Self>, list: &QStringList) {
+        let parsed: Vec<Option<u32>> = list.iter().map(|c| colors::parse_hex(&c.to_string())).collect();
+        let default = colors::ThemeColors::from(colors::theme(colors::DEFAULT_THEME));
+        let theme = colors::ThemeColors::from_list(&parsed, &default);
+        if theme != self.theme_colors {
+            let mut this = self.as_mut().rust_mut();
+            this.theme_colors = theme;
+            let bold_is_bright = this.palette.bold_is_bright;
+            this.palette = Palette::new(&theme);
+            this.palette.bold_is_bright = bold_is_bright;
             self.redraw_requested();
         }
     }
@@ -737,13 +1061,32 @@ impl qobject::TerminalSession {
         colors::THEMES.iter().map(|t| QString::from(&format!("{}\t{}", t.id, t.name))).collect()
     }
 
+    fn themes_directory(&self) -> QString {
+        QString::from(&user_themes_dir().to_string_lossy().into_owned())
+    }
+
+    fn load_user_themes(&self) -> QString {
+        let themes = crate::themes::load(&user_themes_dir());
+        QString::from(&serde_json::to_string(&themes).unwrap_or_else(|_| "[]".to_owned()))
+    }
+
+    fn save_user_themes(&self, themes: &QString) -> QString {
+        let result = serde_json::from_str::<Vec<crate::themes::UserTheme>>(&themes.to_string())
+            .map_err(|e| e.to_string())
+            .and_then(|list| crate::themes::save(&user_themes_dir(), &list).map_err(|e| e.to_string()));
+        let reply = match result {
+            Ok(saved) => serde_json::json!({ "themes": saved }),
+            Err(error) => {
+                log::error!("saving themes failed: {error}");
+                serde_json::json!({ "error": error })
+            },
+        };
+        QString::from(&reply.to_string())
+    }
+
     fn theme_colors(&self, id: &QString) -> QStringList {
-        let theme = colors::theme(&id.to_string());
-        [theme.background, theme.foreground, theme.cursor, theme.selection]
-            .iter()
-            .chain(theme.ansi.iter())
-            .map(|c| QString::from(&format!("#{c:06x}")))
-            .collect()
+        let theme = colors::ThemeColors::from(colors::theme(&id.to_string()));
+        theme.to_list().iter().map(|&c| QString::from(&colors::to_hex(c))).collect()
     }
 
     fn has_selection(&self) -> bool {
@@ -762,12 +1105,9 @@ impl qobject::TerminalSession {
         {
             let mut this = self.as_mut().rust_mut();
             this.swap_mouse_buttons = swap_mouse_buttons;
-            this.history_lines =
+            this.term_options.history_lines =
                 if history_lines < 0 { UNLIMITED_HISTORY } else { history_lines as usize };
-            let history = this.history_lines;
-            if let Some(terminal) = &mut this.terminal {
-                terminal.set_history(history);
-            }
+            this.apply_term_options();
             this.font_family = family.to_string();
             this.base_pt = (size as f32).clamp(5.0, 72.0);
             this.font_pt = this.base_pt;
@@ -816,7 +1156,8 @@ impl qobject::TerminalSession {
                 KeyAction::Handled
             },
         };
-        // Typing jumps back to the live output; keep the scroll bar in sync.
+        // Typing shows the cursor and jumps back to the live output; keep the scroll bar in sync.
+        self.as_mut().rust_mut().cursor_blink_on = true;
         self.as_mut().update_scroll_state();
         action as i32
     }
@@ -824,11 +1165,19 @@ impl qobject::TerminalSession {
     /// Perform a shortcut action. Tab and search actions are handled by the UI (returned codes).
     fn run_shortcut(mut self: Pin<&mut Self>, action: Action) -> KeyAction {
         match action {
-            Action::NewTab => return KeyAction::NewTab,
-            Action::CloseTab => return KeyAction::CloseTab,
-            Action::NextTab => return KeyAction::NextTab,
-            Action::PreviousTab => return KeyAction::PreviousTab,
-            Action::Find => return KeyAction::Find,
+            // Things the interface does (tabs, panes, search): handled in QML.
+            Action::NewTab
+            | Action::CloseTab
+            | Action::NextTab
+            | Action::PreviousTab
+            | Action::Find
+            | Action::SplitLeftRight
+            | Action::SplitTopBottom
+            | Action::ClosePane
+            | Action::FocusPaneLeft
+            | Action::FocusPaneRight
+            | Action::FocusPaneUp
+            | Action::FocusPaneDown => self.action_requested(&QString::from(action.id())),
             Action::Copy => self.as_mut().copy(),
             Action::Paste => self.as_mut().paste(),
             Action::ZoomIn => {
@@ -882,6 +1231,7 @@ impl qobject::TerminalSession {
         if !text.is_empty() {
             self.scroll(Scroll::Bottom);
             self.write(text.into_bytes());
+            self.as_mut().rust_mut().cursor_blink_on = true;
             self.as_mut().update_scroll_state();
         }
     }
@@ -910,7 +1260,7 @@ impl qobject::TerminalSession {
                 let ty = {
                     let mut this = self.as_mut().rust_mut();
                     this.mouse.clicks = match this.mouse.last_click {
-                        Some((t, cell)) if now - t < DOUBLE_CLICK && cell == (col, line) => {
+                        Some((t, cell)) if now - t < this.double_click && cell == (col, line) => {
                             this.mouse.clicks % 3 + 1
                         },
                         _ => 1,
@@ -949,9 +1299,14 @@ impl qobject::TerminalSession {
         }
 
         if button == qt::LEFT_BUTTON {
-            // Selected text goes to the primary selection.
+            // Selected text goes to the primary selection, and to the clipboard with
+            // "copy on select".
             if let Some(text) = self.selection_text() {
-                qobject::set_clipboard_text(&QString::from(&text), true);
+                let text = QString::from(&text);
+                qobject::set_clipboard_text(&text, true);
+                if self.copy_on_select {
+                    qobject::set_clipboard_text(&text, false);
+                }
             }
         }
     }
@@ -996,7 +1351,7 @@ impl qobject::TerminalSession {
             this.mouse.scroll_accum += if pixel_delta != 0 {
                 pixel_delta as f64 * this.dpr / cell_height
             } else {
-                angle_delta as f64 / 120.0 * 3.0
+                angle_delta as f64 / 120.0 * this.wheel_lines
             };
             let lines = this.mouse.scroll_accum.trunc();
             this.mouse.scroll_accum -= lines;
@@ -1028,8 +1383,15 @@ impl qobject::TerminalSession {
         }
     }
 
+    fn set_double_click_interval(mut self: Pin<&mut Self>, milliseconds: i32) {
+        if milliseconds > 0 {
+            self.as_mut().rust_mut().double_click = Duration::from_millis(milliseconds as u64);
+        }
+    }
+
     fn set_focused(mut self: Pin<&mut Self>, focused: bool) {
         self.as_mut().rust_mut().focused = focused;
+        self.as_mut().rust_mut().cursor_blink_on = true;
         if let Some(terminal) = &self.terminal {
             let report = {
                 let mut term = terminal.term.lock();
@@ -1069,14 +1431,14 @@ impl qobject::TerminalSession {
             Some(terminal) => {
                 let term = terminal.term.lock();
                 let focus = this.search_focus.map(|f| f.to_match(&term));
-                frame.build(
-                    &term,
-                    &this.palette,
-                    this.focused,
-                    pad,
-                    this.search.as_mut(),
-                    focus.as_ref(),
-                );
+                let options = FrameOptions {
+                    focused: this.focused,
+                    padding: pad,
+                    cursor_visible: this.cursor_blink_on,
+                    search: this.search.as_mut(),
+                    search_focus: focus.as_ref(),
+                };
+                frame.build(&term, &this.palette, options);
             },
             None => {
                 frame.instances.clear();
@@ -1139,6 +1501,11 @@ impl FocusedMatch {
         let point = |(line, column): (i64, Column)| Point::new(Line((line - history) as i32), column);
         point(self.start)..=point(self.end)
     }
+}
+
+/// Folder of the user's theme files, next to the settings file.
+fn user_themes_dir() -> std::path::PathBuf {
+    crate::themes::directory(std::path::Path::new(&qobject::config_file_path().to_string()))
 }
 
 /// Bottom-right (`bottom`) or top-left cell of the visible part of the grid.

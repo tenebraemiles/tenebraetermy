@@ -4,6 +4,7 @@
 #include <QtCore/QDir>
 #include <QtCore/QFileInfo>
 #include <QtCore/QLibraryInfo>
+#include <QtCore/QSettings>
 #include <QtCore/QStandardPaths>
 #include <QtCore/QUrl>
 #include <QtCore/QtGlobal>
@@ -16,6 +17,20 @@
 #include <QtWidgets/QApplication>
 #include <rhi/qrhi.h>
 #include <rhi/qrhi_platform.h>
+
+// Path of the settings file (what QML's Settings and QSettings use), e.g.
+// ~/.config/tenebraetermy/tenebraetermy.conf. User themes live in a folder next to it.
+inline QString configFilePath()
+{
+    return QSettings().fileName();
+}
+
+// The desktop's bell sound. On Wayland, Qt uses the xdg-system-bell protocol, so KDE plays the
+// bell configured in its notification settings.
+inline void systemBeep()
+{
+    QApplication::beep();
+}
 
 // Make Qt Quick render with Vulkan when it works on this machine, otherwise keep Qt's default
 // (OpenGL). Must be called after the application object exists and before any window does.

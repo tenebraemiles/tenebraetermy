@@ -23,10 +23,17 @@ pub enum Action {
     ScrollPageDown,
     ScrollTop,
     ScrollBottom,
+    SplitLeftRight,
+    SplitTopBottom,
+    ClosePane,
+    FocusPaneLeft,
+    FocusPaneRight,
+    FocusPaneUp,
+    FocusPaneDown,
 }
 
 impl Action {
-    pub const ALL: [Action; 14] = [
+    pub const ALL: [Action; 21] = [
         Action::NewTab,
         Action::CloseTab,
         Action::NextTab,
@@ -41,6 +48,13 @@ impl Action {
         Action::ScrollPageDown,
         Action::ScrollTop,
         Action::ScrollBottom,
+        Action::SplitLeftRight,
+        Action::SplitTopBottom,
+        Action::ClosePane,
+        Action::FocusPaneLeft,
+        Action::FocusPaneRight,
+        Action::FocusPaneUp,
+        Action::FocusPaneDown,
     ];
 
     pub fn id(self) -> &'static str {
@@ -59,6 +73,13 @@ impl Action {
             Action::ScrollPageDown => "scroll-page-down",
             Action::ScrollTop => "scroll-top",
             Action::ScrollBottom => "scroll-bottom",
+            Action::SplitLeftRight => "split-left-right",
+            Action::SplitTopBottom => "split-top-bottom",
+            Action::ClosePane => "close-pane",
+            Action::FocusPaneLeft => "focus-pane-left",
+            Action::FocusPaneRight => "focus-pane-right",
+            Action::FocusPaneUp => "focus-pane-up",
+            Action::FocusPaneDown => "focus-pane-down",
         }
     }
 
@@ -83,6 +104,14 @@ impl Action {
             Action::ScrollPageDown => &["Shift+PgDown"],
             Action::ScrollTop => &["Shift+Home"],
             Action::ScrollBottom => &["Shift+End"],
+            // Split and pane navigation keys as in Terminator.
+            Action::SplitLeftRight => &["Ctrl+Shift+E"],
+            Action::SplitTopBottom => &["Ctrl+Shift+O"],
+            Action::ClosePane => &["Ctrl+Shift+X"],
+            Action::FocusPaneLeft => &["Alt+Left"],
+            Action::FocusPaneRight => &["Alt+Right"],
+            Action::FocusPaneUp => &["Alt+Up"],
+            Action::FocusPaneDown => &["Alt+Down"],
         }
     }
 }

@@ -112,6 +112,79 @@ pub const THEMES: &[Theme] = &[
     },
 ];
 
+/// The colors of a theme, built-in or user-made. Colors are 0xRRGGBB.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ThemeColors {
+    pub background: u32,
+    pub foreground: u32,
+    pub bright_foreground: u32,
+    pub cursor: u32,
+    pub selection: u32,
+    pub ansi: [u32; 16],
+}
+
+/// Number of colors in a theme's color list (see `ThemeColors::to_list`).
+pub const THEME_COLOR_COUNT: usize = 21;
+
+impl From<&Theme> for ThemeColors {
+    fn from(theme: &Theme) -> Self {
+        Self {
+            background: theme.background,
+            foreground: theme.foreground,
+            bright_foreground: theme.bright_foreground,
+            cursor: theme.cursor,
+            selection: theme.selection,
+            ansi: theme.ansi,
+        }
+    }
+}
+
+impl ThemeColors {
+    /// The colors as a list: background, foreground, cursor, selection, the 16 ANSI colors
+    /// (normal then bright), and the bold-text foreground. This order is shared with the QML
+    /// interface (theme cards and the theme editor).
+    pub fn to_list(self) -> [u32; THEME_COLOR_COUNT] {
+        let mut list = [0; THEME_COLOR_COUNT];
+        list[0] = self.background;
+        list[1] = self.foreground;
+        list[2] = self.cursor;
+        list[3] = self.selection;
+        list[4..20].copy_from_slice(&self.ansi);
+        list[20] = self.bright_foreground;
+        list
+    }
+
+    /// The reverse of `to_list`. Missing or invalid entries keep the colors of `fallback`.
+    pub fn from_list(list: &[Option<u32>], fallback: &ThemeColors) -> Self {
+        let mut colors = fallback.to_list();
+        for (slot, value) in colors.iter_mut().zip(list) {
+            if let Some(value) = value {
+                *slot = value & 0xff_ffff;
+            }
+        }
+        let mut ansi = [0; 16];
+        ansi.copy_from_slice(&colors[4..20]);
+        Self {
+            background: colors[0],
+            foreground: colors[1],
+            cursor: colors[2],
+            selection: colors[3],
+            ansi,
+            bright_foreground: colors[20],
+        }
+    }
+}
+
+/// Parse "#rrggbb" (or "rrggbb").
+pub fn parse_hex(text: &str) -> Option<u32> {
+    let hex = text.trim().trim_start_matches('#');
+    (hex.len() == 6).then(|| u32::from_str_radix(hex, 16).ok()).flatten()
+}
+
+pub fn to_hex(color: u32) -> String {
+    format!("#{:06x}", color & 0xff_ffff)
+}
+
 /// The theme with this id, or the default one.
 pub fn theme(id: &str) -> &'static Theme {
     THEMES.iter().find(|t| t.id == id).unwrap_or(&THEMES[0])
@@ -129,16 +202,18 @@ pub const SEARCH_FG: Rgb = rgb(0x111218);
 pub struct Palette {
     colors: [Rgb; COUNT],
     selection: Rgb,
+    /// Show bold text in the bright variant of its color (otherwise only the font is bold).
+    pub bold_is_bright: bool,
 }
 
 impl Default for Palette {
     fn default() -> Self {
-        Self::new(theme(DEFAULT_THEME))
+        Self::new(&ThemeColors::from(theme(DEFAULT_THEME)))
     }
 }
 
 impl Palette {
-    pub fn new(theme: &Theme) -> Self {
+    pub fn new(theme: &ThemeColors) -> Self {
         let mut colors = [Rgb::default(); COUNT];
         for (slot, &hex) in colors.iter_mut().zip(theme.ansi.iter()) {
             *slot = rgb(hex);
@@ -171,7 +246,7 @@ impl Palette {
             colors[NamedColor::DimBlack as usize + i] = dim(rgb(theme.ansi[i]));
         }
 
-        Self { colors, selection: rgb(theme.selection) }
+        Self { colors, selection: rgb(theme.selection), bold_is_bright: true }
     }
 
     pub fn selection(&self) -> Rgb {
@@ -200,6 +275,7 @@ impl Palette {
 
     /// Resolve a foreground color, applying bold-as-bright and dim attributes.
     pub fn resolve_fg(&self, overrides: &Colors, color: Color, bold: bool, dimmed: bool) -> Rgb {
+        let bold = bold && self.bold_is_bright;
         let color = match color {
             Color::Named(n) if bold && (n as usize) < 8 => Color::Indexed(n as u8 + 8),
             Color::Indexed(i) if bold && i < 8 => Color::Indexed(i + 8),
@@ -230,5 +306,25 @@ mod tests {
             assert_ne!(theme.foreground, theme.background, "{}: unreadable text", theme.id);
         }
         assert_eq!(super::theme("no-such-theme").id, DEFAULT_THEME);
+    }
+
+    #[test]
+    fn theme_colors_round_trip() {
+        let original = ThemeColors::from(theme("ember"));
+        let list: Vec<Option<u32>> = original.to_list().iter().map(|&c| Some(c)).collect();
+        assert_eq!(ThemeColors::from_list(&list, &ThemeColors::from(theme(DEFAULT_THEME))), original);
+
+        // Bad or missing entries fall back.
+        let fallback = ThemeColors::from(theme(DEFAULT_THEME));
+        let partial = ThemeColors::from_list(&[Some(0x123456), None], &fallback);
+        assert_eq!(partial.background, 0x123456);
+        assert_eq!(partial.foreground, fallback.foreground);
+        assert_eq!(partial.bright_foreground, fallback.bright_foreground);
+
+        assert_eq!(parse_hex("#a0B1c2"), Some(0xa0b1c2));
+        assert_eq!(parse_hex("a0b1c2"), Some(0xa0b1c2));
+        assert_eq!(parse_hex("#a0b1"), None);
+        assert_eq!(parse_hex("#zzzzzz"), None);
+        assert_eq!(to_hex(0x0a0b0c), "#0a0b0c");
     }
 }

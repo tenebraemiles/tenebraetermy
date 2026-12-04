@@ -51,6 +51,20 @@ impl Instance {
     }
 }
 
+/// How to draw a frame, beyond the terminal contents.
+pub struct FrameOptions<'a> {
+    /// Whether the view has keyboard focus (unfocused views show a hollow cursor).
+    pub focused: bool,
+    /// Space around the grid, in device pixels.
+    pub padding: f32,
+    /// False during the "off" phase of a blinking cursor.
+    pub cursor_visible: bool,
+    /// With an active search, every match near the viewport is highlighted...
+    pub search: Option<&'a mut RegexSearch>,
+    /// ...and the current match stands out.
+    pub search_focus: Option<&'a Match>,
+}
+
 pub struct FrameBuilder {
     pub fonts: Fonts,
     pub atlas: Atlas,
@@ -89,6 +103,10 @@ impl FrameBuilder {
         self.atlas.clear();
     }
 
+    pub fn set_line_spacing(&mut self, px: f32) {
+        self.fonts.set_line_spacing(px);
+    }
+
     pub fn set_font(&mut self, family: &str, px: f32) {
         self.fonts.set_font(family, px);
         self.atlas.clear();
@@ -106,24 +124,14 @@ impl FrameBuilder {
     }
 
     /// Build the frame from the terminal state. Call while holding the term lock.
-    ///
-    /// With an active `search`, every match near the viewport is highlighted and `focus` (the
-    /// current match) stands out.
-    pub fn build<T: EventListener>(
-        &mut self,
-        term: &Term<T>,
-        palette: &Palette,
-        focused: bool,
-        padding: f32,
-        search: Option<&mut RegexSearch>,
-        focus: Option<&Match>,
-    ) {
+    pub fn build<T: EventListener>(&mut self, term: &Term<T>, palette: &Palette, options: FrameOptions) {
+        let FrameOptions { focused, padding, cursor_visible, search, search_focus } = options;
         self.atlas.clear_uploads();
         self.find_visible_matches(term, search);
-        if self.build_inner(term, palette, focused, padding, focus).is_err() {
+        if self.build_inner(term, palette, focused, padding, search_focus, cursor_visible).is_err() {
             // Atlas overflowed: start fresh and rebuild once.
             self.atlas.clear();
-            if self.build_inner(term, palette, focused, padding, focus).is_err() {
+            if self.build_inner(term, palette, focused, padding, search_focus, cursor_visible).is_err() {
                 log::warn!("glyph atlas too small for current frame");
             }
         }
@@ -153,6 +161,7 @@ impl FrameBuilder {
         focused: bool,
         pad: f32,
         focus: Option<&Match>,
+        cursor_visible: bool,
     ) -> Result<(), AtlasFull> {
         self.backgrounds.clear();
         self.glyphs.clear();
@@ -162,7 +171,11 @@ impl FrameBuilder {
         let content = term.renderable_content();
         let overrides = content.colors;
         let offset = content.display_offset as i32;
-        let cursor = content.cursor;
+        let mut cursor = content.cursor;
+        // The "off" phase of a blinking cursor.
+        if !cursor_visible {
+            cursor.shape = CursorShape::Hidden;
+        }
         let cursor_row = cursor.point.line.0 + offset;
         let cursor_col = cursor.point.column.0;
         let selection = content.selection;
@@ -264,10 +277,13 @@ impl FrameBuilder {
             ));
 
             for sg in &shaped {
-                let Some(ag) = self.atlas.get(sg.key, &mut self.fonts)? else {
+                // Exact (fractional) pen position: the glyph is rasterized for that sub-pixel
+                // offset and lands on whole pixels, so it stays sharp.
+                let (key, gx, gy) = sg.place(x, y + m.baseline);
+                let Some(ag) = self.atlas.get(key, &mut self.fonts)? else {
                     continue;
                 };
-                let mut pos = [x + sg.x as f32 + ag.left, y + m.baseline + sg.y as f32 - ag.top];
+                let mut pos = [gx as f32 + ag.left, gy as f32 - ag.top];
                 let mut size = ag.size;
 
                 // Color bitmaps (emoji) often come in fixed large strikes: fit them to the cell.

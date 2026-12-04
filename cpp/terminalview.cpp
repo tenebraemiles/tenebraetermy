@@ -4,7 +4,9 @@
 #include <QtGui/QKeyEvent>
 #include <QtGui/QKeySequence>
 #include <QtGui/QMatrix4x4>
+#include <QtGui/QGuiApplication>
 #include <QtGui/QScreen>
+#include <QtGui/QStyleHints>
 #include <QtQuick/QQuickWindow>
 #include <rhi/qrhi.h>
 
@@ -18,9 +20,6 @@ constexpr int kAtlasSize = 2048;
 // Must match `frame::Instance`: pos(2) size(2) uv_pos(2) uv_size(2) color(4) kind(1) floats.
 constexpr quint32 kInstanceStride = 13 * sizeof(float);
 constexpr quint32 kUniformSize = 20 * sizeof(float);
-
-// Mirrors `session::KeyAction`.
-enum KeyAction { Ignored = 0, Handled = 1, NewTab = 2, CloseTab = 3, NextTab = 4, PreviousTab = 5, Find = 6 };
 
 QShader loadShader(rust::Slice<const uint8_t> data)
 {
@@ -230,6 +229,8 @@ TerminalView::TerminalView(QQuickItem *parent)
     setAlphaBlending(true);
     setCursor(Qt::IBeamCursor);
     connect(m_session, &TerminalSession::redrawRequested, this, &QQuickItem::update);
+    // Count double/triple clicks with the desktop's double-click speed, like the rest of Qt.
+    m_session->setDoubleClickInterval(QGuiApplication::styleHints()->mouseDoubleClickInterval());
 }
 
 QQuickRhiItemRenderer *TerminalView::createRenderer()
@@ -264,27 +265,15 @@ void TerminalView::keyPressEvent(QKeyEvent *event)
 {
     // The key press as a portable key sequence ("Ctrl+Shift+T"), matched against the shortcuts.
     const QString sequence = QKeySequence(event->keyCombination()).toString(QKeySequence::PortableText);
-    switch (m_session->keyPress(event->key(), modifiers(event->modifiers()), event->text(), sequence)) {
-    case NewTab:
-        Q_EMIT newTabRequested();
-        break;
-    case CloseTab:
-        Q_EMIT closeTabRequested();
-        break;
-    case NextTab:
-        Q_EMIT nextTabRequested();
-        break;
-    case PreviousTab:
-        Q_EMIT previousTabRequested();
-        break;
-    case Find:
-        Q_EMIT findRequested();
-        break;
-    case Ignored:
+    // Shortcuts for interface actions (tabs, panes, search) arrive as the session's
+    // actionRequested signal; here we only learn whether the key was used.
+    if (m_session->keyPress(event->key(), modifiers(event->modifiers()), event->text(), sequence) == 0) {
         event->ignore();
         return;
-    default:
-        break;
+    }
+    if (m_hidePointerWhileTyping && !m_pointerHidden) {
+        setCursor(Qt::BlankCursor);
+        m_pointerHidden = true;
     }
     event->accept();
 }
@@ -310,8 +299,18 @@ QVariant TerminalView::inputMethodQuery(Qt::InputMethodQuery query) const
     }
 }
 
+void TerminalView::showPointer()
+{
+    if (m_pointerHidden) {
+        setCursor(Qt::IBeamCursor);
+        m_pointerHidden = false;
+    }
+}
+
 void TerminalView::mousePressEvent(QMouseEvent *event)
 {
+    m_lastPressTimestamp = event->timestamp();
+    showPointer();
     forceActiveFocus(Qt::MouseFocusReason);
     const QPointF p = event->position() * devicePixelRatio();
     if (m_session->mousePress(p.x(), p.y(), int(event->button()), modifiers(event->modifiers())) == 1)
@@ -321,8 +320,13 @@ void TerminalView::mousePressEvent(QMouseEvent *event)
 
 void TerminalView::mouseDoubleClickEvent(QMouseEvent *event)
 {
-    // The session counts clicks itself; a double-click is just another press.
-    mousePressEvent(event);
+    // The session counts clicks itself. Qt delivers the second click of a double-click as a press
+    // *and* a double-click with the same timestamp; counting both would turn every double-click
+    // (select word) into a triple-click (select line). Only count it if no press came with it.
+    if (event->timestamp() != m_lastPressTimestamp)
+        mousePressEvent(event);
+    else
+        event->accept();
 }
 
 void TerminalView::mouseReleaseEvent(QMouseEvent *event)
@@ -334,6 +338,7 @@ void TerminalView::mouseReleaseEvent(QMouseEvent *event)
 
 void TerminalView::mouseMoveEvent(QMouseEvent *event)
 {
+    showPointer();
     const QPointF p = event->position() * devicePixelRatio();
     m_session->mouseMove(p.x(), p.y(), int(event->buttons().toInt()), modifiers(event->modifiers()));
     event->accept();
@@ -341,6 +346,10 @@ void TerminalView::mouseMoveEvent(QMouseEvent *event)
 
 void TerminalView::hoverMoveEvent(QHoverEvent *event)
 {
+    // Hover events can arrive without the mouse moving (e.g. when content changes); only real
+    // movement shows the pointer again.
+    if (event->position() != event->oldPosF())
+        showPointer();
     const QPointF p = event->position() * devicePixelRatio();
     m_session->mouseMove(p.x(), p.y(), 0, modifiers(event->modifiers()));
     event->accept();
@@ -348,6 +357,7 @@ void TerminalView::hoverMoveEvent(QHoverEvent *event)
 
 void TerminalView::wheelEvent(QWheelEvent *event)
 {
+    showPointer();
     const QPointF p = event->position() * devicePixelRatio();
     m_session->wheel(p.x(), p.y(), event->angleDelta().y(), event->pixelDelta().y(),
                      modifiers(event->modifiers()));

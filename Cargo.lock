@@ -1150,7 +1150,10 @@ dependencies = [
  "cxx-qt-build",
  "cxx-qt-lib",
  "env_logger",
+ "libc",
  "log",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]

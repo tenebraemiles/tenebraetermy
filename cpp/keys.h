@@ -2,7 +2,11 @@
 #pragma once
 
 #include <QtCore/QString>
+#include <QtGui/QFont>
+#include <QtGui/QFontMetricsF>
 #include <QtGui/QKeySequence>
+
+#include "rust/cxx.h"
 
 // A key press as Qt "portable text", e.g. "Ctrl+Shift+T". This is the format shortcuts are stored
 // and matched in; TerminalView produces the same text for real key presses.
@@ -20,4 +24,21 @@ inline QString keySequenceDisplay(const QString &portable)
     // Qt reports Shift+Tab as "Backtab"; people know it as Shift+Tab.
     text.replace(QStringLiteral("Backtab"), QStringLiteral("Tab"));
     return text;
+}
+
+// Qt's own metrics for a font at a pixel size: [advance of "M", ascent, descent, leading].
+// The terminal lays out its cells with these, so its text has exactly the size and spacing of the
+// same font in Qt/KDE applications (and in the settings preview).
+inline bool qtFontMetrics(const QString &family, double pixelSize, rust::Slice<double> out)
+{
+    if (out.size() < 4 || pixelSize < 1)
+        return false;
+    QFont font(family);
+    font.setPixelSize(qMax(1, qRound(pixelSize)));
+    const QFontMetricsF metrics(font);
+    out[0] = metrics.horizontalAdvance(QLatin1Char('M'));
+    out[1] = metrics.ascent();
+    out[2] = metrics.descent();
+    out[3] = metrics.leading();
+    return out[0] > 0;
 }

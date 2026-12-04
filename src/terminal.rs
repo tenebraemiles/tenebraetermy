@@ -1,6 +1,9 @@
 //! Terminal state (alacritty_terminal) plus the PTY running the user's shell.
 
 use std::borrow::Cow;
+use std::fs::File;
+use std::os::fd::AsRawFd;
+use std::path::PathBuf;
 use std::sync::Arc;
 
 use alacritty_terminal::Term;
@@ -10,6 +13,7 @@ use alacritty_terminal::grid::Dimensions;
 use alacritty_terminal::sync::FairMutex;
 use alacritty_terminal::term::Config;
 use alacritty_terminal::tty;
+use alacritty_terminal::vte::ansi::{CursorStyle, Processor};
 
 use crate::session::EventProxy;
 
@@ -17,6 +21,9 @@ use crate::session::EventProxy;
 /// nothing up front; it's below `usize::MAX` because alacritty_terminal adds the screen height to
 /// the limit, which must not overflow.
 pub const UNLIMITED_HISTORY: usize = 1 << 40;
+
+/// Characters that end a word when double-click selecting (alacritty_terminal's default).
+pub const DEFAULT_WORD_SEPARATORS: &str = ",│`|:\"' ()[]{}<>\t";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct TermSize {
@@ -38,12 +45,54 @@ impl Dimensions for TermSize {
     }
 }
 
+/// User settings that live in the terminal emulation itself.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TermOptions {
+    pub history_lines: usize,
+    /// Cursor style used unless the running program asks for another one.
+    pub cursor_style: CursorStyle,
+    pub word_separators: String,
+}
+
+impl Default for TermOptions {
+    fn default() -> Self {
+        Self {
+            history_lines: 10_000,
+            cursor_style: CursorStyle::default(),
+            word_separators: DEFAULT_WORD_SEPARATORS.to_owned(),
+        }
+    }
+}
+
+impl TermOptions {
+    fn config(&self) -> Config {
+        Config {
+            scrolling_history: self.history_lines,
+            default_cursor_style: self.cursor_style,
+            semantic_escape_chars: self.word_separators.clone(),
+            ..Default::default()
+        }
+    }
+}
+
+/// What to run in a new terminal, and where.
+#[derive(Clone, Debug, Default)]
+pub struct Startup {
+    /// Command line to run instead of the login shell (run through `/bin/sh -c`), if any.
+    pub command: Option<String>,
+    pub working_directory: Option<PathBuf>,
+}
+
 pub struct Terminal {
     pub term: Arc<FairMutex<Term<EventProxy>>>,
-    notifier: Notifier,
+    /// The PTY event loop; None for a display-only terminal (see `new_display`).
+    notifier: Option<Notifier>,
     pub size: TermSize,
     cell: (u16, u16),
-    history_lines: usize,
+    options: TermOptions,
+    /// The shell's process id, and the PTY (to ask which process is in the foreground).
+    shell_pid: u32,
+    pty: Option<File>,
 }
 
 impl Terminal {
@@ -52,28 +101,70 @@ impl Terminal {
         size: TermSize,
         cell_width: u16,
         cell_height: u16,
-        window_id: u64,
-        history_lines: usize,
+        startup: &Startup,
+        options: TermOptions,
     ) -> std::io::Result<Self> {
         tty::setup_env();
 
-        let config = Config { scrolling_history: history_lines, ..Default::default() };
-        let term = Arc::new(FairMutex::new(Term::new(config, &size, proxy.clone())));
+        let term = Arc::new(FairMutex::new(Term::new(options.config(), &size, proxy.clone())));
 
-        let options = tty::Options {
+        let shell = startup.command.as_ref().map(|command| {
+            // `exec` so the command replaces the helper shell and gets the terminal's signals.
+            tty::Shell::new("/bin/sh".to_owned(), vec!["-c".to_owned(), format!("exec {command}")])
+        });
+        let working_directory = startup
+            .working_directory
+            .clone()
+            .filter(|dir| dir.is_dir())
+            .or_else(|| std::env::current_dir().ok());
+        let pty_options = tty::Options {
             // `None` launches the user's login shell ($SHELL, falling back to passwd).
-            shell: None,
-            working_directory: std::env::current_dir().ok(),
+            shell,
+            working_directory,
             drain_on_exit: true,
             env: Default::default(),
         };
-        let pty = tty::new(&options, Self::window_size(size, (cell_width, cell_height)), window_id)?;
+        let pty = tty::new(&pty_options, Self::window_size(size, (cell_width, cell_height)), 0)?;
+        let shell_pid = pty.child().id();
+        let pty_file = pty.file().try_clone().ok();
 
-        let event_loop = EventLoop::new(term.clone(), proxy, pty, options.drain_on_exit, false)?;
+        let event_loop = EventLoop::new(term.clone(), proxy, pty, pty_options.drain_on_exit, false)?;
         let notifier = Notifier(event_loop.channel());
         event_loop.spawn();
 
-        Ok(Self { term, notifier, size, cell: (cell_width, cell_height), history_lines })
+        Ok(Self {
+            term,
+            notifier: Some(notifier),
+            size,
+            cell: (cell_width, cell_height),
+            options,
+            shell_pid,
+            pty: pty_file,
+        })
+    }
+
+    /// A terminal without a shell that just shows `text` (with escape sequences, e.g. colors),
+    /// rendered exactly like a real session. Used for the font preview in Settings.
+    pub fn new_display(
+        proxy: EventProxy,
+        size: TermSize,
+        cell_width: u16,
+        cell_height: u16,
+        options: TermOptions,
+        text: &str,
+    ) -> Self {
+        let term = Arc::new(FairMutex::new(Term::new(options.config(), &size, proxy)));
+        let mut processor: Processor = Processor::new();
+        processor.advance(&mut *term.lock(), text.as_bytes());
+        Self {
+            term,
+            notifier: None,
+            size,
+            cell: (cell_width, cell_height),
+            options,
+            shell_pid: 0,
+            pty: None,
+        }
     }
 
     fn window_size(size: TermSize, cell: (u16, u16)) -> WindowSize {
@@ -91,7 +182,9 @@ impl Terminal {
 
     /// Send raw bytes to the shell.
     pub fn write<B: Into<Cow<'static, [u8]>>>(&self, bytes: B) {
-        self.notifier.notify(bytes);
+        if let Some(notifier) = &self.notifier {
+            notifier.notify(bytes);
+        }
     }
 
     pub fn resize(&mut self, size: TermSize, cell_width: u16, cell_height: u16) {
@@ -101,18 +194,45 @@ impl Terminal {
         self.size = size;
         self.cell = (cell_width, cell_height);
         self.term.lock().resize(size);
-        self.notifier.on_resize(Self::window_size(size, self.cell));
-    }
-
-    /// Change how many lines of scrollback are kept. Shrinking drops the oldest lines.
-    pub fn set_history(&mut self, lines: usize) {
-        if lines != self.history_lines {
-            self.history_lines = lines;
-            self.term.lock().set_options(Config { scrolling_history: lines, ..Default::default() });
+        let window_size = Self::window_size(size, self.cell);
+        if let Some(notifier) = &mut self.notifier {
+            notifier.on_resize(window_size);
         }
     }
 
+    /// Apply changed options (scrollback length, cursor style, word separators).
+    /// Shrinking the scrollback drops the oldest lines.
+    pub fn set_options(&mut self, options: TermOptions) {
+        if options != self.options {
+            self.term.lock().set_options(options.config());
+            self.options = options;
+        }
+    }
+
+    /// Name of the program running in the foreground, if it isn't the shell itself
+    /// (e.g. "vim" while vim is open), read from the PTY's foreground process group.
+    pub fn foreground_program(&self) -> Option<String> {
+        let pty = self.pty.as_ref()?;
+        // SAFETY: tcgetpgrp only reads the terminal's foreground process group.
+        let pgid = unsafe { libc::tcgetpgrp(pty.as_raw_fd()) };
+        if pgid <= 0 || pgid as u32 == self.shell_pid {
+            return None;
+        }
+        let name = std::fs::read_to_string(format!("/proc/{pgid}/comm")).ok()?;
+        Some(name.trim().to_owned()).filter(|n| !n.is_empty())
+    }
+
+    /// The shell's current working directory (Linux: /proc/<pid>/cwd).
+    pub fn current_directory(&self) -> Option<PathBuf> {
+        if self.shell_pid == 0 {
+            return None;
+        }
+        std::fs::read_link(format!("/proc/{}/cwd", self.shell_pid)).ok()
+    }
+
     pub fn shutdown(&self) {
-        let _ = self.notifier.0.send(Msg::Shutdown);
+        if let Some(notifier) = &self.notifier {
+            let _ = notifier.0.send(Msg::Shutdown);
+        }
     }
 }
