@@ -52,12 +52,33 @@ fn main() {
         .cpp_file(CppFile::from("cpp/terminalview.h").moc_arguments(MocArguments::default().uri(QML_URI)))
         .cpp_file("cpp/terminalview.cpp")
         .cpp_file(CppFile::from("cpp/notifications.h").moc_arguments(MocArguments::default().uri(QML_URI)))
-        .cpp_file("cpp/notifications.cpp");
-    // SAFETY: only adds include paths.
+        .cpp_file("cpp/notifications.cpp")
+        .cpp_file(CppFile::from("cpp/dropdown.h").moc_arguments(MocArguments::default().uri(QML_URI)))
+        .cpp_file("cpp/dropdown.cpp");
+    // Drop-down mode needs KDE's layer-shell-qt and KGlobalAccel; without them it's left out
+    // (TENEBRAETERMY_NO_KDE=1 leaves it out too).
+    let kglobalaccel = headers.parent().unwrap_or(&headers).join("KF6").join("KGlobalAccel");
+    let layer_shell = headers.parent().unwrap_or(&headers).join("LayerShellQt").join("window.h");
+    println!("cargo::rerun-if-env-changed=TENEBRAETERMY_NO_KDE");
+    let kde = std::env::var_os("TENEBRAETERMY_NO_KDE").is_none()
+        && kglobalaccel.join("KGlobalAccel").exists()
+        && layer_shell.exists();
+    if kde {
+        println!("cargo::rustc-link-lib=LayerShellQtInterface");
+        println!("cargo::rustc-link-lib=KF6GlobalAccel");
+    } else {
+        println!("cargo::warning=layer-shell-qt or KGlobalAccel not found: building without drop-down mode");
+    }
+
+    // SAFETY: only adds include paths and a define.
     let builder = unsafe {
         builder.cc_builder(|cc| {
             cc.include("cpp");
             cc.include(&rhi_include);
+            if kde {
+                cc.define("TENEBRAETERMY_KDE", "1");
+                cc.include(&kglobalaccel);
+            }
         })
     };
     builder.build();

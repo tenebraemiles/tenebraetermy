@@ -35,6 +35,12 @@ ApplicationWindow {
         property string defaultProfile: ""
         // Reopen the last tabs and panes on startup (see saveSession), and what was open.
         property bool restoreSession: false
+        // Drop-down mode (see DropDownController): height in percent of the screen, hide when
+        // another application gets the focus, and the global shortcut.
+        property bool dropDown: false
+        property int dropDownHeight: 50
+        property bool dropDownAutoHide: true
+        property string dropDownShortcut: "F12"
         property string lastSession: ""
         // Terminal settings (font, colors, cursor, scrollback, command, bell) live in profiles. The
         // keys below marked "(profile)" are from older versions: they become the first profile,
@@ -1088,8 +1094,13 @@ ApplicationWindow {
                 window.clearAttention(tabBar.currentIndex);
         }
     }
-    // Back in the window: the current tab has been seen.
-    onActiveChanged: if (active) clearAttention(tabBar.currentIndex)
+    // Back in the window: the current tab has been seen. In drop-down mode, leaving it may hide it.
+    onActiveChanged: {
+        if (active)
+            clearAttention(tabBar.currentIndex);
+        else if (dropDownMode)
+            autoHideTimer.restart();
+    }
 
     function clearAttention(index) {
         if (index >= 0 && index < tabs.count) {
@@ -1148,17 +1159,59 @@ ApplicationWindow {
             settings.windowStartup = "maximized";
             settings.startMaximized = false;
         }
-        width = Math.max(400, settings.windowWidth);
-        height = Math.max(250, settings.windowHeight);
-        fixedSizePending = settings.windowStartup === "fixed";
-        if (settings.windowStartup === "maximized"
-                || (settings.windowStartup === "remember" && settings.windowMaximized))
-            showMaximized();
-        else
+        if (settings.dropDown && dropDown.setUp(window, settings.dropDownHeight)) {
+            // Drop-down mode: the window's place and size come from the screen.
+            dropDownMode = true;
+            if (!dropDown.setShortcut(settings.dropDownShortcut))
+                console.warn("Couldn't set the drop-down shortcut", settings.dropDownShortcut);
             show();
-        trackGeometry = true;
+        } else {
+            width = Math.max(400, settings.windowWidth);
+            height = Math.max(250, settings.windowHeight);
+            fixedSizePending = settings.windowStartup === "fixed";
+            if (settings.windowStartup === "maximized"
+                    || (settings.windowStartup === "remember" && settings.windowMaximized))
+                showMaximized();
+            else
+                show();
+            trackGeometry = true;
+        }
         if (!restoreSession())
             newTab();
+    }
+
+    // --- Drop-down mode (like Yakuake) ----------------------------------------------------------
+
+    property bool dropDownMode: false
+
+    DropDownController {
+        id: dropDown
+        onToggled: window.toggleDropDown()
+    }
+
+    // The global shortcut: show the terminal, bring it to the front, or hide it.
+    function toggleDropDown() {
+        if (!visible) {
+            show();
+            raise();
+            requestActivate();
+        } else if (!active) {
+            raise();
+            requestActivate();
+        } else {
+            hide();
+        }
+    }
+
+    // Hide when another application gets the focus (not when one of our own dialogs does).
+    Timer {
+        id: autoHideTimer
+        interval: 250
+        onTriggered: {
+            if (window.dropDownMode && settings.dropDownAutoHide && window.visible
+                    && Qt.application.state !== Qt.ApplicationActive)
+                window.hide();
+        }
     }
 
     ListModel { id: tabs }
@@ -2288,7 +2341,8 @@ ApplicationWindow {
         // let the search field find a page by the settings on it.
         readonly property var categories: [
             { group: "Application", name: "Startup", icon: "system-run", page: 0,
-              keywords: "window size maximized remember columns rows launch restore session reopen tabs last time" },
+              keywords: "window size maximized remember columns rows launch restore session reopen tabs last time "
+                        + "drop-down dropdown quake yakuake guake global shortcut hotkey" },
             { group: "Application", name: "Interaction", icon: "input-mouse", page: 1,
               keywords: "mouse clipboard copy paste selection select word separators double click "
                         + "swap middle right button pointer hide close confirm ask notify notification "
@@ -2352,6 +2406,10 @@ ApplicationWindow {
             swapBox.checked = settings.swapMouseButtons;
             rememberRadio.checked = settings.windowStartup === "remember";
             restoreSessionBox.checked = settings.restoreSession;
+            dropDownBox.checked = settings.dropDown;
+            dropDownShortcutField.text = settings.dropDownShortcut;
+            dropDownHeightBox.value = settings.dropDownHeight;
+            dropDownAutoHideBox.checked = settings.dropDownAutoHide;
             maximizedRadio.checked = settings.windowStartup === "maximized";
             fixedRadio.checked = settings.windowStartup === "fixed";
             columnsBox.value = settings.initialColumns;
@@ -2534,6 +2592,10 @@ ApplicationWindow {
             stopRecording();
             rememberRadio.checked = true;
             restoreSessionBox.checked = false;
+            dropDownBox.checked = false;
+            dropDownShortcutField.text = "F12";
+            dropDownHeightBox.value = 50;
+            dropDownAutoHideBox.checked = true;
             columnsBox.value = 80;
             rowsBox.value = 24;
             tabBarBox.currentIndex = 0;
@@ -2803,6 +2865,7 @@ ApplicationWindow {
         function state() {
             return JSON.stringify([
                 rememberRadio.checked, maximizedRadio.checked, fixedRadio.checked, restoreSessionBox.checked,
+                dropDownBox.checked, dropDownShortcutField.text, dropDownHeightBox.value, dropDownAutoHideBox.checked,
                 columnsBox.value, rowsBox.value, tabBarBox.currentIndex, tabTitleField.text,
                 newTabsDirBox.checked, confirmCloseBox.checked,
                 notifyCommandsBox.checked, notifySecondsBox.value, silenceSecondsBox.value,
@@ -2820,6 +2883,10 @@ ApplicationWindow {
             storeProfileControls();
             settings.swapMouseButtons = swapBox.checked;
             settings.restoreSession = restoreSessionBox.checked;
+            settings.dropDown = dropDownBox.checked;
+            settings.dropDownShortcut = dropDownShortcutField.text.trim() !== "" ? dropDownShortcutField.text.trim() : "F12";
+            settings.dropDownHeight = dropDownHeightBox.value;
+            settings.dropDownAutoHide = dropDownAutoHideBox.checked;
             settings.windowStartup = maximizedRadio.checked ? "maximized"
                                    : fixedRadio.checked ? "fixed" : "remember";
             settings.initialColumns = columnsBox.value;
@@ -3293,6 +3360,48 @@ ApplicationWindow {
                                   + "come back; each terminal starts a new shell in its folder (programs "
                                   + "that were running aren't restarted). Closing the last tab yourself "
                                   + "starts fresh next time."
+                        }
+
+                        SectionHeader { text: "Drop-down Terminal" }
+                        Item { implicitWidth: 1 }
+                        CheckBox {
+                            id: dropDownBox
+                            enabled: dropDown.available
+                            text: "Drop down from the top of the screen with a global shortcut (like Yakuake)"
+                        }
+                        FormLabel { text: "Shortcut:" }
+                        TextField {
+                            id: dropDownShortcutField
+                            enabled: dropDownBox.checked
+                            placeholderText: "F12"
+                            Layout.preferredWidth: 200
+                        }
+                        FormLabel { text: "Height:" }
+                        RowLayout {
+                            enabled: dropDownBox.checked
+                            SpinBox {
+                                id: dropDownHeightBox
+                                from: 10
+                                to: 100
+                                stepSize: 5
+                                editable: true
+                            }
+                            Label { text: "% of the screen" }
+                        }
+                        Item { implicitWidth: 1 }
+                        CheckBox {
+                            id: dropDownAutoHideBox
+                            enabled: dropDownBox.checked
+                            text: "Hide when another application is used"
+                        }
+                        Item { implicitWidth: 1 }
+                        FieldHint {
+                            text: dropDown.available
+                                  ? "The shortcut shows the terminal, or hides it (e.g. F12, Meta+Return; it also "
+                                    + "appears in KDE's Shortcuts settings). Takes effect the next time "
+                                    + "Tenebraetermy starts."
+                                  : "Needs a Wayland desktop with layer-shell support (e.g. KDE Plasma), and "
+                                    + "Tenebraetermy built with layer-shell-qt and KGlobalAccel."
                         }
                     }
                 }

@@ -34,6 +34,10 @@ For KDE integration, install `qqc2-desktop-style` and `plasma-integration` (pres
 desktops). Without them the interface uses Qt's Fusion style with the system palette. Set
 `QT_QUICK_CONTROLS_STYLE` to force a particular style.
 
+The [drop-down mode](#drop-down-terminal) needs `layer-shell-qt` and `kglobalaccel` (KDE; present
+on Plasma desktops) when building; without them it's left out (set `TENEBRAETERMY_NO_KDE=1` to
+leave it out anyway).
+
 ## Build & run
 
 ```sh
@@ -228,6 +232,15 @@ put them, scroll with the text, and go away with it (`clear`, Clear Scrollback, 
 scroll out of the scrollback). PNG and raw RGB(A) data (also zlib-compressed), chunked transfers,
 files and temporary files, placing an image again, deleting and the support query are understood.
 Image memory is limited (the oldest images are dropped first).
+
+## Drop-down terminal
+
+Like Yakuake or Guake, Tenebraetermy can drop down from the top of the screen with a global
+shortcut: turn it on in Settings → Startup → **Drop-down Terminal** and restart Tenebraetermy.
+The shortcut (default **F12**; it also appears in KDE's Shortcuts settings) shows the terminal,
+or hides it; it can also hide by itself when you switch to another application. The window spans
+the screen's width at the height you choose (default 50 %), below a panel at the top if there is
+one. It needs a Wayland desktop with layer-shell support, such as KDE Plasma.
 
 ## Notifications
 
