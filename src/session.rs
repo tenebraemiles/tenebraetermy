@@ -1359,6 +1359,8 @@ impl qobject::TerminalSession {
             | Action::CloseTab
             | Action::NextTab
             | Action::PreviousTab
+            | Action::MoveTabLeft
+            | Action::MoveTabRight
             | Action::RenameTab
             | Action::Find
             | Action::ClearScrollback

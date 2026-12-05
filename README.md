@@ -107,7 +107,8 @@ foot, Ghostty):
   (`…/tenebraetermy`); hover a tab for the full title. New tabs and panes open
   in the current terminal's folder. To give one tab its own title, double-click it, right-click it
   → **Rename Tab…**, or press Ctrl+Alt+S (placeholders work there too; empty or **Reset** goes
-  back to the automatic title)
+  back to the automatic title). Reorder tabs by dragging them along the bar, with
+  Ctrl+Shift+PageUp / PageDown, or with **Move Tab Left / Right** in a tab's right-click menu
 - **Keyboard Shortcuts** — every application shortcut, with a primary and an alternate key; click
   one and press the new combination. Shortcuts need Ctrl, Alt or Meta (or a function key) so normal
   typing keeps reaching the terminal; a combination assigned to a new action is removed from the old
@@ -218,6 +219,8 @@ Defaults below; the application shortcuts can be changed in **Settings → Keybo
 | Ctrl+Shift+W                   | Close tab                       |
 | Ctrl+PageDown / Ctrl+Tab       | Next tab                        |
 | Ctrl+PageUp / Ctrl+Shift+Tab   | Previous tab                    |
+| Ctrl+Shift+PageUp / PageDown   | Move tab left / right           |
+| Drag a tab along the bar       | Move it                         |
 | Ctrl+Alt+S / double-click tab  | Rename tab                      |
 | Middle click on a tab          | Close tab                       |
 | Arrows / mouse wheel on tabs   | Scroll the tabs (when they don't all fit) |

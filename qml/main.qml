@@ -97,6 +97,8 @@ ApplicationWindow {
         { id: "close-tab", name: "Close tab" },
         { id: "next-tab", name: "Next tab" },
         { id: "previous-tab", name: "Previous tab" },
+        { id: "move-tab-left", name: "Move tab left" },
+        { id: "move-tab-right", name: "Move tab right" },
         { id: "rename-tab", name: "Rename tab" },
         { id: "find", name: "Find" },
         { id: "clear-scrollback", name: "Clear scrollback" },
@@ -486,6 +488,8 @@ ApplicationWindow {
         case "close-tab": Qt.callLater(requestCloseTab, pane.tabPage.uid); break;
         case "next-tab": cycleTab(1); break;
         case "previous-tab": cycleTab(-1); break;
+        case "move-tab-left": moveTab(tabBar.currentIndex, tabBar.currentIndex - 1); break;
+        case "move-tab-right": moveTab(tabBar.currentIndex, tabBar.currentIndex + 1); break;
         case "rename-tab": renameTab(pane.tabPage.index); break;
         case "find": pane.openSearch(); break;
         case "clear-scrollback": pane.view.session.clearScrollback(); break;
@@ -904,6 +908,17 @@ ApplicationWindow {
         saveGeometry();
     }
 
+    // Move a tab to another position (its terminals keep running); it stays the current tab.
+    function moveTab(from, to) {
+        to = Math.max(0, Math.min(tabs.count - 1, to));
+        if (from < 0 || from >= tabs.count || from === to)
+            return;
+        tabs.move(from, to, 1);
+        tabBar.currentIndex = to;
+        // Titles with the tab number (%n) follow the new order.
+        updateTabTitles();
+    }
+
     function cycleTab(step) {
         if (tabs.count > 0)
             tabBar.currentIndex = (tabBar.currentIndex + step + tabs.count) % tabs.count;
@@ -1060,6 +1075,25 @@ ApplicationWindow {
                         TapHandler {
                             acceptedButtons: Qt.MiddleButton
                             onTapped: window.requestCloseTab(tab.uid)
+                        }
+                        // Drag a tab along the bar to move it; it changes place when the pointer
+                        // passes the middle of a neighbor.
+                        DragHandler {
+                            target: null
+                            yAxis.enabled: false
+                            acceptedButtons: Qt.LeftButton
+                            property int startIndex: -1
+                            onActiveChanged: {
+                                startIndex = active ? tab.index : -1;
+                                if (active)
+                                    tabBar.currentIndex = tab.index;
+                            }
+                            onTranslationChanged: {
+                                if (startIndex < 0)
+                                    return;
+                                const target = Math.floor(startIndex + 0.5 + translation.x / window.tabWidth);
+                                window.moveTab(tab.index, target);
+                            }
                         }
                         // Double-click renames the tab.
                         TapHandler {
@@ -1631,6 +1665,19 @@ ApplicationWindow {
             icon.name: "edit-undo"
             enabled: tabMenu.renamed
             onTriggered: window.setCustomTitle(tabMenu.index, "")
+        }
+        MenuSeparator {}
+        MenuItem {
+            text: "Move Tab &Left"
+            icon.name: "go-previous"
+            enabled: tabMenu.index > 0
+            onTriggered: window.moveTab(tabMenu.index, tabMenu.index - 1)
+        }
+        MenuItem {
+            text: "Move Tab &Right"
+            icon.name: "go-next"
+            enabled: tabMenu.index >= 0 && tabMenu.index < tabs.count - 1
+            onTriggered: window.moveTab(tabMenu.index, tabMenu.index + 1)
         }
         MenuSeparator {}
         MenuItem {
