@@ -272,6 +272,19 @@ pub mod qobject {
         #[cxx_name = "saveUserThemes"]
         fn save_user_themes(self: &TerminalSession, themes: &QString) -> QString;
 
+        /// The profiles from their files, as JSON `[{id, name, <settings>}]` (ids are the file
+        /// names).
+        #[qinvokable]
+        #[cxx_name = "loadProfiles"]
+        fn load_profiles(self: &TerminalSession) -> QString;
+
+        /// Write the profiles (JSON `[{id, name, <settings>}]`), one file each, removing files of
+        /// profiles that are gone. Returns JSON `{"profiles": [...]}` with the final ids (file
+        /// names follow the profile names), or `{"error": "..."}`.
+        #[qinvokable]
+        #[cxx_name = "saveProfiles"]
+        fn save_profiles(self: &TerminalSession, profiles: &QString) -> QString;
+
         /// Use these theme colors (the list order of `themeColors`). Built-in and user-made themes
         /// both arrive this way; invalid entries keep the default theme's colors.
         #[qinvokable]
@@ -1116,6 +1129,25 @@ impl qobject::TerminalSession {
         QString::from(&reply.to_string())
     }
 
+    fn load_profiles(&self) -> QString {
+        let profiles = crate::profiles::load(&profiles_dir());
+        QString::from(&serde_json::to_string(&profiles).unwrap_or_else(|_| "[]".to_owned()))
+    }
+
+    fn save_profiles(&self, profiles: &QString) -> QString {
+        let result = serde_json::from_str::<Vec<crate::profiles::Profile>>(&profiles.to_string())
+            .map_err(|e| e.to_string())
+            .and_then(|list| crate::profiles::save(&profiles_dir(), &list).map_err(|e| e.to_string()));
+        let reply = match result {
+            Ok(saved) => serde_json::json!({ "profiles": saved }),
+            Err(error) => {
+                log::error!("saving profiles failed: {error}");
+                serde_json::json!({ "error": error })
+            },
+        };
+        QString::from(&reply.to_string())
+    }
+
     fn theme_colors(&self, id: &QString) -> QStringList {
         let theme = colors::ThemeColors::from(colors::theme(&id.to_string()));
         theme.to_list().iter().map(|&c| QString::from(&colors::to_hex(c))).collect()
@@ -1539,6 +1571,10 @@ impl FocusedMatch {
 /// Folder of the user's theme files, next to the settings file.
 fn user_themes_dir() -> std::path::PathBuf {
     crate::themes::directory(std::path::Path::new(&qobject::config_file_path().to_string()))
+}
+
+fn profiles_dir() -> std::path::PathBuf {
+    crate::profiles::directory(std::path::Path::new(&qobject::config_file_path().to_string()))
 }
 
 /// Bottom-right (`bottom`) or top-left cell of the visible part of the grid.

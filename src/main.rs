@@ -13,6 +13,7 @@ mod colors;
 mod font;
 mod frame;
 mod input;
+mod profiles;
 mod session;
 mod shortcuts;
 mod terminal;

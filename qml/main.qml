@@ -31,7 +31,12 @@ ApplicationWindow {
     // Persisted in ~/.config/tenebraetermy/tenebraetermy.conf
     Settings {
         id: settings
-        property string fontFamily: ""   // empty: automatic choice
+        // The profile new tabs use (a file name in the "profiles" folder, see src/profiles.rs).
+        property string defaultProfile: ""
+        // Terminal settings (font, colors, cursor, scrollback, command, bell) live in profiles. The
+        // keys below marked "(profile)" are from older versions: they become the first profile,
+        // "Default", and aren't used after that.
+        property string fontFamily: ""   // (profile) empty: automatic choice
         property int fontSize: 10        // points
         property bool swapMouseButtons: false
         property int historyLines: 10000
@@ -158,21 +163,28 @@ ApplicationWindow {
         return keys ? text + " (" + keys + ")" : text;
     }
 
-    function applySettingsTo(view) {
-        if (!helperSession) {
-            loadShortcuts(view.session);
-            loadUserThemes();
-        }
-        view.session.applySettings(settings.fontFamily, settings.fontSize, settings.swapMouseButtons,
-                                   settings.unlimitedHistory ? -1 : settings.historyLines);
-        view.session.setBackgroundOpacity(settings.backgroundOpacity / 100);
-        view.session.setThemeColors(themeColorsFor(settings.theme));
+    // The first terminal loads shortcuts, themes and profiles (the helpers need a session).
+    function initialize(session) {
+        if (helperSession)
+            return;
+        loadShortcuts(session);
+        loadUserThemes();
+        loadProfiles();
+    }
+
+    // Apply the settings to a terminal: its profile's, plus the application-wide ones.
+    function applySettingsTo(view, profile) {
+        initialize(view.session);
+        view.session.applySettings(profile.fontFamily, profile.fontSize, settings.swapMouseButtons,
+                                   profile.unlimitedHistory ? -1 : profile.historyLines);
+        view.session.setBackgroundOpacity(profile.backgroundOpacity / 100);
+        view.session.setThemeColors(themeColorsFor(profile.theme));
         view.session.setShortcuts(shortcutBindings(shortcutMap));
-        view.session.setCursorStyle(settings.cursorShape, settings.cursorBlink);
+        view.session.setCursorStyle(profile.cursorShape, profile.cursorBlink);
         view.session.setWordSeparators(settings.wordSeparators !== ""
                                        ? settings.wordSeparators : view.session.defaultWordSeparators());
-        view.session.setTextLayout(settings.lineSpacing, settings.padding, settings.boldIsBright);
-        view.session.setBehavior(settings.copyOnSelect, settings.wheelLines, settings.scrollOnOutput,
+        view.session.setTextLayout(profile.lineSpacing, profile.padding, profile.boldIsBright);
+        view.session.setBehavior(settings.copyOnSelect, profile.wheelLines, profile.scrollOnOutput,
                                  settings.warnMultilinePaste);
         view.hidePointerWhileTyping = settings.hidePointerWhileTyping;
     }
@@ -182,11 +194,11 @@ ApplicationWindow {
     }
 
     // Folder for the first tab (and new tabs when they don't follow the current tab).
-    function startDirectory() {
-        if (settings.startDirectory === "home")
+    function startDirectory(profile) {
+        if (profile.startDirectory === "home")
             return urlToPath(StandardPaths.writableLocation(StandardPaths.HomeLocation));
-        if (settings.startDirectory === "custom")
-            return settings.customDirectory;
+        if (profile.startDirectory === "custom")
+            return profile.customDirectory;
         return ""; // the folder Tenebraetermy was started from
     }
 
@@ -231,10 +243,10 @@ ApplicationWindow {
 
     // --- Panes ---------------------------------------------------------------------------------
 
-    function createPane(page, directory, isRoot) {
+    function createPane(page, directory, isRoot, profileId) {
         // Parented to the tab page (also as QObject parent), so the pane lives as long as the tab
         // even while it moves between split views.
-        const properties = { tabPage: page, directory: directory };
+        const properties = { tabPage: page, directory: directory, profileId: profileId || "" };
         if (isRoot)
             properties["anchors.fill"] = page;
         return paneComponent.createObject(page, properties);
@@ -276,7 +288,7 @@ ApplicationWindow {
     function splitPane(pane, orientation) {
         const page = pane.tabPage;
         const directory = settings.newTabsInCurrentDirectory ? pane.view.session.currentDirectory() : "";
-        const newPane = createPane(page, directory, false);
+        const newPane = createPane(page, directory, false, pane.profileId);
         const owner = pane.ownerSplit;
         if (owner && owner.orientation === orientation) {
             // Same direction as the surrounding split: just add a neighbor.
@@ -420,12 +432,13 @@ ApplicationWindow {
         if (now - lastBell < 150)
             return; // programs can ring many times in a row
         lastBell = now;
-        const mode = settings.bellMode;
+        const profile = profileById(pane.profileId);
+        const mode = profile.bellMode;
         if (mode === "sound" || mode === "both")
             pane.view.session.beep();
         if (mode === "visual" || mode === "both")
             pane.flash();
-        if (settings.bellAttention && mode !== "off") {
+        if (profile.bellAttention && mode !== "off") {
             if (page !== currentPage)
                 tabs.setProperty(page.index, "bell", true);
             if (!window.active)
@@ -449,7 +462,78 @@ ApplicationWindow {
 
     function applySettingsToAll() {
         for (const pane of allPanes())
-            applySettingsTo(pane.view);
+            applySettingsTo(pane.view, profileById(pane.profileId));
+    }
+
+    // --- Profiles ------------------------------------------------------------------------------
+    // A profile is a named set of terminal settings, { id, name, <the keys of profileDefaults> },
+    // stored one per file (see src/profiles.rs). Every terminal (pane) uses one; new tabs use the
+    // default profile, and split panes the profile of the pane they split.
+
+    readonly property var profileDefaults: ({
+        fontFamily: "", fontSize: 10, lineSpacing: 0, padding: 4, boldIsBright: true,
+        theme: "tenebrae", backgroundOpacity: 100,
+        cursorShape: 0, cursorBlink: true,
+        historyLines: 10000, unlimitedHistory: false, scrollOnOutput: false, wheelLines: 3,
+        command: "", startDirectory: "launch", customDirectory: "",
+        bellMode: "sound", bellAttention: true
+    })
+
+    // All profiles, sorted by name.
+    property var profiles: []
+    readonly property string defaultProfileId:
+        (profiles.find(p => p.id === settings.defaultProfile) || profiles[0] || { id: "" }).id
+
+    // A profile with every setting present (files may leave some out).
+    function completeProfile(profile) {
+        const complete = Object.assign({}, profileDefaults, profile);
+        complete.name = String(complete.name || "Profile");
+        return complete;
+    }
+
+    function profileById(id) {
+        return profiles.find(p => p.id === id) || profiles.find(p => p.id === defaultProfileId)
+               || profiles[0] || completeProfile({ id: "", name: "Default" });
+    }
+
+    function sortedProfiles(list) {
+        return list.slice().sort((a, b) => a.name.toLowerCase().localeCompare(b.name.toLowerCase()));
+    }
+
+    function loadProfiles() {
+        profiles = sortedProfiles(parseJson(helperSession.loadProfiles(), []).map(completeProfile));
+        if (profiles.length === 0)
+            migrateProfile();
+    }
+
+    // First start with profiles: the terminal settings so far become the "Default" profile.
+    function migrateProfile() {
+        const legacy = { name: "Default" };
+        for (const key of Object.keys(profileDefaults))
+            legacy[key] = settings[key];
+        const ids = saveProfiles([Object.assign({ id: "new" }, legacy)]);
+        settings.defaultProfile = ids ? ids["new"] : "";
+    }
+
+    // Write the profiles to their files. Returns { oldId: newId } (file names follow the names),
+    // or null if saving failed (the profiles are then kept for this session only).
+    function saveProfiles(list) {
+        const reply = parseJson(helperSession.saveProfiles(JSON.stringify(list)), {});
+        if (!Array.isArray(reply.profiles)) {
+            console.warn("Saving profiles failed:", reply.error);
+            profiles = sortedProfiles(list.map(completeProfile));
+            return null;
+        }
+        const ids = {};
+        list.forEach((p, i) => ids[p.id] = reply.profiles[i].id);
+        profiles = sortedProfiles(reply.profiles.map(completeProfile));
+        return ids;
+    }
+
+    // Use another profile in a terminal. The command and start folder only matter for new ones.
+    function setPaneProfile(pane, id) {
+        pane.profileId = id;
+        applySettingsTo(pane.view, profileById(id));
     }
 
     // --- Themes --------------------------------------------------------------------------------
@@ -562,19 +646,17 @@ ApplicationWindow {
     }
 
     // Live preview of theme colors on every pane, without saving them.
-    function previewThemeColors(colors) {
+    function previewThemeColors(colors, profileId) {
         for (const pane of allPanes())
-            pane.view.session.setThemeColors(colors);
-    }
-
-    function previewTheme(id) {
-        previewThemeColors(themeColorsFor(id));
+            if (!profileId || pane.profileId === profileId)
+                pane.view.session.setThemeColors(colors);
     }
 
     // Live preview of the background opacity (percent) on every tab, without saving it.
-    function previewBackgroundOpacity(percent) {
+    function previewBackgroundOpacity(percent, profileId) {
         for (const pane of allPanes())
-            pane.view.session.setBackgroundOpacity(percent / 100);
+            if (!profileId || pane.profileId === profileId)
+                pane.view.session.setBackgroundOpacity(percent / 100);
     }
 
     // --- Tab titles -----------------------------------------------------------------------------
@@ -676,12 +758,13 @@ ApplicationWindow {
         views.itemAt(index).updateTitle();
     }
 
-    function newTab() {
+    // A new tab with the given profile (the default one if none is given).
+    function newTab(profileId) {
         // New tabs can start in the current tab's folder.
         const directory = settings.newTabsInCurrentDirectory && currentView
                           ? currentView.session.currentDirectory() : "";
         tabs.append({ uid: nextUid++, title: "", titleShort: "", titleShortest: "", customTitle: "",
-                      directory: directory, bell: false });
+                      directory: directory, profile: profileId || defaultProfileId, bell: false });
         tabBar.currentIndex = tabs.count - 1;
     }
 
@@ -946,6 +1029,37 @@ ApplicationWindow {
                 ToolTip.delay: 600
                 ToolTip.text: window.tooltipWithShortcut("New tab", "new-tab")
             }
+
+            // With several profiles: a menu to open a tab with any of them.
+            ToolButton {
+                id: newTabMenuButton
+                icon.name: "arrow-down"
+                text: "New Tab with Profile"
+                display: AbstractButton.IconOnly
+                focusPolicy: Qt.NoFocus
+                visible: window.profiles.length > 1
+                implicitWidth: implicitHeight * 0.7
+                onClicked: newTabMenu.popup(newTabMenuButton, 0, newTabMenuButton.height)
+                ToolTip.visible: hovered && !newTabMenu.visible
+                ToolTip.delay: 600
+                ToolTip.text: "New tab with profile"
+
+                Menu {
+                    id: newTabMenu
+                    onClosed: if (window.currentView) window.currentView.forceActiveFocus()
+
+                    Repeater {
+                        model: window.profiles
+                        delegate: MenuItem {
+                            required property var modelData
+                            text: modelData.name.replace(/&/g, "&&")
+                                  + (modelData.id === window.defaultProfileId ? "  (default)" : "")
+                            icon.name: "utilities-terminal"
+                            onTriggered: window.newTab(modelData.id)
+                        }
+                    }
+                }
+            }
         }
     }
 
@@ -958,6 +1072,8 @@ ApplicationWindow {
         required property Item tabPage
         property Item ownerSplit: null
         property string directory: ""
+        // The profile this terminal uses (see window.profiles).
+        property string profileId: ""
         readonly property bool isTerminalPane: true
         readonly property alias view: view
 
@@ -1010,10 +1126,13 @@ ApplicationWindow {
                 onActiveFocusChanged: if (activeFocus) pane.tabPage.activePane = pane
 
                 Component.onCompleted: {
-                    window.applySettingsTo(view);
+                    window.initialize(session);
+                    const profile = window.profileById(pane.profileId);
+                    pane.profileId = profile.id;
+                    window.applySettingsTo(view, profile);
                     // Settings first, so the shell starts with the final size and options.
-                    session.setStartup(settings.command,
-                                       pane.directory !== "" ? pane.directory : window.startDirectory());
+                    session.setStartup(profile.command,
+                                       pane.directory !== "" ? pane.directory : window.startDirectory(profile));
                 }
 
                 Connections {
@@ -1213,6 +1332,7 @@ ApplicationWindow {
                 required property int index
                 required property int uid
                 required property string directory
+                required property string profile
 
                 property Item root: null
                 // The pane with keyboard focus in this tab (its title is the tab's title).
@@ -1261,7 +1381,7 @@ ApplicationWindow {
                 onActivePaneChanged: updateTitle()
 
                 Component.onCompleted: {
-                    root = window.createPane(page, page.directory, true);
+                    root = window.createPane(page, page.directory, true, page.profile);
                     activePane = root;
                 }
             }
@@ -1523,10 +1643,28 @@ ApplicationWindow {
             // Open after the menu has closed, so its focus handling doesn't take focus back.
             onTriggered: Qt.callLater(contextMenu.target.openSearch)
         }
+        // Switch this terminal to another profile.
+        Menu {
+            id: profileMenu
+            title: "Pro&file"
+            icon.name: "utilities-terminal"
+
+            Repeater {
+                model: window.profiles
+                delegate: MenuItem {
+                    required property var modelData
+                    text: modelData.name.replace(/&/g, "&&")
+                    checkable: true
+                    checked: contextMenu.target !== null && contextMenu.target.profileId === modelData.id
+                    onTriggered: window.setPaneProfile(contextMenu.target, modelData.id)
+                }
+            }
+        }
         Action {
             text: "&Settings…"
             icon.name: "configure"
-            onTriggered: settingsDialog.openDialog(contextMenu.target.view)
+            // Opens with this terminal's profile ready to edit.
+            onTriggered: settingsDialog.openDialog(contextMenu.target.view, contextMenu.target.profileId)
         }
     }
 
@@ -1589,8 +1727,8 @@ ApplicationWindow {
         readonly property string clearIcon: Qt.application.layoutDirection === Qt.RightToLeft
                                             ? "edit-clear-locationbar-ltr" : "edit-clear-locationbar-rtl"
 
-        // Sidebar entries, grouped as in other terminals: settings for the application, and settings
-        // for what runs inside each terminal. `page` is the index in the StackLayout below; `keywords`
+        // Sidebar entries, grouped as in other terminals: settings for the application, the
+        // profiles, and the settings of one profile (what runs inside a terminal). `page` is the index in the StackLayout below; `keywords`
         // let the search field find a page by the settings on it.
         readonly property var categories: [
             { group: "Application", name: "Startup", icon: "system-run", page: 0,
@@ -1602,6 +1740,8 @@ ApplicationWindow {
               keywords: "tab bar title name rename format split pane new folder directory current" },
             { group: "Application", name: "Keyboard Shortcuts", icon: "preferences-desktop-keyboard-shortcut",
               page: 3, keywords: "keys keyboard hotkeys bindings accelerators" },
+            { group: "Profiles", name: "Profiles", icon: "utilities-terminal", page: 10,
+              keywords: "profile profiles default new copy rename delete" },
             { group: "Terminal", name: "Text", icon: "preferences-desktop-font", page: 4,
               keywords: "font size family bold bright line spacing padding preview" },
             { group: "Terminal", name: "Colors", icon: "preferences-desktop-color", page: 5,
@@ -1611,7 +1751,7 @@ ApplicationWindow {
               keywords: "cursor shape block beam underline blink caret" },
             { group: "Terminal", name: "Scrolling", icon: "view-history", page: 7,
               keywords: "scrollback history lines unlimited memory output wheel" },
-            { group: "Terminal", name: "Command", icon: "utilities-terminal", page: 8,
+            { group: "Terminal", name: "Command", icon: "run-build", page: 8,
               keywords: "shell program command login folder directory start working home" },
             { group: "Terminal", name: "Bell", icon: "preferences-desktop-notification-bell", page: 9,
               keywords: "bell beep sound flash visual attention notification" }
@@ -1631,7 +1771,9 @@ ApplicationWindow {
                     continue;
                 if (c.group !== group) {
                     group = c.group;
-                    rows.push({ header: true, name: group });
+                    // The Terminal pages belong to the profile being edited.
+                    rows.push({ header: true, name: group === "Terminal" ? "Profile “" + editProfileName + "”"
+                                                                         : group });
                 }
                 rows.push(c);
             }
@@ -1646,14 +1788,12 @@ ApplicationWindow {
 
         readonly property var bellModes: ["sound", "visual", "both", "off"]
 
-        function openDialog(view) {
+        // Opens Settings; the Terminal pages edit `profileId` (a terminal's profile), or the
+        // default profile.
+        function openDialog(view, profileId) {
             categorySearch.text = "";
             session = view ? view.session : null;
             families = session ? session.monospaceFamilies() : [];
-            const current = settings.fontFamily !== "" ? settings.fontFamily
-                                                         : (session ? session.defaultFontFamily() : "");
-            fontBox.currentIndex = Math.max(0, families.indexOf(current));
-            sizeBox.value = settings.fontSize;
             swapBox.checked = settings.swapMouseButtons;
             rememberRadio.checked = settings.windowStartup === "remember";
             maximizedRadio.checked = settings.windowStartup === "maximized";
@@ -1662,36 +1802,22 @@ ApplicationWindow {
             rowsBox.value = settings.initialRows;
             tabBarBox.currentIndex = settings.tabBar === "multiple" ? 1 : 0;
             tabTitleField.text = settings.tabTitleFormat;
-            commandField.text = settings.command;
-            dirLaunchRadio.checked = settings.startDirectory === "launch";
-            dirHomeRadio.checked = settings.startDirectory === "home";
-            dirCustomRadio.checked = settings.startDirectory === "custom";
-            customDirField.text = settings.customDirectory;
             newTabsDirBox.checked = settings.newTabsInCurrentDirectory;
             confirmCloseBox.checked = settings.confirmClose;
-            lineSpacingBox.value = settings.lineSpacing;
-            paddingBox.value = settings.padding;
-            boldBrightBox.checked = settings.boldIsBright;
-            cursorBlockRadio.checked = settings.cursorShape === 0;
-            cursorBeamRadio.checked = settings.cursorShape === 1;
-            cursorUnderlineRadio.checked = settings.cursorShape === 2;
-            cursorBlinkBox.checked = settings.cursorBlink;
             copyOnSelectBox.checked = settings.copyOnSelect;
             warnPasteBox.checked = settings.warnMultilinePaste;
             hidePointerBox.checked = settings.hidePointerWhileTyping;
-            wheelLinesBox.value = settings.wheelLines;
             wordSeparatorsField.text = settings.wordSeparators !== ""
                                        ? settings.wordSeparators : (session ? session.defaultWordSeparators() : "");
-            scrollOnOutputBox.checked = settings.scrollOnOutput;
-            bellBox.currentIndex = Math.max(0, bellModes.indexOf(settings.bellMode));
-            bellAttentionBox.checked = settings.bellAttention;
             resetPending = false;
-            historyBox.value = settings.historyLines;
-            unlimitedBox.checked = settings.unlimitedHistory;
-            opacitySlider.value = settings.backgroundOpacity;
             themeList = window.savedThemes();
-            selectedTheme = themeList.some(t => t.id === settings.theme) ? settings.theme : "tenebrae";
-            revealSelectedTheme();
+            // Working copies of the profiles, and the one the Terminal pages show.
+            profileList = window.profiles.length > 0 ? JSON.parse(JSON.stringify(window.profiles))
+                                                     : [window.completeProfile({ id: "new", name: "Default" })];
+            defaultProfileEdit = profileList.some(p => p.id === window.defaultProfileId)
+                                 ? window.defaultProfileId : profileList[0].id;
+            editProfileId = profileList.some(p => p.id === profileId) ? profileId : defaultProfileEdit;
+            loadProfileControls(profileOf(editProfileId));
             editShortcuts = JSON.parse(JSON.stringify(window.shortcutMap));
             stopRecording();
             shortcutMessage = "";
@@ -1699,43 +1825,170 @@ ApplicationWindow {
             open();
         }
 
-        // "Defaults": put every page back to the default settings (previewed live). OK applies,
-        // Cancel keeps the current settings.
+        // --- Profiles in the dialog ----------------------------------------------------------
+        // Working copy of the profiles (saved on OK/Apply), the default one, and the one being
+        // edited. The edited profile's values live in the page controls until another profile is
+        // picked (storeProfileControls puts them back into the list).
+        property var profileList: []
+        property string defaultProfileEdit: ""
+        property string editProfileId: ""
+        readonly property string editProfileName: (profileList.find(p => p.id === editProfileId) || { name: "" }).name
+
+        function profileOf(id) {
+            return profileList.find(p => p.id === id) || profileList[0];
+        }
+
+        // Show a profile's settings in the Terminal pages.
+        function loadProfileControls(profile) {
+            const family = profile.fontFamily !== "" ? profile.fontFamily
+                                                     : (session ? session.defaultFontFamily() : "");
+            fontBox.currentIndex = Math.max(0, families.indexOf(family));
+            sizeBox.value = profile.fontSize;
+            lineSpacingBox.value = profile.lineSpacing;
+            paddingBox.value = profile.padding;
+            boldBrightBox.checked = profile.boldIsBright;
+            opacitySlider.value = profile.backgroundOpacity;
+            selectedTheme = themeList.some(t => t.id === profile.theme) ? profile.theme : "tenebrae";
+            revealSelectedTheme();
+            cursorBlockRadio.checked = profile.cursorShape === 0;
+            cursorBeamRadio.checked = profile.cursorShape === 1;
+            cursorUnderlineRadio.checked = profile.cursorShape === 2;
+            cursorBlinkBox.checked = profile.cursorBlink;
+            historyBox.value = profile.historyLines;
+            unlimitedBox.checked = profile.unlimitedHistory;
+            scrollOnOutputBox.checked = profile.scrollOnOutput;
+            wheelLinesBox.value = profile.wheelLines;
+            commandField.text = profile.command;
+            dirLaunchRadio.checked = profile.startDirectory === "launch";
+            dirHomeRadio.checked = profile.startDirectory === "home";
+            dirCustomRadio.checked = profile.startDirectory === "custom";
+            customDirField.text = profile.customDirectory;
+            bellBox.currentIndex = Math.max(0, bellModes.indexOf(profile.bellMode));
+            bellAttentionBox.checked = profile.bellAttention;
+        }
+
+        // The Terminal pages' values, as profile settings (`profile` is the one they show).
+        function readProfileControls(profile) {
+            const automaticFont = session ? session.defaultFontFamily() : "";
+            return {
+                // A profile using the automatic font keeps doing so while that font is shown.
+                fontFamily: profile.fontFamily === "" && fontBox.currentText === automaticFont
+                            ? "" : fontBox.currentText,
+                fontSize: sizeBox.value,
+                lineSpacing: lineSpacingBox.value,
+                padding: paddingBox.value,
+                boldIsBright: boldBrightBox.checked,
+                theme: selectedTheme,
+                backgroundOpacity: Math.round(opacitySlider.value),
+                cursorShape: cursorBeamRadio.checked ? 1 : cursorUnderlineRadio.checked ? 2 : 0,
+                cursorBlink: cursorBlinkBox.checked,
+                historyLines: historyBox.value,
+                unlimitedHistory: unlimitedBox.checked,
+                scrollOnOutput: scrollOnOutputBox.checked,
+                wheelLines: wheelLinesBox.value,
+                command: commandField.text.trim(),
+                startDirectory: dirHomeRadio.checked ? "home" : dirCustomRadio.checked ? "custom" : "launch",
+                customDirectory: customDirField.text.trim(),
+                bellMode: bellModes[bellBox.currentIndex],
+                bellAttention: bellAttentionBox.checked
+            };
+        }
+
+        // The working copy with the edited profile's current page values.
+        function currentProfiles() {
+            return profileList.map(p => p.id === editProfileId
+                                        ? Object.assign({}, p, readProfileControls(p)) : p);
+        }
+
+        function storeProfileControls() {
+            profileList = currentProfiles();
+        }
+
+        // Edit another profile in the Terminal pages.
+        function switchProfile(id) {
+            if (id === editProfileId)
+                return;
+            storeProfileControls();
+            editProfileId = id;
+            loadProfileControls(profileOf(id));
+        }
+
+        function uniqueProfileName(base) {
+            let name = base, n = 2;
+            while (profileList.some(p => p.name === name))
+                name = base + " " + n++;
+            return name;
+        }
+
+        function addProfile(settingsFrom, name) {
+            storeProfileControls();
+            const id = "new-" + Date.now().toString(36) + "-" + Math.floor(Math.random() * 1e6).toString(36);
+            const profile = Object.assign({}, settingsFrom, { id: id, name: uniqueProfileName(name) });
+            profileList = profileList.concat([profile]);
+            editProfileId = id;
+            loadProfileControls(profile);
+            Qt.callLater(() => { profileNameField.forceActiveFocus(); profileNameField.selectAll(); });
+        }
+
+        function newProfile() {
+            addProfile(window.completeProfile({}), "New Profile");
+        }
+
+        function copyProfile() {
+            const current = currentProfiles().find(p => p.id === editProfileId);
+            addProfile(current, current.name + " (copy)");
+        }
+
+        // The last profile can't be deleted; a deleted default hands that role to another one.
+        function deleteProfile() {
+            if (profileList.length <= 1)
+                return;
+            const id = editProfileId;
+            profileList = profileList.filter(p => p.id !== id);
+            if (defaultProfileEdit === id)
+                defaultProfileEdit = profileList[0].id;
+            editProfileId = defaultProfileEdit;
+            loadProfileControls(profileOf(editProfileId));
+        }
+
+        function renameProfile(name) {
+            profileList = profileList.map(p => p.id === editProfileId ? Object.assign({}, p, { name: name }) : p);
+        }
+
+        // One line about a profile, for the list: font, size, theme and command.
+        function profileSummary(profile) {
+            const theme = themeList.find(t => t.id === profile.theme);
+            const font = profile.fontFamily !== "" ? profile.fontFamily
+                                                   : (session ? session.defaultFontFamily() : "Default font");
+            return font + " " + profile.fontSize + " pt  ·  " + (theme ? theme.name : profile.theme)
+                   + "  ·  " + (profile.command !== "" ? profile.command : "login shell");
+        }
+
+        // "Defaults": put every application setting and the edited profile back to the defaults
+        // (previewed live; other profiles stay as they are). OK applies, Cancel keeps the current
+        // settings.
         property bool resetPending: false
 
         function loadDefaults() {
             stopRecording();
-            fontBox.currentIndex = Math.max(0, families.indexOf(session ? session.defaultFontFamily() : ""));
-            sizeBox.value = 10;
-            opacitySlider.value = 100;
-            window.previewBackgroundOpacity(100);
-            selectTheme("tenebrae");
             rememberRadio.checked = true;
             columnsBox.value = 80;
             rowsBox.value = 24;
             tabBarBox.currentIndex = 0;
             tabTitleField.text = "%p:%D";
-            commandField.text = "";
-            dirLaunchRadio.checked = true;
-            customDirField.text = "";
             newTabsDirBox.checked = true;
             confirmCloseBox.checked = true;
-            lineSpacingBox.value = 0;
-            paddingBox.value = 4;
-            boldBrightBox.checked = true;
-            cursorBlockRadio.checked = true;
-            cursorBlinkBox.checked = true;
             swapBox.checked = false;
             copyOnSelectBox.checked = false;
             warnPasteBox.checked = true;
             hidePointerBox.checked = true;
-            wheelLinesBox.value = 3;
             wordSeparatorsField.text = session ? session.defaultWordSeparators() : "";
-            historyBox.value = 10000;
-            unlimitedBox.checked = false;
-            scrollOnOutputBox.checked = false;
-            bellBox.currentIndex = 0;
-            bellAttentionBox.checked = true;
+            profileList = profileList.map(p => p.id === editProfileId
+                                          ? Object.assign(window.completeProfile({}), { id: p.id, name: p.name })
+                                          : p);
+            loadProfileControls(profileOf(editProfileId));
+            window.previewBackgroundOpacity(opacitySlider.value, editProfileId);
+            selectTheme(selectedTheme);
             if (session)
                 editShortcuts = window.defaultShortcutMap(session);
             shortcutMessage = "";
@@ -1744,7 +1997,7 @@ ApplicationWindow {
 
         function selectTheme(id) {
             selectedTheme = id;
-            window.previewThemeColors(themeColors(id));
+            window.previewThemeColors(themeColors(id), editProfileId);
             revealSelectedTheme();
         }
 
@@ -1915,10 +2168,13 @@ ApplicationWindow {
         function applyAndStay() {
             stopRecording();
             apply();
-            // The working copies follow what was saved (theme files may have been renamed).
+            // The working copies follow what was saved (file names may have changed with names).
             themeList = window.savedThemes();
-            selectedTheme = themeList.some(t => t.id === settings.theme) ? settings.theme : "tenebrae";
-            revealSelectedTheme();
+            profileList = JSON.parse(JSON.stringify(window.profiles));
+            defaultProfileEdit = window.defaultProfileId;
+            if (!profileList.some(p => p.id === editProfileId))
+                editProfileId = defaultProfileEdit;
+            loadProfileControls(profileOf(editProfileId));
             editShortcuts = JSON.parse(JSON.stringify(window.shortcutMap));
             resetPending = false;
             shortcutMessage = "";
@@ -1932,26 +2188,21 @@ ApplicationWindow {
 
         function state() {
             return JSON.stringify([
-                fontBox.currentText, sizeBox.value, lineSpacingBox.value, paddingBox.value,
-                boldBrightBox.checked, Math.round(opacitySlider.value),
                 rememberRadio.checked, maximizedRadio.checked, fixedRadio.checked,
                 columnsBox.value, rowsBox.value, tabBarBox.currentIndex, tabTitleField.text,
-                commandField.text, dirLaunchRadio.checked, dirHomeRadio.checked, dirCustomRadio.checked,
-                customDirField.text, newTabsDirBox.checked, confirmCloseBox.checked,
-                cursorBlockRadio.checked, cursorBeamRadio.checked, cursorUnderlineRadio.checked,
-                cursorBlinkBox.checked, swapBox.checked, copyOnSelectBox.checked, warnPasteBox.checked,
-                hidePointerBox.checked, wheelLinesBox.value, wordSeparatorsField.text,
-                historyBox.value, unlimitedBox.checked, scrollOnOutputBox.checked,
-                bellBox.currentIndex, bellAttentionBox.checked,
-                selectedTheme, themeList, editShortcuts,
-                // After Defaults, applying also switches the font back to the automatic choice.
-                resetPending
+                newTabsDirBox.checked, confirmCloseBox.checked,
+                swapBox.checked, copyOnSelectBox.checked, warnPasteBox.checked,
+                hidePointerBox.checked, wordSeparatorsField.text,
+                // Profiles, with the edited one's values from the pages (picking another profile to
+                // edit is not a change).
+                currentProfiles(), defaultProfileEdit,
+                themeList, editShortcuts, resetPending
             ]);
         }
 
-        // Save every page to the settings and apply them to all terminals.
+        // Save every page to the settings and the profiles, and apply them to all terminals.
         function apply() {
-            settings.fontSize = sizeBox.value;
+            storeProfileControls();
             settings.swapMouseButtons = swapBox.checked;
             settings.windowStartup = maximizedRadio.checked ? "maximized"
                                    : fixedRadio.checked ? "fixed" : "remember";
@@ -1959,36 +2210,34 @@ ApplicationWindow {
             settings.initialRows = rowsBox.value;
             settings.tabBar = tabBarBox.currentIndex === 1 ? "multiple" : "always";
             settings.tabTitleFormat = tabTitleField.text.trim() !== "" ? tabTitleField.text.trim() : "%p:%D";
-            settings.command = commandField.text.trim();
-            settings.startDirectory = dirHomeRadio.checked ? "home" : dirCustomRadio.checked ? "custom" : "launch";
-            settings.customDirectory = customDirField.text.trim();
             settings.newTabsInCurrentDirectory = newTabsDirBox.checked;
             settings.confirmClose = confirmCloseBox.checked;
-            settings.lineSpacing = lineSpacingBox.value;
-            settings.padding = paddingBox.value;
-            settings.boldIsBright = boldBrightBox.checked;
-            settings.cursorShape = cursorBeamRadio.checked ? 1 : cursorUnderlineRadio.checked ? 2 : 0;
-            settings.cursorBlink = cursorBlinkBox.checked;
             settings.copyOnSelect = copyOnSelectBox.checked;
             settings.warnMultilinePaste = warnPasteBox.checked;
             settings.hidePointerWhileTyping = hidePointerBox.checked;
-            settings.wheelLines = wheelLinesBox.value;
             // Store "default" (empty) when unchanged, so it follows future defaults.
             settings.wordSeparators = wordSeparatorsField.text === session.defaultWordSeparators()
                                       ? "" : wordSeparatorsField.text;
-            settings.scrollOnOutput = scrollOnOutputBox.checked;
-            settings.bellMode = bellModes[bellBox.currentIndex];
-            settings.bellAttention = bellAttentionBox.checked;
-            // After "Defaults", the font goes back to the automatic choice.
-            settings.fontFamily = resetPending && fontBox.currentText === session.defaultFontFamily()
-                                  ? "" : fontBox.currentText;
-            settings.historyLines = historyBox.value;
-            settings.unlimitedHistory = unlimitedBox.checked;
-            settings.backgroundOpacity = Math.round(opacitySlider.value);
-            // User themes go to their files; their ids (file names) may change with their names.
-            const ids = window.saveUserThemes(themeList.filter(t => !t.builtin)
-                                              .map(t => ({ id: t.id, name: t.name, colors: t.colors })));
-            settings.theme = ids && ids[selectedTheme] ? ids[selectedTheme] : selectedTheme;
+            // User themes go to their files; their ids (file names) may change with their names,
+            // and the profiles follow.
+            const themeIds = window.saveUserThemes(themeList.filter(t => !t.builtin)
+                                                   .map(t => ({ id: t.id, name: t.name, colors: t.colors })));
+            const list = profileList.map(p => {
+                const profile = Object.assign({}, p);
+                if (themeIds && themeIds[profile.theme])
+                    profile.theme = themeIds[profile.theme];
+                return profile;
+            });
+            // Profiles go to their files too (ids follow names). Terminals keep their profile, or
+            // use the default one if theirs was deleted.
+            const ids = window.saveProfiles(list) || {};
+            const newId = id => ids[id] !== undefined ? ids[id] : id;
+            settings.defaultProfile = newId(defaultProfileEdit);
+            editProfileId = newId(editProfileId);
+            for (const pane of window.allPanes()) {
+                const id = newId(pane.profileId);
+                pane.profileId = window.profiles.some(p => p.id === id) ? id : window.defaultProfileId;
+            }
             // Store "use the defaults" (empty) when nothing was customized, so a reset configuration
             // keeps following the built-in defaults.
             const shortcutsJson = JSON.stringify(editShortcuts);
@@ -1997,10 +2246,8 @@ ApplicationWindow {
             window.loadShortcuts(session);
             window.applySettingsToAll();
         }
-        onRejected: {
-            window.previewBackgroundOpacity(settings.backgroundOpacity);
-            window.previewTheme(settings.theme);
-        }
+        // Cancel: undo the live previews (themes, opacity).
+        onRejected: window.applySettingsToAll()
         onVisibleChanged: {
             if (visible)
                 return;
@@ -2077,6 +2324,7 @@ ApplicationWindow {
 
             default property alias content: pageColumn.data
             property string title
+            property bool profilePage: false
 
             clip: true
             contentWidth: availableWidth
@@ -2086,7 +2334,38 @@ ApplicationWindow {
                 width: pageView.availableWidth
                 spacing: 10
 
-                PageTitle { text: pageView.title }
+                PageHeader { title: pageView.title; profilePage: pageView.profilePage }
+            }
+        }
+
+        // A page's title; the pages of a profile also get a chooser for which profile they edit.
+        component PageHeader: RowLayout {
+            id: pageHeader
+            property string title
+            property bool profilePage: false
+            Layout.fillWidth: true
+            Layout.bottomMargin: 6
+
+            PageTitle {
+                Layout.bottomMargin: 0
+                text: pageHeader.title
+            }
+            Label {
+                visible: pageHeader.profilePage
+                text: "Profile:"
+            }
+            ComboBox {
+                id: profileChooser
+                visible: pageHeader.profilePage
+                Layout.preferredWidth: 200
+                model: settingsDialog.profileList.map(p => p.name)
+                currentIndex: settingsDialog.profileList.findIndex(p => p.id === settingsDialog.editProfileId)
+                onActivated: index => {
+                    settingsDialog.switchProfile(settingsDialog.profileList[index].id);
+                    // Picking an entry replaces the binding; keep following the edited profile.
+                    currentIndex = Qt.binding(() => settingsDialog.profileList.findIndex(
+                        p => p.id === settingsDialog.editProfileId));
+                }
             }
         }
 
@@ -2142,8 +2421,9 @@ ApplicationWindow {
                 Layout.topMargin: 6
                 visible: settingsDialog.resetPending
                 wrapMode: Text.WordWrap
-                text: "All settings were reset to their defaults. Press OK or Apply to use them, or "
-                      + "Cancel to keep your current settings."
+                text: "All application settings and the profile “" + settingsDialog.editProfileName
+                      + "” were reset to their defaults. Press OK or Apply to use them, or Cancel to "
+                      + "keep your current settings."
             }
             DialogButtonBox {
                 Layout.fillWidth: true
@@ -2528,6 +2808,7 @@ ApplicationWindow {
                 // Text.
                 SettingsPage {
                     title: "Text"
+                    profilePage: true
 
                     FormGrid {
                         // Preview: a real terminal view (no shell) showing sample output, so it is
@@ -2540,9 +2821,26 @@ ApplicationWindow {
                             TerminalView {
                                 id: fontPreview
 
-                                // Rows of sample text; the height follows the font and spacing.
-                                readonly property int rows: 4
+                                // Sample text; the height fits all of it (long lines wrap with big
+                                // fonts), following the font and spacing.
+                                readonly property string sampleText:
+                                    "\x1b[?25lThe quick brown fox jumps over the lazy dog  0O 1lI {}[] ->\n"
+                                    + "\x1b[32muser@host\x1b[0m:\x1b[34m~/projects\x1b[0m$ ls --color\n"
+                                    + "\x1b[1;34msrc\x1b[0m  build.sh  \x1b[1mbold\x1b[0m  \x1b[3mitalic\x1b[0m  "
+                                    + "\x1b[31merror\x1b[0m  \x1b[33mwarning\x1b[0m  ┌─┬─┐ ░▒▓█\n"
+                                    + "\x1b[32muser@host\x1b[0m:\x1b[34m~/projects\x1b[0m$"
                                 property real neededHeight: 90
+
+                                // Terminal rows the sample takes at the current cell size.
+                                function rowsNeeded() {
+                                    const ten = session.gridPixelSize(10, 1);
+                                    const cell = (session.gridPixelSize(20, 1).width - ten.width) / 10;
+                                    if (!(cell > 0))
+                                        return 4;
+                                    const columns = Math.max(1, Math.floor((width - (ten.width - 10 * cell)) / cell));
+                                    return fontPreview.sampleText.replace(/\x1b\[[0-9;?]*[A-Za-z]/g, "").split("\n")
+                                        .reduce((rows, line) => rows + Math.max(1, Math.ceil(Array.from(line).length / columns)), 0);
+                                }
 
                                 // The Frame around it sizes itself from the implicit size.
                                 width: parent.width
@@ -2562,21 +2860,17 @@ ApplicationWindow {
                                     // instead) and the text would look different. Opacity is previewed
                                     // on the terminals themselves.
                                     session.setBackgroundOpacity(1);
-                                    const size = session.gridPixelSize(10, rows);
+                                    const size = session.gridPixelSize(10, rowsNeeded());
                                     if (size.height > 0)
                                         neededHeight = Math.ceil(size.height);
                                 }
 
                                 Component.onCompleted: {
                                     session.setCursorStyle(0, false);
-                                    session.setDisplayText(
-                                        "\x1b[?25lThe quick brown fox jumps over the lazy dog  0O 1lI {}[] ->\n"
-                                        + "\x1b[32muser@host\x1b[0m:\x1b[34m~/projects\x1b[0m$ ls --color\n"
-                                        + "\x1b[1;34msrc\x1b[0m  build.sh  \x1b[1mbold\x1b[0m  \x1b[3mitalic\x1b[0m  "
-                                        + "\x1b[31merror\x1b[0m  \x1b[33mwarning\x1b[0m  ┌─┬─┐ ░▒▓█\n"
-                                        + "\x1b[32muser@host\x1b[0m:\x1b[34m~/projects\x1b[0m$");
+                                    session.setDisplayText(fontPreview.sampleText);
                                     refresh();
                                 }
+                                onWidthChanged: refresh()
 
                                 Connections {
                                     target: fontPreview.session
@@ -2626,7 +2920,6 @@ ApplicationWindow {
                             id: sizeBox
                             from: 6
                             to: 48
-                            value: settings.fontSize
                             editable: true
                         }
 
@@ -2666,7 +2959,7 @@ ApplicationWindow {
                 ColumnLayout {
                     spacing: 10
 
-                    PageTitle { text: "Colors" }
+                    PageHeader { title: "Colors"; profilePage: true }
                     Hint {
                         text: "Colors used inside the terminal. Click a theme to preview it. Built-in "
                               + "themes can't be changed: Copy one (or double-click it) to make your own "
@@ -2826,8 +3119,7 @@ ApplicationWindow {
                                 to: 100
                                 stepSize: 1
                                 snapMode: Slider.SnapAlways
-                                value: settings.backgroundOpacity
-                                onMoved: window.previewBackgroundOpacity(value)
+                                onMoved: window.previewBackgroundOpacity(value, settingsDialog.editProfileId)
                             }
                             Label {
                                 Layout.minimumWidth: fontMetrics.advanceWidth("100 %")
@@ -2848,6 +3140,7 @@ ApplicationWindow {
                 // Cursor.
                 SettingsPage {
                     title: "Cursor"
+                    profilePage: true
 
                     FormGrid {
                         FormLabel { text: "Shape:"; Layout.alignment: Qt.AlignRight | Qt.AlignTop; Layout.topMargin: 6 }
@@ -2873,6 +3166,7 @@ ApplicationWindow {
                 // Scrolling.
                 SettingsPage {
                     title: "Scrolling"
+                    profilePage: true
 
                     FormGrid {
                         SectionHeader { text: "Scrollback" }
@@ -2884,7 +3178,6 @@ ApplicationWindow {
                                 from: 0
                                 to: 10000000
                                 stepSize: 1000
-                                value: settings.historyLines
                                 editable: true
                                 enabled: !unlimitedBox.checked
                             }
@@ -2933,6 +3226,7 @@ ApplicationWindow {
                 // Command.
                 SettingsPage {
                     title: "Command"
+                    profilePage: true
 
                     FormGrid {
                         SectionHeader { text: "Program" }
@@ -2997,6 +3291,7 @@ ApplicationWindow {
                 // Bell.
                 SettingsPage {
                     title: "Bell"
+                    profilePage: true
 
                     FormGrid {
                         FormLabel { text: "On bell:" }
@@ -3026,6 +3321,124 @@ ApplicationWindow {
                                 if (mode === "sound" || mode === "both") settingsDialog.session.beep();
                                 if (mode === "visual" || mode === "both") window.currentPane.flash();
                             }
+                        }
+                    }
+                }
+
+                // Profiles.
+                SettingsPage {
+                    title: "Profiles"
+
+                    Hint {
+                        text: "A profile is a set of terminal settings: text, colors, cursor, scrolling, "
+                              + "command and bell. New tabs use the default profile. To use another one, "
+                              + "open a tab with the arrow next to the New Tab button, or switch a terminal "
+                              + "with Profile in its right-click menu. Pick a profile here, then change it "
+                              + "on the pages below; double-click it to go to its Text page."
+                    }
+
+                    // Not shown: the rows copy its text color, so they match the labels on the page.
+                    Label { id: plainLabel; visible: false }
+
+                    Frame {
+                        Layout.fillWidth: true
+                        Layout.preferredHeight: 240
+                        padding: 1
+
+                        ListView {
+                            id: profileView
+                            anchors.fill: parent
+                            clip: true
+                            // The edited profile shows its current page values.
+                            model: settingsDialog.currentProfiles()
+                            ScrollBar.vertical: ScrollBar {}
+
+                            delegate: ItemDelegate {
+                                id: profileRow
+                                required property var modelData
+                                width: ListView.view.width
+                                highlighted: modelData.id === settingsDialog.editProfileId
+                                onClicked: settingsDialog.switchProfile(modelData.id)
+                                onDoubleClicked: {
+                                    settingsDialog.switchProfile(modelData.id);
+                                    settingsDialog.currentPage = 4;
+                                }
+
+                                contentItem: RowLayout {
+                                    spacing: 10
+                                    ColumnLayout {
+                                        Layout.fillWidth: true
+                                        spacing: 2
+                                        Label {
+                                            Layout.fillWidth: true
+                                            text: profileRow.modelData.name !== "" ? profileRow.modelData.name : "(no name)"
+                                            font.bold: true
+                                            elide: Text.ElideRight
+                                            color: profileRow.highlighted ? profileRow.palette.highlightedText
+                                                                          : plainLabel.color
+                                        }
+                                        Label {
+                                            Layout.fillWidth: true
+                                            text: settingsDialog.profileSummary(profileRow.modelData)
+                                            elide: Text.ElideRight
+                                            opacity: 0.75
+                                            color: profileRow.highlighted ? profileRow.palette.highlightedText
+                                                                          : plainLabel.color
+                                        }
+                                    }
+                                    Label {
+                                        visible: profileRow.modelData.id === settingsDialog.defaultProfileEdit
+                                        text: "default"
+                                        font.italic: true
+                                        opacity: 0.75
+                                        color: profileRow.highlighted ? profileRow.palette.highlightedText
+                                                                      : plainLabel.color
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    RowLayout {
+                        Layout.fillWidth: true
+                        Button {
+                            text: "New"
+                            icon.name: "list-add"
+                            onClicked: settingsDialog.newProfile()
+                        }
+                        Button {
+                            text: "Copy"
+                            icon.name: "edit-copy"
+                            onClicked: settingsDialog.copyProfile()
+                        }
+                        Button {
+                            text: "Delete"
+                            icon.name: "edit-delete"
+                            enabled: settingsDialog.profileList.length > 1
+                            onClicked: settingsDialog.deleteProfile()
+                        }
+                        Item { Layout.fillWidth: true }
+                        Button {
+                            text: "Set as Default"
+                            icon.name: "starred-symbolic"
+                            enabled: settingsDialog.editProfileId !== settingsDialog.defaultProfileEdit
+                            onClicked: settingsDialog.defaultProfileEdit = settingsDialog.editProfileId
+                        }
+                    }
+
+                    FormGrid {
+                        FormLabel { text: "Name:" }
+                        TextField {
+                            id: profileNameField
+                            Layout.fillWidth: true
+                            text: settingsDialog.editProfileName
+                            placeholderText: "Profile name"
+                            onTextEdited: settingsDialog.renameProfile(text)
+                        }
+                        Item { implicitWidth: 1 }
+                        FieldHint {
+                            text: "Profiles are saved one per file in the “profiles” folder next to the "
+                                  + "settings file (~/.config/tenebraetermy/profiles/)."
                         }
                     }
                 }
@@ -3069,7 +3482,7 @@ ApplicationWindow {
             nameField.text = theme.name;
             colors = theme.colors.slice();
             isNewTheme = isNew === true;
-            window.previewThemeColors(colors);
+            window.previewThemeColors(colors, settingsDialog.editProfileId);
             closingAccepted = false;
             show();
             raise();
@@ -3080,7 +3493,7 @@ ApplicationWindow {
             const list = colors.slice();
             list[slot] = value;
             colors = list;
-            window.previewThemeColors(colors);
+            window.previewThemeColors(colors, settingsDialog.editProfileId);
         }
 
         function pickColor(slot) {
@@ -3116,7 +3529,7 @@ ApplicationWindow {
             closingAccepted = false;
             isNewTheme = false;
             // Back to previewing the theme selected in Settings.
-            window.previewThemeColors(settingsDialog.themeColors(settingsDialog.selectedTheme));
+            window.previewThemeColors(settingsDialog.themeColors(settingsDialog.selectedTheme), settingsDialog.editProfileId);
         }
 
         Shortcut {
@@ -3274,7 +3687,7 @@ ApplicationWindow {
                                 required property string modelData
                                 Layout.fillWidth: true
                                 textFormat: Text.RichText
-                                font.family: settings.fontFamily !== "" ? settings.fontFamily : "monospace"
+                                font.family: fontBox.currentText !== "" ? fontBox.currentText : "monospace"
                                 font.pointSize: 11
                                 color: sample.c(1)
                                 elide: Text.ElideRight

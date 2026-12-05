@@ -48,9 +48,9 @@ Rendering uses Vulkan when it works on the machine. To force a backend, set `QSG
 
 ## Mouse and settings
 
-Right click opens a menu with **Copy**, **Paste**, **Split** and **Close Pane**, **Find…** and
-**Settings…** (hold Shift in apps that use the mouse, like vim or htop). Middle click pastes from
-the clipboard.
+Right click opens a menu with **Copy**, **Paste**, **Split** and **Close Pane**, **Rename Tab…**,
+**Find…**, **Profile** (switch this terminal's profile) and **Settings…** (hold Shift in apps that
+use the mouse, like vim or htop). Middle click pastes from the clipboard.
 
 ## Split panes
 
@@ -66,10 +66,11 @@ right](docs/screenshots/split-panes.png)
 ## Settings
 
 **Settings** (right-click menu) opens its own window. Like Konsole, GNOME Terminal and Windows
-Terminal, the sidebar splits it into settings for the **Application** and for what happens
-**inside the Terminal**, and a search field at the top filters the categories (try "opacity" or
-"wheel"). The options are the ones most widely shared by popular terminals (Konsole, GNOME
-Terminal, Alacritty, Kitty, WezTerm, Windows Terminal, iTerm2, foot, Ghostty):
+Terminal, the sidebar splits it into settings for the **Application**, your **Profiles**, and what
+happens **inside the terminal** for one profile (see [Profiles](#profiles)). A search field at the
+top filters the categories (try "opacity" or "wheel"). The options are the ones most widely shared
+by popular terminals (Konsole, GNOME Terminal, Alacritty, Kitty, WezTerm, Windows Terminal, iTerm2,
+foot, Ghostty):
 
 *Application*
 
@@ -92,22 +93,22 @@ Terminal, Alacritty, Kitty, WezTerm, Windows Terminal, iTerm2, foot, Ghostty):
   typing keeps reaching the terminal; a combination assigned to a new action is removed from the old
   one; **Restore Default Shortcuts** brings back the built-in set
 
-*Terminal*
+*Profile* — these pages edit one profile, chosen at the top of each page (Settings opened from a
+terminal's right-click menu starts with that terminal's profile):
 
 - **Text** — a live preview drawn by the terminal's own renderer (so it looks exactly like the
   terminal), font family (installed monospace fonts), size in points (matching other Qt/KDE apps),
   bold text in bright colors, line spacing and padding
 - **Colors** — terminal color schemes, previewed live: **Tenebrae** (default), Eclipse, Ember,
-  Abyss, Moss and Daylight (light). Built-in themes can't be changed; **Copy** one (or
-  double-click it) to make your own version. **New**, **Edit**, rename and **Delete** your own
-  themes. The theme editor
-  has every color (background, text, bold text, cursor, selection and the 16 terminal colors) with
-  your desktop's color picker or a `#rrggbb` field, a sample terminal, and live preview. Your
+  Abyss, Moss and Daylight (light). Built-in themes can't be changed; **Copy** one (or double-click
+  it) to make your own version. **New**, **Edit**, rename and **Delete** your own themes. The theme
+  editor has every color (background, text, bold text, cursor, selection and the 16 terminal colors)
+  with your desktop's color picker or a `#rrggbb` field, a sample terminal, and live preview. Your
   themes are saved one per file in `~/.config/tenebraetermy/themes/` (readable JSON, e.g.
-  `my-theme.json`, named after the theme), so they're easy to back up, share or edit by hand —
-  theme files dropped into that folder appear in Settings. (Edits made to built-in themes by
-  older versions become your own themes, named e.g. "Ember (edited)".) Also background opacity (10–100 %, previewed live; only the default
-  background becomes see-through)
+  `my-theme.json`, named after the theme), so they're easy to back up, share or edit by hand — theme
+  files dropped into that folder appear in Settings. (Edits made to built-in themes by older
+  versions become your own themes, named e.g. "Ember (edited)".) Also background opacity (10–100 %,
+  previewed live; only the default background becomes see-through)
 - **Cursor** — block, I-beam or underline; blinking (programs like vim can still change it)
 - **Scrolling** — lines kept in memory (default 10,000) or unlimited; jump to the bottom on new
   output; mouse wheel speed
@@ -116,15 +117,42 @@ Terminal, Alacritty, Kitty, WezTerm, Windows Terminal, iTerm2, foot, Ghostty):
 - **Bell** — system bell sound (your desktop's bell), a line flashing around the terminal, both,
   or nothing; mark the tab and ask for attention when a bell rings in the background
 
-Settings apply to all tabs and are saved in `~/.config/tenebraetermy/tenebraetermy.conf`.
+Application settings apply to all tabs and are saved in
+`~/.config/tenebraetermy/tenebraetermy.conf`; profiles are saved one per file in
+`~/.config/tenebraetermy/profiles/`.
 **Apply** saves and uses the changes while keeping Settings open; **OK** does the same and closes
 it. Both are enabled once something was changed (otherwise close with Cancel or Esc). The
-**Defaults** button resets every setting (press OK or Apply to use them, Cancel to keep your
-settings).
+**Defaults** button resets the application settings and the profile being edited (press OK or
+Apply to use them, Cancel to keep your settings).
 
 | Text | Colors | Tabs & Panes |
 | --- | --- | --- |
 | [![Settings, Text page: live preview, font, size and spacing](docs/screenshots/settings-text.png)](docs/screenshots/settings-text.png) | [![Settings, Colors page: built-in themes and background opacity](docs/screenshots/settings-colors.png)](docs/screenshots/settings-colors.png) | [![Settings, Tabs & Panes page: tab bar and tab title format](docs/screenshots/settings-tabs.png)](docs/screenshots/settings-tabs.png) |
+
+## Profiles
+
+A profile is a named set of terminal settings — text, colors, cursor, scrolling, command and bell —
+as in GNOME Terminal, Konsole and Windows Terminal. Keep one with large text for presentations, a
+light one for sunny days, or one that opens `ssh my-server` or `tmux` directly.
+
+- **New tabs** use the default profile. The arrow next to the **New Tab** button (shown once you
+  have more than one profile) opens a tab with any profile.
+- **Split panes** keep the profile of the pane they split; each pane can have its own.
+- **Switch** a terminal to another profile with **Profile** in its right-click menu. Its look
+  changes right away; the command and start folder apply to new terminals.
+- **Manage** them in Settings → **Profiles**: **New**, **Copy**, **Delete**, rename, and **Set as
+  Default**. Pick a profile there, or with the **Profile** chooser at the top of the Text, Colors,
+  Cursor, Scrolling, Command and Bell pages, to edit it.
+
+Profiles are readable JSON files in `~/.config/tenebraetermy/profiles/` (e.g. `big-text.json`,
+named after the profile); settings a file leaves out use their defaults. On the first start with
+profiles, your existing terminal settings become the **Default** profile.
+
+![Two panes with different profiles (dark Default, light Daylight) side by side, and the New Tab
+menu listing the profiles Big Text, Default and Light](docs/screenshots/profiles.png)
+
+![Settings, Profiles page: the list of profiles with their font, size, theme and command, the
+buttons New, Copy, Delete and Set as Default, and the profile's name](docs/screenshots/settings-profiles.png)
 
 ## Search
 

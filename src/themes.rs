@@ -130,7 +130,7 @@ pub fn load(dir: &Path) -> Vec<UserTheme> {
 }
 
 /// File name (without extension) for a theme name: lowercase letters, digits and dashes.
-fn slug(name: &str) -> String {
+pub(crate) fn slug(name: &str) -> String {
     let mut slug = String::new();
     for c in name.trim().chars().flat_map(char::to_lowercase) {
         if c.is_alphanumeric() {
