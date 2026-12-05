@@ -125,7 +125,9 @@ terminal's right-click menu starts with that terminal's profile):
 
 - **Appearance** — a live preview drawn by the terminal's own renderer (so it looks exactly like
   the terminal); **Font**: family (installed monospace fonts), size in points (matching other
-  Qt/KDE apps), bold text in bright colors; **Spacing**: line spacing and padding; **Cursor**:
+  Qt/KDE apps), bold text in bright colors, **ligatures** (`->`, `!=`, `=>` drawn as one symbol in
+  fonts that have them, e.g. Fira Code, JetBrains Mono or Cascadia Code; each symbol keeps its own
+  cell); **Spacing**: line spacing and padding; **Cursor**:
   block, I-beam or underline, blinking (programs like vim can still change it)
 - **Colors** — terminal color schemes, previewed live: **Tenebrae** (default), Eclipse, Ember,
   Abyss, Moss and Daylight (light). Built-in themes can't be changed; **Copy** one (or double-click

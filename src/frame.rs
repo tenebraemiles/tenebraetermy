@@ -3,6 +3,8 @@
 //! Everything here runs on the CPU; the Qt RHI renderer (`terminalview.cpp`) uploads the
 //! resulting instance buffer and glyph pixels and draws them in a single instanced draw call.
 
+use std::collections::HashMap;
+
 use alacritty_terminal::Term;
 use alacritty_terminal::event::EventListener;
 use alacritty_terminal::grid::Dimensions;
@@ -76,9 +78,14 @@ pub struct FrameBuilder {
     backgrounds: Vec<Instance>,
     glyphs: Vec<Instance>,
     overlays: Vec<Instance>,
-    shaped: Vec<ShapedGlyph>,
+    shaped: Vec<(ShapedGlyph, f32)>,
     /// Search matches in and around the viewport, in grid order.
     matches: Vec<Match>,
+    /// Draw ligatures (for fonts that have them, e.g. Fira Code): runs of symbols are shaped
+    /// together.
+    pub ligatures: bool,
+    /// This frame's ligature glyphs per visible cell (row, column), with their x offsets.
+    ligature_cells: HashMap<(i32, usize), Vec<(ShapedGlyph, f32)>>,
 }
 
 impl FrameBuilder {
@@ -93,6 +100,8 @@ impl FrameBuilder {
             overlays: Vec::new(),
             shaped: Vec::new(),
             matches: Vec::new(),
+            ligatures: false,
+            ligature_cells: HashMap::new(),
         }
     }
 
@@ -143,6 +152,48 @@ impl FrameBuilder {
         self.instances.extend_from_slice(&self.overlays);
     }
 
+    /// With ligatures on: find runs of two or more ASCII symbols in the visible rows (same style,
+    /// one cell each) and the cells the font draws ligatures for.
+    fn find_ligatures<T>(&mut self, term: &Term<T>, offset: i32) {
+        self.ligature_cells.clear();
+        if !self.ligatures {
+            return;
+        }
+        let grid = term.grid();
+        let columns = grid.columns();
+        for row in 0..grid.screen_lines() as i32 {
+            let line = &grid[Line(row - offset)];
+            let mut col = 0;
+            while col < columns {
+                let symbol = |c: usize| {
+                    let cell = &line[Column(c)];
+                    (cell.c.is_ascii_punctuation()
+                        && cell.zerowidth().is_none()
+                        && !cell.flags.intersects(Flags::WIDE_CHAR | Flags::HIDDEN))
+                    .then(|| FontStyle::new(cell.flags.contains(Flags::BOLD), cell.flags.contains(Flags::ITALIC)))
+                };
+                let Some(style) = symbol(col) else {
+                    col += 1;
+                    continue;
+                };
+                let start = col;
+                let mut run = String::new();
+                while col < columns && symbol(col) == Some(style) {
+                    run.push(line[Column(col)].c);
+                    col += 1;
+                }
+                if run.len() < 2 {
+                    continue;
+                }
+                if let Some(cells) = self.fonts.ligatures(&run, style) {
+                    for (i, glyphs) in cells.iter().enumerate() {
+                        self.ligature_cells.insert((row, start + i), glyphs.clone());
+                    }
+                }
+            }
+        }
+    }
+
     fn find_visible_matches<T>(&mut self, term: &Term<T>, search: Option<&mut RegexSearch>) {
         self.matches.clear();
         let Some(regex) = search else { return };
@@ -189,6 +240,7 @@ impl FrameBuilder {
         let cursor_color = palette.indexed(overrides, NamedColor::Cursor as usize);
         self.clear_color = default_bg;
 
+        self.find_ligatures(term, offset);
         let mut shaped = std::mem::take(&mut self.shaped);
         let mut cursor_width = m.width;
         let matches = std::mem::take(&mut self.matches);
@@ -282,16 +334,18 @@ impl FrameBuilder {
             }
 
             shaped.clear();
-            shaped.extend_from_slice(self.fonts.shape(
-                cell.c,
-                cell.zerowidth(),
-                FontStyle::new(bold, italic),
-            ));
+            match self.ligature_cells.get(&(row, col)) {
+                // Part of a ligature: this cell's share of the run's glyphs (maybe none).
+                Some(glyphs) => shaped.extend_from_slice(glyphs),
+                None => shaped.extend(
+                    self.fonts.shape(cell.c, cell.zerowidth(), FontStyle::new(bold, italic)).iter().map(|g| (g.clone(), 0.0)),
+                ),
+            }
 
-            for sg in &shaped {
+            for (sg, dx) in &shaped {
                 // Exact (fractional) pen position: the glyph is rasterized for that sub-pixel
                 // offset and lands on whole pixels, so it stays sharp.
-                let (key, gx, gy) = sg.place(x, y + m.baseline);
+                let (key, gx, gy) = sg.place(x + dx, y + m.baseline);
                 let Some(ag) = self.atlas.get(key, &mut self.fonts)? else {
                     continue;
                 };

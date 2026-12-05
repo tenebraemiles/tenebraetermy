@@ -64,6 +64,9 @@ impl ShapedGlyph {
     }
 }
 
+/// The glyphs drawn in one cell, each with the x offset to draw it with.
+pub type CellGlyphs = Vec<(ShapedGlyph, f32)>;
+
 /// A rasterized glyph bitmap in RGBA8 (premultiplied).
 pub struct RasterGlyph {
     pub width: u32,
@@ -172,6 +175,8 @@ pub struct Fonts {
     pub metrics: CellMetrics,
     char_cache: HashMap<(char, FontStyle), Vec<ShapedGlyph>>,
     shape_cache: HashMap<(String, FontStyle), Vec<ShapedGlyph>>,
+    /// Ligatures of symbol runs (see `ligatures`); None when the font has none for the run.
+    run_cache: HashMap<(String, FontStyle), Option<Vec<CellGlyphs>>>,
 }
 
 impl Fonts {
@@ -194,6 +199,7 @@ impl Fonts {
             },
             char_cache: HashMap::new(),
             shape_cache: HashMap::new(),
+            run_cache: HashMap::new(),
         };
         fonts.set_font(family, size);
         fonts
@@ -220,6 +226,7 @@ impl Fonts {
         self.size = size.clamp(4.0, 200.0);
         self.char_cache.clear();
         self.shape_cache.clear();
+        self.run_cache.clear();
         self.swash.image_cache.clear();
         self.metrics = self.compute_metrics();
     }
@@ -323,6 +330,52 @@ impl Fonts {
                 &self.shape_cache[&key]
             },
         }
+    }
+
+    /// Ligatures for a run of ASCII symbols shown in consecutive cells (e.g. `->`, `!=`): for each
+    /// cell, the glyphs to draw there and the x offset to draw them with (so each glyph lands on
+    /// its own cell, whatever the font's advances). None if shaping the run as a whole gives the
+    /// same glyphs as shaping each cell, i.e. the font has no ligature here.
+    pub fn ligatures(&mut self, run: &str, style: FontStyle) -> Option<&[CellGlyphs]> {
+        let key = (run.to_owned(), style);
+        if !self.run_cache.contains_key(&key) {
+            let shaped = self.ligatures_uncached(run, style);
+            // Keep the cache small: runs are usually a handful of operators.
+            if self.run_cache.len() > 4096 {
+                self.run_cache.clear();
+            }
+            self.run_cache.insert(key.clone(), shaped);
+        }
+        self.run_cache[&key].as_deref()
+    }
+
+    fn ligatures_uncached(&mut self, run: &str, style: FontStyle) -> Option<Vec<CellGlyphs>> {
+        debug_assert!(run.is_ascii());
+        let glyphs = self.shape_uncached(run, style, false);
+        // The same glyphs as cell by cell: nothing to do.
+        let single: Vec<(u16, usize)> = run
+            .chars()
+            .flat_map(|c| self.shape(c, None, style).iter().map(|g| (g.glyph.glyph_id, g.glyph.start)).collect::<Vec<_>>())
+            .collect();
+        let same = glyphs.len() == single.len()
+            && glyphs.iter().zip(&single).all(|(g, (id, _))| g.glyph.glyph_id == *id);
+        if same {
+            return None;
+        }
+        // Each glyph goes to the cell its cluster starts at (ASCII: byte index = cell index), at
+        // its offset within the cluster.
+        let mut cells: Vec<CellGlyphs> = vec![Vec::new(); run.len()];
+        let mut cluster_x = 0.0;
+        let mut cluster_start = usize::MAX;
+        for glyph in glyphs {
+            let start = glyph.glyph.start.min(run.len() - 1);
+            if start != cluster_start {
+                cluster_start = start;
+                cluster_x = glyph.glyph.x;
+            }
+            cells[start].push((glyph, -cluster_x));
+        }
+        Some(cells)
     }
 
     fn shape_uncached(&mut self, text: &str, style: FontStyle, emoji: bool) -> Vec<ShapedGlyph> {

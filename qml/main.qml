@@ -200,6 +200,7 @@ ApplicationWindow {
         view.session.setWordSeparators(settings.wordSeparators !== ""
                                        ? settings.wordSeparators : view.session.defaultWordSeparators());
         view.session.setTextLayout(profile.lineSpacing, profile.padding, profile.boldIsBright);
+        view.session.setLigatures(profile.ligatures);
         view.session.setBehavior(settings.copyOnSelect, profile.wheelLines, profile.scrollOnOutput,
                                  settings.warnMultilinePaste);
         view.hidePointerWhileTyping = settings.hidePointerWhileTyping;
@@ -567,7 +568,7 @@ ApplicationWindow {
     // default profile, and split panes the profile of the pane they split.
 
     readonly property var profileDefaults: ({
-        fontFamily: "", fontSize: 10, lineSpacing: 0, padding: 4, boldIsBright: true,
+        fontFamily: "", fontSize: 10, lineSpacing: 0, padding: 4, boldIsBright: true, ligatures: false,
         theme: "tenebrae", backgroundOpacity: 100,
         cursorShape: 0, cursorBlink: true,
         historyLines: 10000, unlimitedHistory: false, scrollOnOutput: false, wheelLines: 3,
@@ -2279,7 +2280,7 @@ ApplicationWindow {
             { group: "Profiles", name: "Profiles", icon: "utilities-terminal", page: 8,
               keywords: "profile profiles default new copy rename delete" },
             { group: "Terminal", name: "Appearance", icon: "preferences-desktop-font", page: 4,
-              keywords: "text font size family bold bright line spacing padding preview "
+              keywords: "text font size family bold bright ligatures line spacing padding preview "
                         + "cursor shape block beam underline blink caret" },
             { group: "Terminal", name: "Colors", icon: "preferences-desktop-color", page: 5,
               keywords: "theme themes palette color colour background foreground transparency "
@@ -2385,6 +2386,7 @@ ApplicationWindow {
             lineSpacingBox.value = profile.lineSpacing;
             paddingBox.value = profile.padding;
             boldBrightBox.checked = profile.boldIsBright;
+            ligaturesBox.checked = profile.ligatures;
             opacitySlider.value = profile.backgroundOpacity;
             selectedTheme = themeList.some(t => t.id === profile.theme) ? profile.theme : "tenebrae";
             revealSelectedTheme();
@@ -2416,6 +2418,7 @@ ApplicationWindow {
                 lineSpacing: lineSpacingBox.value,
                 padding: paddingBox.value,
                 boldIsBright: boldBrightBox.checked,
+                ligatures: ligaturesBox.checked,
                 theme: selectedTheme,
                 backgroundOpacity: Math.round(opacitySlider.value),
                 cursorShape: cursorBeamRadio.checked ? 1 : cursorUnderlineRadio.checked ? 2 : 0,
@@ -3543,7 +3546,7 @@ ApplicationWindow {
                                 // Sample text; the height fits all of it (long lines wrap with big
                                 // fonts), following the font and spacing.
                                 readonly property string sampleText:
-                                    "\x1b[?25lThe quick brown fox jumps over the lazy dog  0O 1lI {}[] ->\n"
+                                    "\x1b[?25lThe quick brown fox jumps over the lazy dog  0O 1lI {}[] -> != =>\n"
                                     + "\x1b[32muser@host\x1b[0m:\x1b[34m~/projects\x1b[0m$ ls --color\n"
                                     + "\x1b[1;34msrc\x1b[0m  build.sh  \x1b[1mbold\x1b[0m  \x1b[3mitalic\x1b[0m  "
                                     + "\x1b[31merror\x1b[0m  \x1b[33mwarning\x1b[0m  ┌─┬─┐ ░▒▓█\n"
@@ -3573,6 +3576,7 @@ ApplicationWindow {
                                         return;
                                     session.applySettings(fontBox.currentText, sizeBox.value, false, 100);
                                     session.setTextLayout(lineSpacingBox.value, paddingBox.value, boldBrightBox.checked);
+                                    session.setLigatures(ligaturesBox.checked);
                                     session.setThemeColors(settingsDialog.themeColors(settingsDialog.selectedTheme));
                                     // Always opaque: with a see-through background, the Settings window
                                     // behind the preview would tint it (the terminal shows the desktop
@@ -3620,6 +3624,10 @@ ApplicationWindow {
                                 function onCheckedChanged() { fontPreview.refresh() }
                             }
                             Connections {
+                                target: ligaturesBox
+                                function onCheckedChanged() { fontPreview.refresh() }
+                            }
+                            Connections {
                                 target: settingsDialog
                                 function onSelectedThemeChanged() { fontPreview.refresh() }
                                 function onThemeListChanged() { fontPreview.refresh() }
@@ -3646,6 +3654,17 @@ ApplicationWindow {
                         CheckBox {
                             id: boldBrightBox
                             text: "Show bold text in bright colors"
+                        }
+
+                        Item { implicitWidth: 1 }
+                        CheckBox {
+                            id: ligaturesBox
+                            text: "Draw ligatures (->, !=, => as one symbol, in fonts that have them)"
+                        }
+                        Item { implicitWidth: 1 }
+                        FieldHint {
+                            text: "For fonts with programming ligatures, e.g. Fira Code, JetBrains Mono or "
+                                  + "Cascadia Code. Each symbol keeps its own cell."
                         }
 
                         SectionHeader { text: "Spacing" }

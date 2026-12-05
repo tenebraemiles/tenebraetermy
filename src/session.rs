@@ -264,6 +264,11 @@ pub mod qobject {
             bold_is_bright: bool,
         );
 
+        /// Draw ligatures (for fonts that have them, e.g. Fira Code or JetBrains Mono).
+        #[qinvokable]
+        #[cxx_name = "setLigatures"]
+        fn set_ligatures(self: Pin<&mut TerminalSession>, enabled: bool);
+
         /// Copy selections to the clipboard too, lines per mouse wheel step, jump to the bottom
         /// on new output, and ask before pasting several lines.
         #[qinvokable]
@@ -602,6 +607,8 @@ pub struct SessionRust {
     url_regex: RegexSearch,
     /// When the running command started (shell integration).
     command_started: Option<Instant>,
+    /// Draw ligatures (`setLigatures`).
+    ligatures: bool,
 }
 
 impl Default for SessionRust {
@@ -645,6 +652,7 @@ impl Default for SessionRust {
             double_click: DEFAULT_DOUBLE_CLICK,
             url_regex: links::url_regex(),
             command_started: None,
+            ligatures: false,
         }
     }
 }
@@ -872,6 +880,7 @@ impl qobject::TerminalSession {
                 None => {
                     let mut frame = FrameBuilder::new(&this.font_family, font_px);
                     frame.set_line_spacing(spacing);
+                    frame.ligatures = this.ligatures;
                     this.frame = Some(frame);
                 },
             }
@@ -1205,6 +1214,17 @@ impl qobject::TerminalSession {
 
     fn default_word_separators(&self) -> QString {
         QString::from(DEFAULT_WORD_SEPARATORS)
+    }
+
+    fn set_ligatures(mut self: Pin<&mut Self>, enabled: bool) {
+        {
+            let mut this = self.as_mut().rust_mut();
+            this.ligatures = enabled;
+            if let Some(frame) = &mut this.frame {
+                frame.ligatures = enabled;
+            }
+        }
+        self.redraw_requested();
     }
 
     fn set_text_layout(mut self: Pin<&mut Self>, line_spacing: f64, padding: f64, bold_is_bright: bool) {
