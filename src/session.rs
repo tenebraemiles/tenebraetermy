@@ -235,6 +235,12 @@ pub mod qobject {
         #[cxx_name = "runningProgram"]
         fn running_program(self: &TerminalSession) -> QString;
 
+        /// Name of the process in the foreground, the shell itself at its prompt (e.g. "bash"),
+        /// or "" if unknown.
+        #[qinvokable]
+        #[cxx_name = "processName"]
+        fn process_name(self: &TerminalSession) -> QString;
+
         /// The shell's current directory, or "".
         #[qinvokable]
         #[cxx_name = "currentDirectory"]
@@ -1024,9 +1030,35 @@ impl qobject::TerminalSession {
         QString::from(&name.unwrap_or_default())
     }
 
+    fn process_name(&self) -> QString {
+        let name = match &self.terminal {
+            Some(terminal) => terminal.foreground_process_name(),
+            // Not started yet (a tab that hasn't been shown): what it is going to run.
+            None if self.display_text.is_none() => Some(self.startup_program()),
+            None => None,
+        };
+        QString::from(&name.unwrap_or_default())
+    }
+
     fn current_directory(&self) -> QString {
-        let dir = self.terminal.as_ref().and_then(|t| t.current_directory());
+        let dir = match &self.terminal {
+            Some(terminal) => terminal.current_directory(),
+            // Not started yet: the folder it is going to start in.
+            None => self.startup.as_ref().and_then(|s| s.working_directory.clone())
+                .or_else(|| std::env::current_dir().ok()),
+        };
         QString::from(&dir.map(|d| d.to_string_lossy().into_owned()).unwrap_or_default())
+    }
+
+    /// Name of the program the terminal starts: the command's first word, or the login shell.
+    fn startup_program(&self) -> String {
+        let command = self.startup.as_ref().and_then(|s| s.command.as_deref());
+        command
+            .and_then(|c| c.split_whitespace().next())
+            .and_then(|word| word.rsplit('/').next())
+            .filter(|name| !name.is_empty())
+            .map(str::to_owned)
+            .unwrap_or_else(default_title)
     }
 
     fn grid_pixel_size(&self, columns: i32, rows: i32) -> QSizeF {
@@ -1170,6 +1202,7 @@ impl qobject::TerminalSession {
             | Action::CloseTab
             | Action::NextTab
             | Action::PreviousTab
+            | Action::RenameTab
             | Action::Find
             | Action::SplitLeftRight
             | Action::SplitTopBottom

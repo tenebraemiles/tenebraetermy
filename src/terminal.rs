@@ -212,14 +212,23 @@ impl Terminal {
     /// Name of the program running in the foreground, if it isn't the shell itself
     /// (e.g. "vim" while vim is open), read from the PTY's foreground process group.
     pub fn foreground_program(&self) -> Option<String> {
+        let pgid = self.foreground_group()?;
+        if pgid == self.shell_pid {
+            return None;
+        }
+        process_name(pgid)
+    }
+
+    /// Name of the foreground process, including the shell itself at its prompt.
+    pub fn foreground_process_name(&self) -> Option<String> {
+        process_name(self.foreground_group()?)
+    }
+
+    fn foreground_group(&self) -> Option<u32> {
         let pty = self.pty.as_ref()?;
         // SAFETY: tcgetpgrp only reads the terminal's foreground process group.
         let pgid = unsafe { libc::tcgetpgrp(pty.as_raw_fd()) };
-        if pgid <= 0 || pgid as u32 == self.shell_pid {
-            return None;
-        }
-        let name = std::fs::read_to_string(format!("/proc/{pgid}/comm")).ok()?;
-        Some(name.trim().to_owned()).filter(|n| !n.is_empty())
+        (pgid > 0).then_some(pgid as u32)
     }
 
     /// The shell's current working directory (Linux: /proc/<pid>/cwd).
@@ -235,4 +244,10 @@ impl Terminal {
             let _ = notifier.0.send(Msg::Shutdown);
         }
     }
+}
+
+/// A process's command name (Linux: /proc/<pid>/comm).
+fn process_name(pid: u32) -> Option<String> {
+    let name = std::fs::read_to_string(format!("/proc/{pid}/comm")).ok()?;
+    Some(name.trim().to_owned()).filter(|n| !n.is_empty())
 }

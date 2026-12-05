@@ -13,6 +13,7 @@ pub enum Action {
     CloseTab,
     NextTab,
     PreviousTab,
+    RenameTab,
     Find,
     Copy,
     Paste,
@@ -33,11 +34,12 @@ pub enum Action {
 }
 
 impl Action {
-    pub const ALL: [Action; 21] = [
+    pub const ALL: [Action; 22] = [
         Action::NewTab,
         Action::CloseTab,
         Action::NextTab,
         Action::PreviousTab,
+        Action::RenameTab,
         Action::Find,
         Action::Copy,
         Action::Paste,
@@ -63,6 +65,7 @@ impl Action {
             Action::CloseTab => "close-tab",
             Action::NextTab => "next-tab",
             Action::PreviousTab => "previous-tab",
+            Action::RenameTab => "rename-tab",
             Action::Find => "find",
             Action::Copy => "copy",
             Action::Paste => "paste",
@@ -94,6 +97,8 @@ impl Action {
             Action::CloseTab => &["Ctrl+Shift+W"],
             Action::NextTab => &["Ctrl+PgDown", "Ctrl+Tab"],
             Action::PreviousTab => &["Ctrl+PgUp", "Ctrl+Shift+Backtab"],
+            // As in Konsole.
+            Action::RenameTab => &["Ctrl+Alt+S"],
             Action::Find => &["Ctrl+Shift+F"],
             Action::Copy => &["Ctrl+Shift+C"],
             Action::Paste => &["Ctrl+Shift+V", "Shift+Ins"],

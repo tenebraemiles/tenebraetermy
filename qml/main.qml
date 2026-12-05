@@ -25,7 +25,8 @@ ApplicationWindow {
     // Transparent window background: the terminal paints its own background, with the configured
     // opacity, so the desktop can show through it. The tab bar and search bar stay opaque.
     color: "transparent"
-    title: currentView ? currentView.session.title + " — Tenebraetermy" : "Tenebraetermy"
+    title: currentPage && currentPage.displayTitle !== "" ? currentPage.displayTitle + " — Tenebraetermy"
+                                                          : "Tenebraetermy"
 
     // Persisted in ~/.config/tenebraetermy/tenebraetermy.conf
     Settings {
@@ -57,6 +58,9 @@ ApplicationWindow {
         property string startDirectory: "launch"    // "launch", "home" or "custom"
         property string customDirectory: ""
         property bool newTabsInCurrentDirectory: true
+        // Tab titles; placeholders as in tabTitle(). A renamed tab uses its own text instead.
+        property string tabTitleFormat: "%p:%D"
+        onTabTitleFormatChanged: window.updateTabTitles()
         property bool confirmClose: true
         // Appearance
         property int lineSpacing: 0                 // extra pixels between lines
@@ -88,6 +92,7 @@ ApplicationWindow {
         { id: "close-tab", name: "Close tab" },
         { id: "next-tab", name: "Next tab" },
         { id: "previous-tab", name: "Previous tab" },
+        { id: "rename-tab", name: "Rename tab" },
         { id: "find", name: "Find" },
         { id: "copy", name: "Copy" },
         { id: "paste", name: "Paste" },
@@ -395,6 +400,7 @@ ApplicationWindow {
         case "close-tab": Qt.callLater(requestCloseTab, pane.tabPage.uid); break;
         case "next-tab": cycleTab(1); break;
         case "previous-tab": cycleTab(-1); break;
+        case "rename-tab": renameTab(pane.tabPage.index); break;
         case "find": pane.openSearch(); break;
         case "split-left-right": splitPane(pane, Qt.Horizontal); break;
         case "split-top-bottom": splitPane(pane, Qt.Vertical); break;
@@ -447,8 +453,8 @@ ApplicationWindow {
     }
 
     // --- Themes --------------------------------------------------------------------------------
-    // A theme is { id, name, colors, builtin, modified, original }. Built-in themes come from
-    // src/colors.rs (`original`); edits to them and user-made themes are stored in the settings.
+    // A theme is { id, name, colors, builtin }. Built-in themes come from src/colors.rs and can't
+    // be changed (copy one to make your own); user-made themes are stored one per file.
 
     property var builtinThemeCache: []
 
@@ -477,6 +483,7 @@ ApplicationWindow {
     function loadUserThemes() {
         userThemes = parseJson(helperSession.loadUserThemes(), []);
         migrateCustomThemes();
+        migrateThemeOverrides();
     }
 
     // Write the user's themes to their files. Returns { oldId: newId } (file names follow theme
@@ -510,15 +517,40 @@ ApplicationWindow {
         settings.customThemes = "[]";
     }
 
-    // All themes as saved: built-in ones (with any edits), then user-made ones.
-    function savedThemes() {
+    // Older versions let built-in themes be edited, keeping the edits in the settings: turn each
+    // edited built-in theme into a user theme ("Ember (edited)"), so no work is lost.
+    function migrateThemeOverrides() {
         const overrides = parseJson(settings.themeOverrides, {});
-        const builtins = builtinThemes().map(t => ({
-            id: t.id, name: t.name, builtin: true, original: t.colors.slice(),
-            colors: (Array.isArray(overrides[t.id]) ? overrides[t.id] : t.colors).slice(),
-            modified: Array.isArray(overrides[t.id])
-        }));
-        const custom = userThemes.map(t => ({ id: t.id, name: t.name, builtin: false, modified: false,
+        const edited = builtinThemes().filter(t => Array.isArray(overrides[t.id])
+                                               && JSON.stringify(overrides[t.id]) !== JSON.stringify(t.colors));
+        if (edited.length === 0) {
+            settings.themeOverrides = "{}";
+            return;
+        }
+        const names = userThemes.map(t => t.name);
+        const added = edited.map(t => {
+            let name = t.name + " (edited)", n = 2;
+            while (names.includes(name))
+                name = t.name + " (edited " + n++ + ")";
+            names.push(name);
+            return { id: "edited-" + t.id, name: name, colors: overrides[t.id].slice(), from: t.id };
+        });
+        const ids = saveUserThemes(userThemes.concat(added.map(t => ({ id: t.id, name: t.name,
+                                                                          colors: t.colors }))));
+        if (!ids)
+            return; // keep the old setting and try again next time
+        // Whoever used an edited built-in theme keeps seeing the same colors.
+        const current = added.find(t => t.from === settings.theme);
+        if (current)
+            settings.theme = ids[current.id];
+        settings.themeOverrides = "{}";
+    }
+
+    // All themes: built-in ones, then user-made ones.
+    function savedThemes() {
+        const builtins = builtinThemes().map(t => ({ id: t.id, name: t.name, builtin: true,
+                                                     colors: t.colors.slice() }));
+        const custom = userThemes.map(t => ({ id: t.id, name: t.name, builtin: false,
                                               colors: t.colors.slice() }));
         return builtins.concat(custom);
     }
@@ -545,11 +577,111 @@ ApplicationWindow {
             pane.view.session.setBackgroundOpacity(percent / 100);
     }
 
+    // --- Tab titles -----------------------------------------------------------------------------
+    // A tab's title comes from a template: the tab's own (after Rename Tab) or the format in
+    // Settings. Placeholders:
+    //   %t  title set by the shell or program     %p  program running (e.g. "vim", or the shell)
+    //   %d  current folder name                   %D  current folder path (~ for home)
+    //   %n  tab number                            %%  a literal %
+    readonly property string homePath: urlToPath(StandardPaths.writableLocation(StandardPaths.HomeLocation))
+
+    function shortPath(path) {
+        if (path === "" || homePath === "")
+            return path;
+        if (path === homePath)
+            return "~";
+        return path.startsWith(homePath + "/") ? "~" + path.slice(homePath.length) : path;
+    }
+
+    // A path made shorter, for tabs that are too narrow for the whole title:
+    //   level 0  ~/Projects/rust/tenebraetermy   (the whole path)
+    //   level 1  ~/P/r/tenebraetermy             (folders before the last one shortened, as in
+    //                                             fish's prompt; ".config" keeps its dot: ".c")
+    //   level 2  …/tenebraetermy                 (only the last folder)
+    function abbreviatePath(path, level) {
+        const parts = path.split("/");
+        if (level <= 0 || parts.length <= 2)
+            return path;
+        const last = parts.length - 1;
+        if (level >= 2)
+            return "…/" + parts[last];
+        return parts.map((part, i) => {
+            if (i === last || part === "" || part === "~")
+                return part;
+            const chars = Array.from(part);
+            return chars.slice(0, part.startsWith(".") ? 2 : 1).join("");
+        }).join("/");
+    }
+
+    function tabTitle(template, pane, number, level) {
+        const session = pane.view.session;
+        // Placeholders that had a value; if none had, the title falls back to the shell's.
+        let placeholders = 0, filled = 0;
+        const text = template.replace(/%([tpdDn%])/g, (match, code) => {
+            const value = expand(code);
+            if (code !== "%") {
+                ++placeholders;
+                if (value !== "")
+                    ++filled;
+            }
+            return value;
+        }).trim();
+        return text !== "" && (placeholders === 0 || filled > 0) ? text : session.title;
+
+        function expand(code) {
+            switch (code) {
+            case "t": return session.title;
+            case "p": return session.processName();
+            case "n": return String(number);
+            case "%": return "%";
+            }
+            const path = shortPath(session.currentDirectory());
+            if (code === "D")
+                return abbreviatePath(path, level || 0);
+            return path === "/" || path === "~" ? path : path.slice(path.lastIndexOf("/") + 1);
+        }
+    }
+
+    // The program and folder aren't announced by the shell, so titles using them are refreshed
+    // every second.
+    function titleNeedsPolling() {
+        const uses = template => /%[pdD]/.test(template);
+        if (uses(settings.tabTitleFormat))
+            return true;
+        for (let i = 0; i < tabs.count; ++i)
+            if (uses(tabs.get(i).customTitle))
+                return true;
+        return false;
+    }
+
+    function updateTabTitles() {
+        for (let i = 0; i < views.count; ++i)
+            views.itemAt(i).updateTitle();
+    }
+
+    Timer {
+        interval: 1000
+        repeat: true
+        running: true
+        onTriggered: if (window.titleNeedsPolling()) window.updateTabTitles()
+    }
+
+    function renameTab(index) {
+        if (index >= 0 && index < tabs.count)
+            renameDialog.ask(index);
+    }
+
+    function setCustomTitle(index, text) {
+        tabs.setProperty(index, "customTitle", text);
+        views.itemAt(index).updateTitle();
+    }
+
     function newTab() {
         // New tabs can start in the current tab's folder.
         const directory = settings.newTabsInCurrentDirectory && currentView
                           ? currentView.session.currentDirectory() : "";
-        tabs.append({ uid: nextUid++, title: "", directory: directory, bell: false });
+        tabs.append({ uid: nextUid++, title: "", titleShort: "", titleShortest: "", customTitle: "",
+                      directory: directory, bell: false });
         tabBar.currentIndex = tabs.count - 1;
     }
 
@@ -644,6 +776,8 @@ ApplicationWindow {
     }
 
     ListModel { id: tabs }
+    // Every tab has this width (logical pixels).
+    readonly property int tabWidth: 220
 
     header: ToolBar {
         visible: settings.tabBar === "always" || tabs.count > 1
@@ -652,10 +786,51 @@ ApplicationWindow {
             anchors.fill: parent
             spacing: 0
 
+            // When the tabs don't fit, arrows scroll through them (hold to keep scrolling; the
+            // mouse wheel over the tabs works too).
+            ToolButton {
+                icon.name: "go-previous"
+                text: "Scroll Tabs Left"
+                display: AbstractButton.IconOnly
+                focusPolicy: Qt.NoFocus
+                visible: tabBar.overflowing
+                enabled: !tabBar.atStart
+                autoRepeat: true
+                onClicked: tabBar.scrollTabs(-1)
+            }
+
             TabBar {
                 id: tabBar
                 Layout.fillWidth: true
+                // Never wider than the room left: the tabs scroll inside instead.
+                Layout.minimumWidth: 0
+                Layout.preferredWidth: 0
                 Layout.alignment: Qt.AlignBottom
+                // Tabs scrolled out of view must not draw over the arrows.
+                clip: true
+
+                readonly property ListView strip: contentItem as ListView
+                readonly property bool overflowing: strip !== null && strip.contentWidth > strip.width + 1
+                readonly property bool atStart: strip === null || strip.contentX <= strip.originX + 1
+                readonly property bool atEnd: strip === null
+                                              || strip.contentX + strip.width >= strip.originX + strip.contentWidth - 1
+
+                // Scroll by about one tab.
+                function scrollTabs(direction) {
+                    if (!strip)
+                        return;
+                    const max = strip.originX + strip.contentWidth - strip.width;
+                    strip.contentX = Math.max(strip.originX, Math.min(max, strip.contentX + direction * window.tabWidth));
+                }
+
+                WheelHandler {
+                    acceptedDevices: PointerDevice.Mouse | PointerDevice.TouchPad
+                    onWheel: event => {
+                        const delta = event.angleDelta.y !== 0 ? event.angleDelta.y : event.angleDelta.x;
+                        if (delta !== 0)
+                            tabBar.scrollTabs(delta > 0 ? -1 : 1);
+                    }
+                }
 
                 Repeater {
                     model: tabs
@@ -666,9 +841,12 @@ ApplicationWindow {
                         required property int index
                         required property int uid
                         required property string title
+                        required property string titleShort
+                        required property string titleShortest
                         required property bool bell
 
-                        width: Math.max(140, Math.min(260, tabBar.width / Math.max(1, tabs.count)))
+                        // Tabs keep one size; titles that don't fit get a shorter folder path.
+                        width: window.tabWidth
                         focusPolicy: Qt.NoFocus
                         hoverEnabled: true
                         Accessible.name: title
@@ -676,14 +854,19 @@ ApplicationWindow {
                         // The title is drawn as a plain label rather than the button text: the KDE
                         // style would add keyboard-accelerator underlines to shell-provided titles.
                         Label {
+                            id: tabLabel
                             anchors.left: parent.left
                             anchors.right: closeButton.left
                             anchors.leftMargin: closeButton.width + 8
                             anchors.rightMargin: 4
                             anchors.verticalCenter: parent.verticalCenter
                             // A bell rang in this tab while it was in the background.
-                            text: (tab.bell ? "🔔 " : "") + tab.title
+                            readonly property string prefix: tab.bell ? "🔔 " : ""
+                            // The longest title that fits; the shortest one is elided if needed.
+                            text: prefix + ([tab.title, tab.titleShort].find(t => tabFont.advanceWidth(prefix + t) <= width)
+                                            ?? tab.titleShortest)
                             elide: Text.ElideRight
+                            FontMetrics { id: tabFont; font: tabLabel.font }
                             horizontalAlignment: Text.AlignHCenter
                             opacity: tab.checked ? 1 : 0.75
                         }
@@ -707,13 +890,37 @@ ApplicationWindow {
                             ToolTip.text: window.tooltipWithShortcut("Close tab", "close-tab")
                         }
 
+                        ToolTip.visible: hovered && tab.title !== tab.titleShort
+                        ToolTip.delay: 600
+                        ToolTip.text: tab.title
+
                         // Middle click closes the tab, like in browsers.
                         TapHandler {
                             acceptedButtons: Qt.MiddleButton
                             onTapped: window.requestCloseTab(tab.uid)
                         }
+                        // Double-click renames the tab.
+                        TapHandler {
+                            acceptedButtons: Qt.LeftButton
+                            onDoubleTapped: window.renameTab(tab.index)
+                        }
+                        TapHandler {
+                            acceptedButtons: Qt.RightButton
+                            onTapped: (eventPoint, button) => tabMenu.openFor(tab.index, tab, eventPoint.position)
+                        }
                     }
                 }
+            }
+
+            ToolButton {
+                icon.name: "go-next"
+                text: "Scroll Tabs Right"
+                display: AbstractButton.IconOnly
+                focusPolicy: Qt.NoFocus
+                visible: tabBar.overflowing
+                enabled: !tabBar.atEnd
+                autoRepeat: true
+                onClicked: tabBar.scrollTabs(1)
             }
 
             ToolButton {
@@ -842,20 +1049,28 @@ ApplicationWindow {
                     visible: pane.tabPage.paneCount > 1 && pane.tabPage.activePane !== pane
                 }
 
-                // Visual bell: a quick flash over the terminal.
+                // Visual bell: a line around the terminal (the desktop's highlight color) that
+                // shows for a moment, then fades out. The text inside is left alone.
                 Rectangle {
                     id: bellFlashRect
                     anchors.fill: parent
-                    color: view.palette.text
+                    color: "transparent"
+                    border.width: 2
+                    border.color: view.palette.highlight
                     opacity: 0
+                    visible: opacity > 0
 
-                    NumberAnimation {
+                    SequentialAnimation {
                         id: bellFlash
-                        target: bellFlashRect
-                        property: "opacity"
-                        from: 0.25
-                        to: 0
-                        duration: 180
+                        PropertyAction { target: bellFlashRect; property: "opacity"; value: 1 }
+                        PauseAnimation { duration: 150 }
+                        NumberAnimation {
+                            target: bellFlashRect
+                            property: "opacity"
+                            to: 0
+                            duration: 250
+                            easing.type: Easing.InQuad
+                        }
                     }
                 }
             }
@@ -1020,10 +1235,28 @@ ApplicationWindow {
                     return found;
                 }
 
+                // The title shown on the tab and in the window title.
+                property string displayTitle: ""
+
                 function updateTitle() {
-                    if (activePane)
-                        tabs.setProperty(index, "title", activePane.view.session.title);
+                    if (!activePane)
+                        return;
+                    const custom = tabs.get(index).customTitle;
+                    const template = custom !== "" ? custom : settings.tabTitleFormat;
+                    // The full title, and shorter ones (with the folder path abbreviated) for the
+                    // tab when the full one doesn't fit.
+                    const titles = [0, 1, 2].map(level => window.tabTitle(template, activePane, index + 1, level));
+                    if (titles[0] !== displayTitle)
+                        displayTitle = titles[0];
+                    const roles = ["title", "titleShort", "titleShortest"];
+                    roles.forEach((role, i) => {
+                        if (tabs.get(index)[role] !== titles[i])
+                            tabs.setProperty(index, role, titles[i]);
+                    });
                 }
+
+                // %n follows the tab's position.
+                onIndexChanged: updateTitle()
 
                 onActivePaneChanged: updateTitle()
 
@@ -1116,6 +1349,102 @@ ApplicationWindow {
         }
     }
 
+    // Right-click menu of a tab.
+    Menu {
+        id: tabMenu
+
+        property int index: -1
+        property bool renamed: false
+
+        function openFor(index, item, position) {
+            tabMenu.index = index;
+            renamed = tabs.get(index).customTitle !== "";
+            popup(item, position.x, position.y);
+        }
+
+        onClosed: if (window.currentView && !renameDialog.visible) window.currentView.forceActiveFocus()
+
+        MenuItem {
+            text: "&Rename Tab…"
+            icon.name: "edit-rename"
+            onTriggered: Qt.callLater(window.renameTab, tabMenu.index)
+        }
+        MenuItem {
+            text: "R&eset Title"
+            icon.name: "edit-undo"
+            enabled: tabMenu.renamed
+            onTriggered: window.setCustomTitle(tabMenu.index, "")
+        }
+        MenuSeparator {}
+        MenuItem {
+            text: "&Close Tab"
+            icon.name: "tab-close"
+            onTriggered: Qt.callLater(window.requestCloseTab, tabs.get(tabMenu.index).uid)
+        }
+    }
+
+    // Rename Tab: a fixed text or a template with placeholders; empty uses the automatic title.
+    Dialog {
+        id: renameDialog
+
+        property int index: -1
+
+        function ask(index) {
+            renameDialog.index = index;
+            const custom = tabs.get(index).customTitle;
+            titleField.text = custom !== "" ? custom : tabs.get(index).title;
+            open();
+            titleField.forceActiveFocus();
+            titleField.selectAll();
+        }
+
+        title: "Rename Tab"
+        parent: Overlay.overlay
+        anchors.centerIn: parent
+        width: Math.min(480, window.width - 40)
+        modal: true
+        focus: true
+
+        onAccepted: {
+            if (index < 0 || index >= tabs.count)
+                return;
+            // Unchanged automatic title: keep it automatic.
+            const text = titleField.text.trim();
+            const unchanged = tabs.get(index).customTitle === "" && text === tabs.get(index).title;
+            if (!unchanged)
+                window.setCustomTitle(index, text);
+        }
+        onClosed: if (window.currentView) window.currentView.forceActiveFocus()
+
+        ColumnLayout {
+            width: parent.width
+            spacing: 8
+
+            TextField {
+                id: titleField
+                Layout.fillWidth: true
+                placeholderText: "Automatic title"
+                onAccepted: renameDialog.accept()
+            }
+            Label {
+                Layout.fillWidth: true
+                Layout.preferredWidth: 1
+                wrapMode: Text.WordWrap
+                opacity: 0.7
+                text: "Leave empty for the automatic title. You can use %t (title set by the shell), "
+                      + "%p (program), %d (folder name), %D (folder path) and %n (tab number)."
+            }
+        }
+
+        footer: DialogButtonBox {
+            standardButtons: DialogButtonBox.Ok | DialogButtonBox.Cancel | DialogButtonBox.Reset
+            onReset: {
+                window.setCustomTitle(renameDialog.index, "");
+                renameDialog.close();
+            }
+        }
+    }
+
     FolderDialog {
         id: folderDialog
         parentWindow: settingsDialog
@@ -1179,6 +1508,13 @@ ApplicationWindow {
             onTriggered: Qt.callLater(window.requestClosePane, contextMenu.target)
         }
         MenuSeparator {}
+        Action {
+            text: "&Rename Tab…"
+            icon.name: "edit-rename"
+            shortcut: window.shortcutFor("rename-tab")
+            enabled: contextMenu.visible
+            onTriggered: Qt.callLater(window.renameTab, contextMenu.target.tabPage.index)
+        }
         Action {
             text: "&Find…"
             icon.name: "edit-find"
@@ -1253,21 +1589,65 @@ ApplicationWindow {
         readonly property string clearIcon: Qt.application.layoutDirection === Qt.RightToLeft
                                             ? "edit-clear-locationbar-ltr" : "edit-clear-locationbar-rtl"
 
-        // Order matches the pages in the StackLayout below.
+        // Sidebar entries, grouped as in other terminals: settings for the application, and settings
+        // for what runs inside each terminal. `page` is the index in the StackLayout below; `keywords`
+        // let the search field find a page by the settings on it.
         readonly property var categories: [
-            { name: "General", icon: "utilities-terminal" },
-            { name: "Appearance", icon: "preferences-desktop-font" },
-            { name: "Cursor", icon: "edit-select-text" },
-            { name: "Theme", icon: "preferences-desktop-color" },
-            { name: "Window & Tabs", icon: "preferences-system-windows" },
-            { name: "Mouse & Clipboard", icon: "input-mouse" },
-            { name: "Scrollback", icon: "view-history" },
-            { name: "Bell", icon: "preferences-desktop-notification-bell" },
-            { name: "Keyboard Shortcuts", icon: "preferences-desktop-keyboard-shortcut" }
+            { group: "Application", name: "Startup", icon: "system-run", page: 0,
+              keywords: "window size maximized remember columns rows launch" },
+            { group: "Application", name: "Interaction", icon: "input-mouse", page: 1,
+              keywords: "mouse clipboard copy paste selection select word separators double click "
+                        + "swap middle right button pointer hide close confirm ask" },
+            { group: "Application", name: "Tabs & Panes", icon: "view-split-left-right", page: 2,
+              keywords: "tab bar title name rename format split pane new folder directory current" },
+            { group: "Application", name: "Keyboard Shortcuts", icon: "preferences-desktop-keyboard-shortcut",
+              page: 3, keywords: "keys keyboard hotkeys bindings accelerators" },
+            { group: "Terminal", name: "Text", icon: "preferences-desktop-font", page: 4,
+              keywords: "font size family bold bright line spacing padding preview" },
+            { group: "Terminal", name: "Colors", icon: "preferences-desktop-color", page: 5,
+              keywords: "theme themes palette color colour background foreground transparency "
+                        + "opacity translucent" },
+            { group: "Terminal", name: "Cursor", icon: "edit-select-text", page: 6,
+              keywords: "cursor shape block beam underline blink caret" },
+            { group: "Terminal", name: "Scrolling", icon: "view-history", page: 7,
+              keywords: "scrollback history lines unlimited memory output wheel" },
+            { group: "Terminal", name: "Command", icon: "utilities-terminal", page: 8,
+              keywords: "shell program command login folder directory start working home" },
+            { group: "Terminal", name: "Bell", icon: "preferences-desktop-notification-bell", page: 9,
+              keywords: "bell beep sound flash visual attention notification" }
         ]
+        // The page shown on the right.
+        property int currentPage: 0
+        property string categoryFilter: ""
+
+        // Sidebar rows: group headers plus the categories that match the search.
+        readonly property var categoryRows: {
+            const words = categoryFilter.toLowerCase().split(/\s+/).filter(w => w !== "");
+            const rows = [];
+            let group = "";
+            for (const c of categories) {
+                const haystack = (c.name + " " + c.group + " " + c.keywords).toLowerCase();
+                if (!words.every(w => haystack.includes(w)))
+                    continue;
+                if (c.group !== group) {
+                    group = c.group;
+                    rows.push({ header: true, name: group });
+                }
+                rows.push(c);
+            }
+            return rows;
+        }
+        // While searching, keep a matching page on screen.
+        onCategoryRowsChanged: {
+            const pages = categoryRows.filter(r => !r.header).map(r => r.page);
+            if (pages.length > 0 && !pages.includes(currentPage))
+                currentPage = pages[0];
+        }
+
         readonly property var bellModes: ["sound", "visual", "both", "off"]
 
         function openDialog(view) {
+            categorySearch.text = "";
             session = view ? view.session : null;
             families = session ? session.monospaceFamilies() : [];
             const current = settings.fontFamily !== "" ? settings.fontFamily
@@ -1281,6 +1661,7 @@ ApplicationWindow {
             columnsBox.value = settings.initialColumns;
             rowsBox.value = settings.initialRows;
             tabBarBox.currentIndex = settings.tabBar === "multiple" ? 1 : 0;
+            tabTitleField.text = settings.tabTitleFormat;
             commandField.text = settings.command;
             dirLaunchRadio.checked = settings.startDirectory === "launch";
             dirHomeRadio.checked = settings.startDirectory === "home";
@@ -1314,6 +1695,7 @@ ApplicationWindow {
             editShortcuts = JSON.parse(JSON.stringify(window.shortcutMap));
             stopRecording();
             shortcutMessage = "";
+            savedState = state();
             open();
         }
 
@@ -1332,6 +1714,7 @@ ApplicationWindow {
             columnsBox.value = 80;
             rowsBox.value = 24;
             tabBarBox.currentIndex = 0;
+            tabTitleField.text = "%p:%D";
             commandField.text = "";
             dirLaunchRadio.checked = true;
             customDirField.text = "";
@@ -1407,13 +1790,13 @@ ApplicationWindow {
             selectionBeforeNew = selectedTheme;
             const id = "custom-" + Date.now().toString(36) + "-" + Math.floor(Math.random() * 1e6).toString(36);
             updateThemes(list => list.push({ id: id, name: uniqueThemeName(name), colors: colors.slice(),
-                                            builtin: false, modified: false }));
+                                            builtin: false }));
             selectTheme(id);
             themeEditor.edit(id, true);
         }
 
         function newTheme() {
-            addTheme("New Theme", (themeById("tenebrae") || themeList[0]).original);
+            addTheme("New Theme", (themeById("tenebrae") || themeList[0]).colors);
         }
 
         function copyTheme(id) {
@@ -1431,28 +1814,14 @@ ApplicationWindow {
                 selectTheme("tenebrae");
         }
 
-        function restoreTheme(id) {
-            updateThemes(list => {
-                const theme = list.find(t => t.id === id);
-                if (theme && theme.builtin) {
-                    theme.colors = theme.original.slice();
-                    theme.modified = false;
-                }
-            });
-            if (selectedTheme === id)
-                selectTheme(id);
-        }
-
         // Called by the theme editor's OK.
         function saveThemeEdit(id, name, colors) {
             updateThemes(list => {
                 const theme = list.find(t => t.id === id);
-                if (!theme)
+                if (!theme || theme.builtin)
                     return;
                 theme.colors = colors.slice();
-                if (theme.builtin)
-                    theme.modified = JSON.stringify(colors) !== JSON.stringify(theme.original);
-                else if (name !== "")
+                if (name !== "")
                     theme.name = name;
             });
         }
@@ -1539,7 +1908,49 @@ ApplicationWindow {
         minimumWidth: 760
         minimumHeight: 520
 
-        onAccepted: {
+        onAccepted: apply()
+
+        // Apply: save and use the settings, keeping the window open. Cancel afterwards keeps what
+        // was applied.
+        function applyAndStay() {
+            stopRecording();
+            apply();
+            // The working copies follow what was saved (theme files may have been renamed).
+            themeList = window.savedThemes();
+            selectedTheme = themeList.some(t => t.id === settings.theme) ? settings.theme : "tenebrae";
+            revealSelectedTheme();
+            editShortcuts = JSON.parse(JSON.stringify(window.shortcutMap));
+            resetPending = false;
+            shortcutMessage = "";
+            savedState = state();
+        }
+
+        // Everything the pages can change, as text: compared with the state when Settings opened
+        // (or after Apply) to know whether there is anything to apply.
+        property string savedState: ""
+        readonly property bool changed: visible && state() !== savedState
+
+        function state() {
+            return JSON.stringify([
+                fontBox.currentText, sizeBox.value, lineSpacingBox.value, paddingBox.value,
+                boldBrightBox.checked, Math.round(opacitySlider.value),
+                rememberRadio.checked, maximizedRadio.checked, fixedRadio.checked,
+                columnsBox.value, rowsBox.value, tabBarBox.currentIndex, tabTitleField.text,
+                commandField.text, dirLaunchRadio.checked, dirHomeRadio.checked, dirCustomRadio.checked,
+                customDirField.text, newTabsDirBox.checked, confirmCloseBox.checked,
+                cursorBlockRadio.checked, cursorBeamRadio.checked, cursorUnderlineRadio.checked,
+                cursorBlinkBox.checked, swapBox.checked, copyOnSelectBox.checked, warnPasteBox.checked,
+                hidePointerBox.checked, wheelLinesBox.value, wordSeparatorsField.text,
+                historyBox.value, unlimitedBox.checked, scrollOnOutputBox.checked,
+                bellBox.currentIndex, bellAttentionBox.checked,
+                selectedTheme, themeList, editShortcuts,
+                // After Defaults, applying also switches the font back to the automatic choice.
+                resetPending
+            ]);
+        }
+
+        // Save every page to the settings and apply them to all terminals.
+        function apply() {
             settings.fontSize = sizeBox.value;
             settings.swapMouseButtons = swapBox.checked;
             settings.windowStartup = maximizedRadio.checked ? "maximized"
@@ -1547,6 +1958,7 @@ ApplicationWindow {
             settings.initialColumns = columnsBox.value;
             settings.initialRows = rowsBox.value;
             settings.tabBar = tabBarBox.currentIndex === 1 ? "multiple" : "always";
+            settings.tabTitleFormat = tabTitleField.text.trim() !== "" ? tabTitleField.text.trim() : "%p:%D";
             settings.command = commandField.text.trim();
             settings.startDirectory = dirHomeRadio.checked ? "home" : dirCustomRadio.checked ? "custom" : "launch";
             settings.customDirectory = customDirField.text.trim();
@@ -1577,11 +1989,6 @@ ApplicationWindow {
             const ids = window.saveUserThemes(themeList.filter(t => !t.builtin)
                                               .map(t => ({ id: t.id, name: t.name, colors: t.colors })));
             settings.theme = ids && ids[selectedTheme] ? ids[selectedTheme] : selectedTheme;
-            const overrides = {};
-            for (const t of themeList)
-                if (t.builtin && t.modified)
-                    overrides[t.id] = t.colors;
-            settings.themeOverrides = JSON.stringify(overrides);
             // Store "use the defaults" (empty) when nothing was customized, so a reset configuration
             // keeps following the built-in defaults.
             const shortcutsJson = JSON.stringify(editShortcuts);
@@ -1690,6 +2097,41 @@ ApplicationWindow {
             rowSpacing: 10
         }
 
+        // A field label in a FormGrid: right-aligned next to its control, as in KDE's settings.
+        component FormLabel: Label {
+            Layout.alignment: Qt.AlignRight | Qt.AlignVCenter
+            horizontalAlignment: Text.AlignRight
+        }
+
+        // An explanation under a control, in the control's column of a FormGrid (put an empty
+        // Item before it, for the label column).
+        component FieldHint: Label {
+            Layout.fillWidth: true
+            Layout.preferredWidth: 1
+            Layout.topMargin: -4
+            wrapMode: Text.WordWrap
+            opacity: 0.7
+        }
+
+        // Heading of a group of settings, with a line across the page.
+        component SectionHeader: ColumnLayout {
+            property alias text: headerLabel.text
+            Layout.columnSpan: 2
+            Layout.fillWidth: true
+            Layout.topMargin: 8
+            spacing: 4
+            Label {
+                id: headerLabel
+                font.bold: true
+            }
+            Rectangle {
+                Layout.fillWidth: true
+                implicitHeight: 1
+                color: palette.mid
+                opacity: 0.6
+            }
+        }
+
         // Shown after "Defaults" until the dialog is closed.
         footer: ColumnLayout {
             spacing: 0
@@ -1700,14 +2142,21 @@ ApplicationWindow {
                 Layout.topMargin: 6
                 visible: settingsDialog.resetPending
                 wrapMode: Text.WordWrap
-                text: "All settings were reset to their defaults. Press OK to apply them, or Cancel to "
-                      + "keep your current settings."
+                text: "All settings were reset to their defaults. Press OK or Apply to use them, or "
+                      + "Cancel to keep your current settings."
             }
             DialogButtonBox {
                 Layout.fillWidth: true
                 Layout.margins: 6
-                standardButtons: DialogButtonBox.Ok | DialogButtonBox.Cancel | DialogButtonBox.RestoreDefaults
+                standardButtons: DialogButtonBox.Ok | DialogButtonBox.Apply | DialogButtonBox.Cancel
+                                 | DialogButtonBox.RestoreDefaults
                 onAccepted: settingsDialog.accept()
+                onApplied: settingsDialog.applyAndStay()
+                // OK and Apply only when something was changed (Cancel closes otherwise).
+                Component.onCompleted: {
+                    for (const button of [DialogButtonBox.Ok, DialogButtonBox.Apply])
+                        standardButton(button).enabled = Qt.binding(() => settingsDialog.changed);
+                }
                 onRejected: settingsDialog.reject()
                 onReset: settingsDialog.loadDefaults()
             }
@@ -1718,28 +2167,85 @@ ApplicationWindow {
             anchors.margins: 12
             spacing: 12
 
-            // Category list.
+            // Category list: a search field, then the categories under their group headers.
             Frame {
                 Layout.fillHeight: true
-                Layout.preferredWidth: 210
+                Layout.preferredWidth: 220
                 padding: 1
 
-                ListView {
-                    id: categoryList
+                ColumnLayout {
                     anchors.fill: parent
-                    clip: true
-                    model: settingsDialog.categories
-                    currentIndex: 0
-                    keyNavigationEnabled: true
+                    spacing: 0
 
-                    delegate: ItemDelegate {
-                        required property var modelData
-                        required property int index
-                        width: ListView.view.width
-                        text: modelData.name
-                        icon.name: modelData.icon
-                        highlighted: ListView.isCurrentItem
-                        onClicked: categoryList.currentIndex = index
+                    TextField {
+                        id: categorySearch
+                        Layout.fillWidth: true
+                        Layout.margins: 6
+                        placeholderText: "Search…"
+                        onTextChanged: settingsDialog.categoryFilter = text
+                        Keys.onDownPressed: categoryList.forceActiveFocus()
+                    }
+
+                    ListView {
+                        id: categoryList
+                        Layout.fillWidth: true
+                        Layout.fillHeight: true
+                        clip: true
+                        model: settingsDialog.categoryRows
+                        keyNavigationEnabled: false
+                        // Arrow keys move between pages, skipping the group headers.
+                        Keys.onUpPressed: step(-1)
+                        Keys.onDownPressed: step(1)
+
+                        function step(delta) {
+                            const pages = settingsDialog.categoryRows.filter(r => !r.header).map(r => r.page);
+                            const at = pages.indexOf(settingsDialog.currentPage);
+                            const next = at + delta;
+                            if (next >= 0 && next < pages.length)
+                                settingsDialog.currentPage = pages[next];
+                            else if (next < 0)
+                                categorySearch.forceActiveFocus();
+                        }
+
+                        delegate: Item {
+                            id: categoryRow
+                            required property var modelData
+                            width: ListView.view.width
+                            implicitHeight: modelData.header ? groupLabel.implicitHeight + 14
+                                                              : categoryItem.implicitHeight
+
+                            Label {
+                                id: groupLabel
+                                visible: categoryRow.modelData.header === true
+                                anchors.left: parent.left
+                                anchors.bottom: parent.bottom
+                                anchors.leftMargin: 10
+                                anchors.bottomMargin: 3
+                                text: categoryRow.modelData.name
+                                font.bold: true
+                                opacity: 0.7
+                            }
+                            ItemDelegate {
+                                id: categoryItem
+                                visible: categoryRow.modelData.header !== true
+                                width: parent.width
+                                text: categoryRow.modelData.name
+                                icon.name: categoryRow.modelData.icon || ""
+                                focusPolicy: Qt.NoFocus
+                                highlighted: categoryRow.modelData.page === settingsDialog.currentPage
+                                onClicked: settingsDialog.currentPage = categoryRow.modelData.page
+                            }
+                        }
+                    }
+
+                    Label {
+                        Layout.fillWidth: true
+                        Layout.margins: 10
+                        visible: settingsDialog.categoryRows.length === 0
+                        wrapMode: Text.WordWrap
+                        horizontalAlignment: Text.AlignHCenter
+                        opacity: 0.7
+                        text: "No settings match"
                     }
                 }
             }
@@ -1747,620 +2253,184 @@ ApplicationWindow {
             StackLayout {
                 Layout.fillWidth: true
                 Layout.fillHeight: true
-                currentIndex: categoryList.currentIndex
+                currentIndex: settingsDialog.currentPage
 
-                // General.
+                // Startup.
                 SettingsPage {
-                    title: "General"
+                    title: "Startup"
 
                     FormGrid {
-                        Label { text: "Command:" }
-                        TextField {
-                            id: commandField
-                            Layout.fillWidth: true
-                            placeholderText: "Your login shell"
-                        }
-                        Hint {
-                            text: "Leave empty to run your login shell. Anything else runs through /bin/sh, "
-                                  + "e.g. “fish”, “tmux new -A -s main” or “ssh my-server”. Applies to new tabs."
-                        }
-
-                        Label {
-                            Layout.alignment: Qt.AlignTop
-                            Layout.topMargin: 6
-                            text: "Start in:"
-                        }
+                        SectionHeader { text: "Window" }
+                        FormLabel { text: "Window size:"; Layout.alignment: Qt.AlignRight | Qt.AlignTop; Layout.topMargin: 6 }
                         ColumnLayout {
                             Layout.fillWidth: true
-                            ButtonGroup { id: directoryGroup }
+                            ButtonGroup { id: startupGroup }
                             RadioButton {
-                                id: dirLaunchRadio
-                                ButtonGroup.group: directoryGroup
-                                text: "The folder Tenebraetermy was started from"
+                                id: rememberRadio
+                                ButtonGroup.group: startupGroup
+                                text: "Remember the last window size"
                             }
                             RadioButton {
-                                id: dirHomeRadio
-                                ButtonGroup.group: directoryGroup
-                                text: "Home folder"
+                                id: maximizedRadio
+                                ButtonGroup.group: startupGroup
+                                text: "Start maximized"
                             }
                             RowLayout {
-                                Layout.fillWidth: true
                                 RadioButton {
-                                    id: dirCustomRadio
-                                    ButtonGroup.group: directoryGroup
-                                    text: "This folder:"
+                                    id: fixedRadio
+                                    ButtonGroup.group: startupGroup
+                                    text: "Open with a size of"
                                 }
-                                TextField {
-                                    id: customDirField
-                                    Layout.fillWidth: true
-                                    enabled: dirCustomRadio.checked
-                                    placeholderText: "/path/to/folder"
+                                SpinBox {
+                                    id: columnsBox
+                                    from: 20
+                                    to: 500
+                                    editable: true
+                                    enabled: fixedRadio.checked
                                 }
-                                Button {
-                                    text: "Browse…"
-                                    icon.name: "document-open-folder"
-                                    enabled: dirCustomRadio.checked
-                                    onClicked: folderDialog.open()
+                                Label { text: "columns ×" }
+                                SpinBox {
+                                    id: rowsBox
+                                    from: 5
+                                    to: 200
+                                    editable: true
+                                    enabled: fixedRadio.checked
                                 }
+                                Label { text: "rows" }
                             }
                         }
+                        Item { implicitWidth: 1 }
+                        FieldHint {
+                            text: maximizedRadio.checked
+                                  ? "The window always opens maximized. Takes effect the next time it starts."
+                                  : fixedRadio.checked
+                                    ? "The window opens just large enough for that many columns and rows "
+                                      + "(80 × 24 is the classic terminal size). Takes effect the next time it starts."
+                                    : "The window opens with the size it had when you last used it, maximized "
+                                      + "if it was maximized."
+                        }
+                    }
+                }
 
+                // Interaction.
+                SettingsPage {
+                    title: "Interaction"
+
+                    FormGrid {
+                        SectionHeader { text: "Selection & Clipboard" }
                         Item { implicitWidth: 1 }
                         CheckBox {
-                            id: newTabsDirBox
-                            text: "New tabs open in the current tab's folder"
+                            id: copyOnSelectBox
+                            text: "Copy selected text to the clipboard automatically"
+                        }
+                        Item { implicitWidth: 1 }
+                        CheckBox {
+                            id: warnPasteBox
+                            text: "Ask before pasting text with several lines"
+                        }
+                        FormLabel { text: "Word separators:" }
+                        RowLayout {
+                            Layout.fillWidth: true
+                            TextField {
+                                id: wordSeparatorsField
+                                Layout.fillWidth: true
+                                font.family: "monospace"
+                            }
+                            ToolButton {
+                                icon.name: "edit-undo"
+                                text: "Default Word Separators"
+                                display: AbstractButton.IconOnly
+                                onClicked: wordSeparatorsField.text = settingsDialog.session.defaultWordSeparators()
+                                ToolTip.visible: hovered
+                                ToolTip.delay: 600
+                                ToolTip.text: "Restore the default separators"
+                            }
+                        }
+                        Item { implicitWidth: 1 }
+                        FieldHint {
+                            text: "Double-click selects a word; these characters end it. Triple-click selects a "
+                                  + "whole line. In programs that use the mouse (vim, htop…), hold Shift to "
+                                  + "select text or open the menu."
                         }
 
+                        SectionHeader { text: "Mouse" }
+                        Item { implicitWidth: 1 }
+                        CheckBox {
+                            id: swapBox
+                            text: "Swap middle and right mouse buttons"
+                        }
+                        Item { implicitWidth: 1 }
+                        FieldHint {
+                            text: swapBox.checked
+                                  ? "Middle button opens the context menu, right button pastes from the clipboard."
+                                  : "Right button opens the context menu, middle button pastes from the clipboard."
+                        }
+                        Item { implicitWidth: 1 }
+                        CheckBox {
+                            id: hidePointerBox
+                            text: "Hide the mouse pointer while typing"
+                        }
+
+                        SectionHeader { text: "Closing" }
                         Item { implicitWidth: 1 }
                         CheckBox {
                             id: confirmCloseBox
-                            text: "Ask before closing a tab or the window while a program is running"
+                            text: "Ask before closing a tab, pane or the window while a program is running"
                         }
                     }
                 }
 
-                // Appearance.
+                // Tabs & panes.
                 SettingsPage {
-                    title: "Appearance"
+                    title: "Tabs & Panes"
 
                     FormGrid {
-                        Label { text: "Font:" }
-                        ComboBox {
-                            id: fontBox
-                            Layout.fillWidth: true
-                            model: settingsDialog.families
-                        }
-
-                        Label { text: "Size:" }
-                        SpinBox {
-                            id: sizeBox
-                            from: 6
-                            to: 48
-                            value: settings.fontSize
-                            editable: true
-                        }
-
-                        // Preview: a real terminal view (no shell) showing sample output, so it is
-                        // rendered exactly like the terminal. Follows the controls live.
-                        Frame {
-                            Layout.columnSpan: 2
-                            Layout.fillWidth: true
-                            padding: 1
-
-                            TerminalView {
-                                id: fontPreview
-
-                                // Rows of sample text; the height follows the font and spacing.
-                                readonly property int rows: 4
-                                property real neededHeight: 90
-
-                                // The Frame around it sizes itself from the implicit size.
-                                width: parent.width
-                                implicitHeight: neededHeight
-                                height: neededHeight
-                                // Display only: no keyboard focus, no clicks.
-                                enabled: false
-
-                                function refresh() {
-                                    if (!settingsDialog.visible)
-                                        return;
-                                    session.applySettings(fontBox.currentText, sizeBox.value, false, 100);
-                                    session.setTextLayout(lineSpacingBox.value, paddingBox.value, boldBrightBox.checked);
-                                    session.setThemeColors(settingsDialog.themeColors(settingsDialog.selectedTheme));
-                                    session.setBackgroundOpacity(opacitySlider.value / 100);
-                                    const size = session.gridPixelSize(10, rows);
-                                    if (size.height > 0)
-                                        neededHeight = Math.ceil(size.height);
-                                }
-
-                                Component.onCompleted: {
-                                    session.setCursorStyle(0, false);
-                                    session.setDisplayText(
-                                        "\x1b[?25lThe quick brown fox jumps over the lazy dog  0O 1lI {}[] ->\n"
-                                        + "\x1b[32muser@host\x1b[0m:\x1b[34m~/projects\x1b[0m$ ls --color\n"
-                                        + "\x1b[1;34msrc\x1b[0m  build.sh  \x1b[1mbold\x1b[0m  \x1b[3mitalic\x1b[0m  "
-                                        + "\x1b[31merror\x1b[0m  \x1b[33mwarning\x1b[0m  ┌─┬─┐ ░▒▓█\n"
-                                        + "\x1b[32muser@host\x1b[0m:\x1b[34m~/projects\x1b[0m$");
-                                    refresh();
-                                }
-
-                                Connections {
-                                    target: fontPreview.session
-                                    // Cell size known (or changed): fit the preview's height to the rows.
-                                    function onScreenLinesChanged() { fontPreview.refresh() }
-                                }
-                            }
-
-                            // Everything the preview depends on.
-                            Connections {
-                                target: fontBox
-                                function onCurrentTextChanged() { fontPreview.refresh() }
-                            }
-                            Connections {
-                                target: sizeBox
-                                function onValueChanged() { fontPreview.refresh() }
-                            }
-                            Connections {
-                                target: lineSpacingBox
-                                function onValueChanged() { fontPreview.refresh() }
-                            }
-                            Connections {
-                                target: paddingBox
-                                function onValueChanged() { fontPreview.refresh() }
-                            }
-                            Connections {
-                                target: boldBrightBox
-                                function onCheckedChanged() { fontPreview.refresh() }
-                            }
-                            Connections {
-                                target: opacitySlider
-                                function onValueChanged() { fontPreview.refresh() }
-                            }
-                            Connections {
-                                target: settingsDialog
-                                function onSelectedThemeChanged() { fontPreview.refresh() }
-                                function onThemeListChanged() { fontPreview.refresh() }
-                                function onVisibleChanged() { fontPreview.refresh() }
-                            }
-                        }
-
-                        Label { text: "Line spacing:" }
-                        RowLayout {
-                            SpinBox {
-                                id: lineSpacingBox
-                                from: 0
-                                to: 20
-                                editable: true
-                            }
-                            Label { text: "pixels" }
-                        }
-
-                        Label { text: "Padding:" }
-                        RowLayout {
-                            SpinBox {
-                                id: paddingBox
-                                from: 0
-                                to: 40
-                                editable: true
-                            }
-                            Label { text: "pixels around the text" }
-                        }
-
-                        Item { implicitWidth: 1 }
-                        CheckBox {
-                            id: boldBrightBox
-                            text: "Show bold text in bright colors"
-                        }
-
-                        Label { text: "Background opacity:" }
-                        RowLayout {
-                            Slider {
-                                id: opacitySlider
-                                Layout.fillWidth: true
-                                // Below 10% the terminal area becomes hard to find on the desktop.
-                                from: 10
-                                to: 100
-                                stepSize: 1
-                                snapMode: Slider.SnapAlways
-                                value: settings.backgroundOpacity
-                                onMoved: window.previewBackgroundOpacity(value)
-                            }
-                            Label {
-                                Layout.minimumWidth: fontMetrics.advanceWidth("100 %")
-                                horizontalAlignment: Text.AlignRight
-                                text: Math.round(opacitySlider.value) + " %"
-                                FontMetrics { id: fontMetrics }
-                            }
-                        }
-                        Hint {
-                            text: "Only the terminal's default background becomes see-through; text and "
-                                  + "colored backgrounds stay solid. Changes preview live; Cancel restores "
-                                  + "the previous value."
-                        }
-                    }
-                }
-
-                // Cursor.
-                SettingsPage {
-                    title: "Cursor"
-
-                    FormGrid {
-                        Label {
-                            Layout.alignment: Qt.AlignTop
-                            Layout.topMargin: 6
-                            text: "Shape:"
-                        }
-                        ColumnLayout {
-                            RadioButton { id: cursorBlockRadio; text: "█  Block" }
-                            RadioButton { id: cursorBeamRadio; text: "▏  I-beam" }
-                            RadioButton { id: cursorUnderlineRadio; text: "▁  Underline" }
-                        }
-
-                        Item { implicitWidth: 1 }
-                        CheckBox {
-                            id: cursorBlinkBox
-                            text: "Blinking cursor"
-                        }
-
-                        Hint {
-                            text: "Programs such as vim can still change the cursor while they run."
-                        }
-                    }
-                }
-
-                // Theme.
-                ColumnLayout {
-                    spacing: 10
-
-                    PageTitle { text: "Theme" }
-                    Hint {
-                        text: "Colors used inside the terminal. Click a theme to preview it, double-click "
-                              + "to edit it. Built-in themes can be edited and restored; new and copied "
-                              + "themes are yours to change, rename or delete. Cancel undoes all changes."
-                    }
-
-                    GridView {
-                        id: themeGrid
-                        Layout.fillWidth: true
-                        Layout.fillHeight: true
-                        clip: true
-                        cellWidth: Math.floor((width - themeScrollBar.width) / 2)
-                        cellHeight: 132
-                        model: settingsDialog.themeList
-                        ScrollBar.vertical: ScrollBar { id: themeScrollBar }
-                        // Scrolling only works once the page is shown and laid out.
-                        onVisibleChanged: if (visible) settingsDialog.revealSelectedTheme()
-
-                        // A card drawn in the theme's own colors.
-                        delegate: Item {
-                            id: card
-                            required property var modelData
-                            required property int index
-                            readonly property var colors: modelData.colors
-                            readonly property bool selected: settingsDialog.selectedTheme === modelData.id
-
-                            width: themeGrid.cellWidth
-                            height: themeGrid.cellHeight
-
-                            Rectangle {
-                                anchors.fill: parent
-                                anchors.margins: 6
-                                radius: 6
-                                color: card.colors[0]
-                                border.width: card.selected ? 3 : 1
-                                border.color: card.selected ? settingsDialog.palette.highlight
-                                                            : Qt.rgba(0.5, 0.5, 0.5, 0.45)
-
-                                ColumnLayout {
-                                    anchors.fill: parent
-                                    anchors.margins: 12
-                                    spacing: 6
-
-                                    RowLayout {
-                                        Layout.fillWidth: true
-                                        Label {
-                                            Layout.fillWidth: true
-                                            text: card.modelData.name + (card.index === 0 ? "  (default)" : "")
-                                            color: card.colors[1]
-                                            font.bold: true
-                                            elide: Text.ElideRight
-                                        }
-                                        // "edited" for a changed built-in theme, "custom" for user themes.
-                                        Label {
-                                            visible: !card.modelData.builtin || card.modelData.modified
-                                            text: card.modelData.builtin ? "edited" : "custom"
-                                            color: card.colors[1]
-                                            opacity: 0.6
-                                            font.italic: true
-                                        }
-                                        Label {
-                                            visible: card.selected
-                                            text: "✔"
-                                            color: settingsDialog.palette.highlight
-                                            font.bold: true
-                                        }
-                                    }
-
-                                    // A sample prompt using the theme's green, blue and cursor colors.
-                                    Text {
-                                        Layout.fillWidth: true
-                                        textFormat: Text.StyledText
-                                        font.family: fontBox.currentText
-                                        elide: Text.ElideRight
-                                        color: card.colors[1]
-                                        text: "<font color='" + card.colors[6] + "'>user@host</font>:"
-                                              + "<font color='" + card.colors[8] + "'>~/src</font>$ ls "
-                                              + "<font color='" + card.colors[2] + "'>█</font>"
-                                    }
-
-                                    // The 16 ANSI colors: normal row, then bright row.
-                                    Repeater {
-                                        model: 2
-                                        delegate: Row {
-                                            id: swatchRow
-                                            required property int index
-                                            spacing: 3
-                                            Repeater {
-                                                model: 8
-                                                delegate: Rectangle {
-                                                    required property int index
-                                                    width: 20
-                                                    height: 12
-                                                    radius: 2
-                                                    color: card.colors[4 + swatchRow.index * 8 + index]
-                                                    border.width: 1
-                                                    border.color: Qt.rgba(0.5, 0.5, 0.5, 0.35)
-                                                }
-                                            }
-                                        }
-                                    }
-
-                                    Item { Layout.fillHeight: true }
-                                }
-
-                                TapHandler {
-                                    onTapped: settingsDialog.selectTheme(card.modelData.id)
-                                    onDoubleTapped: themeEditor.edit(card.modelData.id)
-                                }
-                            }
-                        }
-                    }
-
-                    RowLayout {
-                        id: themeActions
-                        Layout.fillWidth: true
-                        readonly property var current: settingsDialog.themeById(settingsDialog.selectedTheme)
-
-                        Button {
-                            text: "New…"
-                            icon.name: "list-add"
-                            onClicked: settingsDialog.newTheme()
-                        }
-                        Button {
-                            text: "Copy…"
-                            icon.name: "edit-copy"
-                            enabled: themeActions.current !== null
-                            onClicked: settingsDialog.copyTheme(settingsDialog.selectedTheme)
-                        }
-                        Button {
-                            text: "Edit…"
-                            icon.name: "document-edit"
-                            enabled: themeActions.current !== null
-                            onClicked: themeEditor.edit(settingsDialog.selectedTheme)
-                        }
-                        Item { Layout.fillWidth: true }
-                        Button {
-                            text: "Restore Original"
-                            icon.name: "edit-undo"
-                            visible: themeActions.current !== null && themeActions.current.builtin
-                            enabled: visible && themeActions.current.modified
-                            onClicked: settingsDialog.restoreTheme(settingsDialog.selectedTheme)
-                        }
-                        Button {
-                            text: "Delete"
-                            icon.name: "edit-delete"
-                            visible: themeActions.current !== null && !themeActions.current.builtin
-                            onClicked: settingsDialog.deleteTheme(settingsDialog.selectedTheme)
-                        }
-                    }
-                }
-
-                // Window & tabs.
-                SettingsPage {
-                    title: "Window & Tabs"
-
-                    Label { text: "When Tenebraetermy starts:" }
-                    ButtonGroup { id: startupGroup }
-                    RadioButton {
-                        id: rememberRadio
-                        ButtonGroup.group: startupGroup
-                        text: "Remember the last window size"
-                    }
-                    RadioButton {
-                        id: maximizedRadio
-                        ButtonGroup.group: startupGroup
-                        text: "Start maximized"
-                    }
-                    RowLayout {
-                        RadioButton {
-                            id: fixedRadio
-                            ButtonGroup.group: startupGroup
-                            text: "Open with a size of"
-                        }
-                        SpinBox {
-                            id: columnsBox
-                            from: 20
-                            to: 500
-                            editable: true
-                            enabled: fixedRadio.checked
-                        }
-                        Label { text: "columns ×" }
-                        SpinBox {
-                            id: rowsBox
-                            from: 5
-                            to: 200
-                            editable: true
-                            enabled: fixedRadio.checked
-                        }
-                        Label { text: "rows" }
-                    }
-                    Hint {
-                        text: maximizedRadio.checked
-                              ? "The window always opens maximized. Takes effect the next time it starts."
-                              : fixedRadio.checked
-                                ? "The window opens just large enough for that many columns and rows "
-                                  + "(80 × 24 is the classic terminal size). Takes effect the next time it starts."
-                                : "The window opens with the size it had when you last used it, maximized "
-                                  + "if it was maximized."
-                    }
-
-                    RowLayout {
-                        Layout.topMargin: 8
-                        Label { text: "Tab bar:" }
+                        SectionHeader { text: "Tab Bar" }
+                        FormLabel { text: "Show the tab bar:" }
                         ComboBox {
                             id: tabBarBox
-                            model: ["Always show", "Show only with more than one tab"]
+                            model: ["Always", "Only with more than one tab"]
                         }
-                    }
-                    Hint {
-                        text: "When the tab bar is hidden, use the keyboard shortcuts for new tabs and Find."
-                    }
-                }
-
-                // Mouse & clipboard.
-                SettingsPage {
-                    title: "Mouse & Clipboard"
-
-                    CheckBox {
-                        id: swapBox
-                        text: "Swap middle and right mouse buttons"
-                    }
-                    Hint {
-                        text: swapBox.checked
-                              ? "Middle button opens the context menu, right button pastes from the clipboard."
-                              : "Right button opens the context menu, middle button pastes from the clipboard."
-                    }
-
-                    CheckBox {
-                        id: copyOnSelectBox
-                        text: "Copy selected text to the clipboard automatically"
-                    }
-                    CheckBox {
-                        id: warnPasteBox
-                        text: "Ask before pasting text with several lines"
-                    }
-                    CheckBox {
-                        id: hidePointerBox
-                        text: "Hide the mouse pointer while typing"
-                    }
-
-                    RowLayout {
-                        Label { text: "Mouse wheel scrolls" }
-                        SpinBox {
-                            id: wheelLinesBox
-                            from: 1
-                            to: 20
-                            editable: true
+                        Item { implicitWidth: 1 }
+                        FieldHint {
+                            text: "When the tab bar is hidden, use the keyboard shortcuts for new tabs and Find."
                         }
-                        Label { text: "lines per step" }
-                    }
 
-                    RowLayout {
-                        Layout.fillWidth: true
-                        Label { text: "Word separators:" }
-                        TextField {
-                            id: wordSeparatorsField
+                        FormLabel { text: "Tab title:" }
+                        RowLayout {
                             Layout.fillWidth: true
-                            font.family: "monospace"
+                            TextField {
+                                id: tabTitleField
+                                Layout.fillWidth: true
+                                placeholderText: "%p:%D"
+                            }
+                            ComboBox {
+                                id: tabTitlePresets
+                                // Common formats; picking one fills the field.
+                                readonly property var formats: ["%p:%D", "%t", "%p", "%d", "%p: %d", "%n: %t", "%D"]
+                                model: ["Program:path (default)", "Title from the shell", "Program", "Folder",
+                                        "Program: folder", "Number: title", "Folder path"]
+                                displayText: "Presets"
+                                onActivated: index => tabTitleField.text = formats[index]
+                            }
                         }
-                        ToolButton {
-                            icon.name: "edit-undo"
-                            text: "Default Word Separators"
-                            display: AbstractButton.IconOnly
-                            onClicked: wordSeparatorsField.text = settingsDialog.session.defaultWordSeparators()
-                            ToolTip.visible: hovered
-                            ToolTip.delay: 600
-                            ToolTip.text: "Restore the default separators"
+                        Item { implicitWidth: 1 }
+                        FieldHint {
+                            text: "%t title set by the shell or program, %p program running, %d current "
+                                  + "folder name, %D folder path (~ for home; shortened when a tab is too "
+                                  + "narrow), %n tab number. Right-click or double-click a tab to give it its "
+                                  + "own title."
                         }
-                    }
-                    Hint {
-                        text: "Double-click selects a word; these characters end it. Triple-click selects a "
-                              + "whole line. In programs that use the mouse (vim, htop…), hold Shift to "
-                              + "select text or open the menu."
-                    }
-                }
 
-                // Scrollback.
-                SettingsPage {
-                    title: "Scrollback"
-
-                    RowLayout {
-                        spacing: 8
-                        Label { text: "Keep" }
-                        SpinBox {
-                            id: historyBox
-                            from: 0
-                            to: 10000000
-                            stepSize: 1000
-                            value: settings.historyLines
-                            editable: true
-                            enabled: !unlimitedBox.checked
+                        SectionHeader { text: "New Tabs & Panes" }
+                        Item { implicitWidth: 1 }
+                        CheckBox {
+                            id: newTabsDirBox
+                            text: "Open in the current terminal's folder"
                         }
-                        Label {
-                            text: "lines"
-                            opacity: unlimitedBox.checked ? 0.5 : 1
-                        }
-                    }
-                    Switch {
-                        id: unlimitedBox
-                        text: "Unlimited"
-                    }
-                    Hint {
-                        text: unlimitedBox.checked
-                              ? "All output is kept in memory; very long-running output can use a lot of RAM."
-                              : "Lines of output kept for scrolling back and searching (default 10,000)."
-                    }
-
-                    CheckBox {
-                        id: scrollOnOutputBox
-                        Layout.topMargin: 8
-                        text: "Jump to the bottom when new output arrives"
-                    }
-                    Hint {
-                        text: "When off, you can read older output while a program keeps printing. Typing "
-                              + "always jumps to the bottom."
-                    }
-                }
-
-                // Bell.
-                SettingsPage {
-                    title: "Bell"
-
-                    RowLayout {
-                        Label { text: "When a program rings the bell:" }
-                        ComboBox {
-                            id: bellBox
-                            model: ["Play the system bell sound", "Flash the terminal", "Sound and flash",
-                                    "Do nothing"]
-                        }
-                    }
-                    Hint {
-                        text: "The sound is the bell set in your desktop's notification settings."
-                    }
-
-                    CheckBox {
-                        id: bellAttentionBox
-                        text: "Mark the tab and ask for attention when a bell rings in the background"
-                        enabled: bellBox.currentIndex !== 3
-                    }
-
-                    Button {
-                        text: "Test Bell"
-                        icon.name: "preferences-desktop-notification-bell"
-                        onClicked: {
-                            const mode = settingsDialog.bellModes[bellBox.currentIndex];
-                            if (mode === "sound" || mode === "both") settingsDialog.session.beep();
-                            if (mode === "visual" || mode === "both") window.currentPane.flash();
+                        Item { implicitWidth: 1 }
+                        FieldHint {
+                            text: "Otherwise they start in the folder set on the Command page."
                         }
                     }
                 }
@@ -2454,6 +2524,511 @@ ApplicationWindow {
                         }
                     }
                 }
+
+                // Text.
+                SettingsPage {
+                    title: "Text"
+
+                    FormGrid {
+                        // Preview: a real terminal view (no shell) showing sample output, so it is
+                        // rendered exactly like the terminal. Follows the controls live.
+                        Frame {
+                            Layout.columnSpan: 2
+                            Layout.fillWidth: true
+                            padding: 1
+
+                            TerminalView {
+                                id: fontPreview
+
+                                // Rows of sample text; the height follows the font and spacing.
+                                readonly property int rows: 4
+                                property real neededHeight: 90
+
+                                // The Frame around it sizes itself from the implicit size.
+                                width: parent.width
+                                implicitHeight: neededHeight
+                                height: neededHeight
+                                // Display only: no keyboard focus, no clicks.
+                                enabled: false
+
+                                function refresh() {
+                                    if (!settingsDialog.visible)
+                                        return;
+                                    session.applySettings(fontBox.currentText, sizeBox.value, false, 100);
+                                    session.setTextLayout(lineSpacingBox.value, paddingBox.value, boldBrightBox.checked);
+                                    session.setThemeColors(settingsDialog.themeColors(settingsDialog.selectedTheme));
+                                    // Always opaque: with a see-through background, the Settings window
+                                    // behind the preview would tint it (the terminal shows the desktop
+                                    // instead) and the text would look different. Opacity is previewed
+                                    // on the terminals themselves.
+                                    session.setBackgroundOpacity(1);
+                                    const size = session.gridPixelSize(10, rows);
+                                    if (size.height > 0)
+                                        neededHeight = Math.ceil(size.height);
+                                }
+
+                                Component.onCompleted: {
+                                    session.setCursorStyle(0, false);
+                                    session.setDisplayText(
+                                        "\x1b[?25lThe quick brown fox jumps over the lazy dog  0O 1lI {}[] ->\n"
+                                        + "\x1b[32muser@host\x1b[0m:\x1b[34m~/projects\x1b[0m$ ls --color\n"
+                                        + "\x1b[1;34msrc\x1b[0m  build.sh  \x1b[1mbold\x1b[0m  \x1b[3mitalic\x1b[0m  "
+                                        + "\x1b[31merror\x1b[0m  \x1b[33mwarning\x1b[0m  ┌─┬─┐ ░▒▓█\n"
+                                        + "\x1b[32muser@host\x1b[0m:\x1b[34m~/projects\x1b[0m$");
+                                    refresh();
+                                }
+
+                                Connections {
+                                    target: fontPreview.session
+                                    // Cell size known (or changed): fit the preview's height to the rows.
+                                    function onScreenLinesChanged() { fontPreview.refresh() }
+                                }
+                            }
+
+                            // Everything the preview depends on.
+                            Connections {
+                                target: fontBox
+                                function onCurrentTextChanged() { fontPreview.refresh() }
+                            }
+                            Connections {
+                                target: sizeBox
+                                function onValueChanged() { fontPreview.refresh() }
+                            }
+                            Connections {
+                                target: lineSpacingBox
+                                function onValueChanged() { fontPreview.refresh() }
+                            }
+                            Connections {
+                                target: paddingBox
+                                function onValueChanged() { fontPreview.refresh() }
+                            }
+                            Connections {
+                                target: boldBrightBox
+                                function onCheckedChanged() { fontPreview.refresh() }
+                            }
+                            Connections {
+                                target: settingsDialog
+                                function onSelectedThemeChanged() { fontPreview.refresh() }
+                                function onThemeListChanged() { fontPreview.refresh() }
+                                function onVisibleChanged() { fontPreview.refresh() }
+                            }
+                        }
+                        SectionHeader { text: "Font" }
+                        FormLabel { text: "Font:" }
+                        ComboBox {
+                            id: fontBox
+                            Layout.fillWidth: true
+                            model: settingsDialog.families
+                        }
+
+                        FormLabel { text: "Size:" }
+                        SpinBox {
+                            id: sizeBox
+                            from: 6
+                            to: 48
+                            value: settings.fontSize
+                            editable: true
+                        }
+
+                        Item { implicitWidth: 1 }
+                        CheckBox {
+                            id: boldBrightBox
+                            text: "Show bold text in bright colors"
+                        }
+
+                        SectionHeader { text: "Spacing" }
+                        FormLabel { text: "Line spacing:" }
+                        RowLayout {
+                            SpinBox {
+                                id: lineSpacingBox
+                                from: 0
+                                to: 20
+                                editable: true
+                            }
+                            Label { text: "pixels" }
+                        }
+
+                        FormLabel { text: "Padding:" }
+                        RowLayout {
+                            SpinBox {
+                                id: paddingBox
+                                from: 0
+                                to: 40
+                                editable: true
+                            }
+                            Label { text: "pixels around the text" }
+                        }
+                    }
+                }
+
+
+                // Colors.
+                ColumnLayout {
+                    spacing: 10
+
+                    PageTitle { text: "Colors" }
+                    Hint {
+                        text: "Colors used inside the terminal. Click a theme to preview it. Built-in "
+                              + "themes can't be changed: Copy one (or double-click it) to make your own "
+                              + "version. Your themes can be edited (double-click), renamed or deleted. "
+                              + "Cancel undoes all changes."
+                    }
+
+                    GridView {
+                        id: themeGrid
+                        Layout.fillWidth: true
+                        Layout.fillHeight: true
+                        clip: true
+                        cellWidth: Math.floor((width - themeScrollBar.width) / 2)
+                        cellHeight: 132
+                        model: settingsDialog.themeList
+                        ScrollBar.vertical: ScrollBar { id: themeScrollBar }
+                        // Scrolling only works once the page is shown and laid out.
+                        onVisibleChanged: if (visible) settingsDialog.revealSelectedTheme()
+
+                        // A card drawn in the theme's own colors.
+                        delegate: Item {
+                            id: card
+                            required property var modelData
+                            required property int index
+                            readonly property var colors: modelData.colors
+                            readonly property bool selected: settingsDialog.selectedTheme === modelData.id
+
+                            width: themeGrid.cellWidth
+                            height: themeGrid.cellHeight
+
+                            Rectangle {
+                                anchors.fill: parent
+                                anchors.margins: 6
+                                radius: 6
+                                color: card.colors[0]
+                                border.width: card.selected ? 3 : 1
+                                border.color: card.selected ? settingsDialog.palette.highlight
+                                                            : Qt.rgba(0.5, 0.5, 0.5, 0.45)
+
+                                ColumnLayout {
+                                    anchors.fill: parent
+                                    anchors.margins: 12
+                                    spacing: 6
+
+                                    RowLayout {
+                                        Layout.fillWidth: true
+                                        Label {
+                                            Layout.fillWidth: true
+                                            text: card.modelData.name + (card.index === 0 ? "  (default)" : "")
+                                            color: card.colors[1]
+                                            font.bold: true
+                                            elide: Text.ElideRight
+                                        }
+                                        // "custom" marks the user's own themes.
+                                        Label {
+                                            visible: !card.modelData.builtin
+                                            text: "custom"
+                                            color: card.colors[1]
+                                            opacity: 0.6
+                                            font.italic: true
+                                        }
+                                        Label {
+                                            visible: card.selected
+                                            text: "✔"
+                                            color: settingsDialog.palette.highlight
+                                            font.bold: true
+                                        }
+                                    }
+
+                                    // A sample prompt using the theme's green, blue and cursor colors.
+                                    Text {
+                                        Layout.fillWidth: true
+                                        textFormat: Text.StyledText
+                                        font.family: fontBox.currentText
+                                        elide: Text.ElideRight
+                                        color: card.colors[1]
+                                        text: "<font color='" + card.colors[6] + "'>user@host</font>:"
+                                              + "<font color='" + card.colors[8] + "'>~/src</font>$ ls "
+                                              + "<font color='" + card.colors[2] + "'>█</font>"
+                                    }
+
+                                    // The 16 ANSI colors: normal row, then bright row.
+                                    Repeater {
+                                        model: 2
+                                        delegate: Row {
+                                            id: swatchRow
+                                            required property int index
+                                            spacing: 3
+                                            Repeater {
+                                                model: 8
+                                                delegate: Rectangle {
+                                                    required property int index
+                                                    width: 20
+                                                    height: 12
+                                                    radius: 2
+                                                    color: card.colors[4 + swatchRow.index * 8 + index]
+                                                    border.width: 1
+                                                    border.color: Qt.rgba(0.5, 0.5, 0.5, 0.35)
+                                                }
+                                            }
+                                        }
+                                    }
+
+                                    Item { Layout.fillHeight: true }
+                                }
+
+                                TapHandler {
+                                    onTapped: settingsDialog.selectTheme(card.modelData.id)
+                                    // Built-in themes can't be changed: double-click copies them.
+                                    onDoubleTapped: card.modelData.builtin
+                                                    ? settingsDialog.copyTheme(card.modelData.id)
+                                                    : themeEditor.edit(card.modelData.id)
+                                }
+                            }
+                        }
+                    }
+
+                    RowLayout {
+                        id: themeActions
+                        Layout.fillWidth: true
+                        readonly property var current: settingsDialog.themeById(settingsDialog.selectedTheme)
+
+                        Button {
+                            text: "New…"
+                            icon.name: "list-add"
+                            onClicked: settingsDialog.newTheme()
+                        }
+                        Button {
+                            text: "Copy…"
+                            icon.name: "edit-copy"
+                            enabled: themeActions.current !== null
+                            onClicked: settingsDialog.copyTheme(settingsDialog.selectedTheme)
+                        }
+                        Button {
+                            text: "Edit…"
+                            icon.name: "document-edit"
+                            enabled: themeActions.current !== null && !themeActions.current.builtin
+                            onClicked: themeEditor.edit(settingsDialog.selectedTheme)
+                        }
+                        Item { Layout.fillWidth: true }
+                        Button {
+                            text: "Delete"
+                            icon.name: "edit-delete"
+                            visible: themeActions.current !== null && !themeActions.current.builtin
+                            onClicked: settingsDialog.deleteTheme(settingsDialog.selectedTheme)
+                        }
+                    }
+                    SectionHeader { text: "Transparency" }
+                    FormGrid {
+                        FormLabel { text: "Background opacity:" }
+                        RowLayout {
+                            Slider {
+                                id: opacitySlider
+                                Layout.fillWidth: true
+                                // Below 10% the terminal area becomes hard to find on the desktop.
+                                from: 10
+                                to: 100
+                                stepSize: 1
+                                snapMode: Slider.SnapAlways
+                                value: settings.backgroundOpacity
+                                onMoved: window.previewBackgroundOpacity(value)
+                            }
+                            Label {
+                                Layout.minimumWidth: fontMetrics.advanceWidth("100 %")
+                                horizontalAlignment: Text.AlignRight
+                                text: Math.round(opacitySlider.value) + " %"
+                                FontMetrics { id: fontMetrics }
+                            }
+                        }
+                        Item { implicitWidth: 1 }
+                        FieldHint {
+                            text: "Only the terminal's default background becomes see-through; text and "
+                                  + "colored backgrounds stay solid. Changes preview live; Cancel restores "
+                                  + "the previous value."
+                        }
+                    }
+                }
+
+                // Cursor.
+                SettingsPage {
+                    title: "Cursor"
+
+                    FormGrid {
+                        FormLabel { text: "Shape:"; Layout.alignment: Qt.AlignRight | Qt.AlignTop; Layout.topMargin: 6 }
+                        ColumnLayout {
+                            RadioButton { id: cursorBlockRadio; text: "█  Block" }
+                            RadioButton { id: cursorBeamRadio; text: "▏  I-beam" }
+                            RadioButton { id: cursorUnderlineRadio; text: "▁  Underline" }
+                        }
+
+                        Item { implicitWidth: 1 }
+                        CheckBox {
+                            id: cursorBlinkBox
+                            text: "Blinking cursor"
+                        }
+
+                        Item { implicitWidth: 1 }
+                        FieldHint {
+                            text: "Programs such as vim can still change the cursor while they run."
+                        }
+                    }
+                }
+
+                // Scrolling.
+                SettingsPage {
+                    title: "Scrolling"
+
+                    FormGrid {
+                        SectionHeader { text: "Scrollback" }
+                        FormLabel { text: "Keep:" }
+                        RowLayout {
+                            spacing: 8
+                            SpinBox {
+                                id: historyBox
+                                from: 0
+                                to: 10000000
+                                stepSize: 1000
+                                value: settings.historyLines
+                                editable: true
+                                enabled: !unlimitedBox.checked
+                            }
+                            Label {
+                                text: "lines"
+                                opacity: unlimitedBox.checked ? 0.5 : 1
+                            }
+                            Switch {
+                                id: unlimitedBox
+                                Layout.leftMargin: 8
+                                text: "Unlimited"
+                            }
+                        }
+                        Item { implicitWidth: 1 }
+                        FieldHint {
+                            text: unlimitedBox.checked
+                                  ? "All output is kept in memory; very long-running output can use a lot of RAM."
+                                  : "Lines of output kept for scrolling back and searching (default 10,000)."
+                        }
+
+                        SectionHeader { text: "Scrolling" }
+                        Item { implicitWidth: 1 }
+                        CheckBox {
+                            id: scrollOnOutputBox
+                            text: "Jump to the bottom when new output arrives"
+                        }
+                        Item { implicitWidth: 1 }
+                        FieldHint {
+                            text: "When off, you can read older output while a program keeps printing. Typing "
+                                  + "always jumps to the bottom."
+                        }
+
+                        FormLabel { text: "Mouse wheel:" }
+                        RowLayout {
+                            SpinBox {
+                                id: wheelLinesBox
+                                from: 1
+                                to: 20
+                                editable: true
+                            }
+                            Label { text: "lines per step" }
+                        }
+                    }
+                }
+
+                // Command.
+                SettingsPage {
+                    title: "Command"
+
+                    FormGrid {
+                        SectionHeader { text: "Program" }
+                        FormLabel { text: "Command:" }
+                        TextField {
+                            id: commandField
+                            Layout.fillWidth: true
+                            placeholderText: "Your login shell"
+                        }
+                        Item { implicitWidth: 1 }
+                        FieldHint {
+                            text: "Leave empty to run your login shell. Anything else runs through /bin/sh, "
+                                  + "e.g. “fish”, “tmux new -A -s main” or “ssh my-server”. Applies to new tabs."
+                        }
+
+                        SectionHeader { text: "Working Folder" }
+                        FormLabel { text: "Start in:"; Layout.alignment: Qt.AlignRight | Qt.AlignTop; Layout.topMargin: 6 }
+                        ColumnLayout {
+                            Layout.fillWidth: true
+                            ButtonGroup { id: directoryGroup }
+                            RadioButton {
+                                id: dirLaunchRadio
+                                ButtonGroup.group: directoryGroup
+                                text: "The folder Tenebraetermy was started from"
+                            }
+                            RadioButton {
+                                id: dirHomeRadio
+                                ButtonGroup.group: directoryGroup
+                                text: "Home folder"
+                            }
+                            RowLayout {
+                                Layout.fillWidth: true
+                                RadioButton {
+                                    id: dirCustomRadio
+                                    ButtonGroup.group: directoryGroup
+                                    text: "This folder:"
+                                }
+                                TextField {
+                                    id: customDirField
+                                    Layout.fillWidth: true
+                                    enabled: dirCustomRadio.checked
+                                    placeholderText: "/path/to/folder"
+                                }
+                                Button {
+                                    text: "Browse…"
+                                    icon.name: "document-open-folder"
+                                    enabled: dirCustomRadio.checked
+                                    onClicked: folderDialog.open()
+                                }
+                            }
+                        }
+                        Item { implicitWidth: 1 }
+                        FieldHint {
+                            text: newTabsDirBox.checked
+                                  ? "Used for the first tab. New tabs and panes open in the current terminal's "
+                                    + "folder (see Tabs & Panes)."
+                                  : "Used for every new tab and pane."
+                        }
+                    }
+                }
+
+                // Bell.
+                SettingsPage {
+                    title: "Bell"
+
+                    FormGrid {
+                        FormLabel { text: "On bell:" }
+                        ComboBox {
+                            id: bellBox
+                            model: ["Play the system bell sound", "Flash a line around the terminal", "Sound and flash",
+                                    "Do nothing"]
+                        }
+                        Item { implicitWidth: 1 }
+                        FieldHint {
+                            text: "The sound is the bell set in your desktop's notification settings."
+                        }
+
+                        Item { implicitWidth: 1 }
+                        CheckBox {
+                            id: bellAttentionBox
+                            text: "Mark the tab and ask for attention when a bell rings in the background"
+                            enabled: bellBox.currentIndex !== 3
+                        }
+
+                        Item { implicitWidth: 1 }
+                        Button {
+                            text: "Test Bell"
+                            icon.name: "preferences-desktop-notification-bell"
+                            onClicked: {
+                                const mode = settingsDialog.bellModes[bellBox.currentIndex];
+                                if (mode === "sound" || mode === "both") settingsDialog.session.beep();
+                                if (mode === "visual" || mode === "both") window.currentPane.flash();
+                            }
+                        }
+                    }
+                }
             }
         }
     }
@@ -2464,7 +3039,6 @@ ApplicationWindow {
         id: themeEditor
 
         property string themeId: ""
-        property bool builtinTheme: false
         property var colors: []
         property bool closingAccepted: false
         // A theme just made with New/Copy: cancelling the editor removes it again.
@@ -2489,10 +3063,9 @@ ApplicationWindow {
 
         function edit(id, isNew) {
             const theme = settingsDialog.themeById(id);
-            if (!theme)
+            if (!theme || theme.builtin)
                 return;
             themeId = id;
-            builtinTheme = theme.builtin;
             nameField.text = theme.name;
             colors = theme.colors.slice();
             isNewTheme = isNew === true;
@@ -2522,7 +3095,7 @@ ApplicationWindow {
             close();
         }
 
-        title: (builtinTheme ? "Edit Built-in Theme" : "Edit Theme") + " — " + nameField.text
+        title: "Edit Theme — " + nameField.text
         transientParent: settingsDialog
         modality: Qt.WindowModal
         flags: Qt.Dialog
@@ -2619,17 +3192,8 @@ ApplicationWindow {
                 TextField {
                     id: nameField
                     Layout.fillWidth: true
-                    enabled: !themeEditor.builtinTheme
                     placeholderText: "Theme name"
                 }
-            }
-            Label {
-                Layout.fillWidth: true
-                visible: themeEditor.builtinTheme
-                wrapMode: Text.WordWrap
-                opacity: 0.7
-                text: "Built-in themes keep their name; your changes can be undone with “Restore "
-                      + "Original”. Use Copy to make a separately named version."
             }
 
             RowLayout {

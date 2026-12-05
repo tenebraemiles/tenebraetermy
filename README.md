@@ -57,42 +57,62 @@ keys** move the focus to the pane in that direction, and **Ctrl+Shift+X** closes
 (its neighbor takes the space; closing the last pane closes the tab). A pane also closes when its
 shell exits. New panes start in the focused pane's folder, like new tabs.
 
-**Settings** (right-click menu) opens its own window, organized in categories. The options are the
-ones most widely shared by popular terminals (Konsole, GNOME Terminal, Alacritty, Kitty, WezTerm,
-Windows Terminal, iTerm2, foot, Ghostty):
+**Settings** (right-click menu) opens its own window. Like Konsole, GNOME Terminal and Windows
+Terminal, the sidebar splits it into settings for the **Application** and for what happens
+**inside the Terminal**, and a search field at the top filters the categories (try "opacity" or
+"wheel"). The options are the ones most widely shared by popular terminals (Konsole, GNOME
+Terminal, Alacritty, Kitty, WezTerm, Windows Terminal, iTerm2, foot, Ghostty):
 
-- **General** — command to run instead of the login shell; starting folder (where Tenebraetermy was
-  started, home, or a chosen folder); new tabs in the current tab's folder; ask before closing a
-  tab or the window while a program is running
-- **Appearance** — a live preview drawn by the terminal's own renderer (so it looks exactly like
-  the terminal), font family (installed monospace fonts), size in points (matching other Qt/KDE
-  apps), line spacing, padding, bold text in bright colors, and background opacity (10–100 %,
-  previewed live; only the default background becomes see-through)
-- **Cursor** — block, I-beam or underline; blinking (programs like vim can still change it)
-- **Theme** — terminal color schemes, previewed live: **Tenebrae** (default), Eclipse, Ember,
-  Abyss, Moss and Daylight (light). **New**, **Copy**, **Edit**, rename and **Delete** your own
-  themes; built-in themes can be edited too (**Restore Original** undoes that). The theme editor
-  has every color (background, text, bold text, cursor, selection and the 16 terminal colors) with
-  your desktop's color picker or a `#rrggbb` field, a sample terminal, and live preview. Your
-  themes are saved one per file in `~/.config/tenebraetermy/themes/` (readable JSON, e.g.
-  `my-theme.json`, named after the theme), so they're easy to back up, share or edit by hand —
-  theme files dropped into that folder appear in Settings. Edits to built-in themes are kept in
-  the configuration file
-- **Window & Tabs** — on startup, remember the last window size (and maximized state), always start
-  maximized, or open at a size in columns × rows (e.g. 80 × 24); tab bar always shown or only with
-  several tabs
-- **Mouse & Clipboard** — swap the middle and right buttons, copy on select, ask before pasting
-  several lines, hide the pointer while typing, mouse wheel speed, word separators for double-click
-- **Scrollback** — lines kept in memory (default 10,000) or unlimited; jump to the bottom on new output
-- **Bell** — system bell sound (your desktop's bell), flash, both, or nothing; mark the tab and ask
-  for attention when a bell rings in the background
+*Application*
+
+- **Startup** — remember the last window size (and maximized state), always start maximized, or
+  open at a size in columns × rows (e.g. 80 × 24)
+- **Interaction** — copy on select, ask before pasting several lines, word separators for
+  double-click; swap the middle and right mouse buttons, hide the pointer while typing; ask before
+  closing a tab, pane or the window while a program is running
+- **Tabs & Panes** — tab bar always shown or only with several tabs; the tab title format, with
+  placeholders `%p` (program running), `%D` (folder path, `~` for home), `%d` (folder name), `%t`
+  (title set by the shell), `%n` (tab number), and presets. The default is `%p:%D`, e.g.
+  `bash:~/src` or `vim:/etc`. Tabs have a fixed width: when a title doesn't fit, its path is
+  shortened as in fish's prompt (`~/P/r/tenebraetermy`), then to the last folder
+  (`…/tenebraetermy`); hover a tab for the full title. New tabs and panes open
+  in the current terminal's folder. To give one tab its own title, double-click it, right-click it
+  → **Rename Tab…**, or press Ctrl+Alt+S (placeholders work there too; empty or **Reset** goes
+  back to the automatic title)
 - **Keyboard Shortcuts** — every application shortcut, with a primary and an alternate key; click
   one and press the new combination. Shortcuts need Ctrl, Alt or Meta (or a function key) so normal
   typing keeps reaching the terminal; a combination assigned to a new action is removed from the old
   one; **Restore Default Shortcuts** brings back the built-in set
 
+*Terminal*
+
+- **Text** — a live preview drawn by the terminal's own renderer (so it looks exactly like the
+  terminal), font family (installed monospace fonts), size in points (matching other Qt/KDE apps),
+  bold text in bright colors, line spacing and padding
+- **Colors** — terminal color schemes, previewed live: **Tenebrae** (default), Eclipse, Ember,
+  Abyss, Moss and Daylight (light). Built-in themes can't be changed; **Copy** one (or
+  double-click it) to make your own version. **New**, **Edit**, rename and **Delete** your own
+  themes. The theme editor
+  has every color (background, text, bold text, cursor, selection and the 16 terminal colors) with
+  your desktop's color picker or a `#rrggbb` field, a sample terminal, and live preview. Your
+  themes are saved one per file in `~/.config/tenebraetermy/themes/` (readable JSON, e.g.
+  `my-theme.json`, named after the theme), so they're easy to back up, share or edit by hand —
+  theme files dropped into that folder appear in Settings. (Edits made to built-in themes by
+  older versions become your own themes, named e.g. "Ember (edited)".) Also background opacity (10–100 %, previewed live; only the default
+  background becomes see-through)
+- **Cursor** — block, I-beam or underline; blinking (programs like vim can still change it)
+- **Scrolling** — lines kept in memory (default 10,000) or unlimited; jump to the bottom on new
+  output; mouse wheel speed
+- **Command** — command to run instead of the login shell; starting folder (where Tenebraetermy
+  was started, home, or a chosen folder)
+- **Bell** — system bell sound (your desktop's bell), a line flashing around the terminal, both,
+  or nothing; mark the tab and ask
+  for attention when a bell rings in the background
+
 Settings apply to all tabs and are saved in `~/.config/tenebraetermy/tenebraetermy.conf`. The
-**Defaults** button resets every setting (press OK to apply, Cancel to keep your settings).
+**Apply** saves and uses the changes while keeping Settings open; **OK** does the same and closes
+it. Both are enabled once something was changed (otherwise close with Cancel or Esc). The **Defaults** button resets every setting (press OK
+or Apply to use them, Cancel to keep your settings).
 
 ## Search
 
@@ -131,7 +151,9 @@ Defaults below; the application shortcuts can be changed in **Settings → Keybo
 | Ctrl+Shift+W                   | Close tab                       |
 | Ctrl+PageDown / Ctrl+Tab       | Next tab                        |
 | Ctrl+PageUp / Ctrl+Shift+Tab   | Previous tab                    |
+| Ctrl+Alt+S / double-click tab  | Rename tab                      |
 | Middle click on a tab          | Close tab                       |
+| Arrows / mouse wheel on tabs   | Scroll the tabs (when they don't all fit) |
 | Ctrl+Shift+F                   | Find (regex search bar)         |
 | Ctrl+Shift+C / Ctrl+Shift+V    | Copy / paste clipboard          |
 | Shift+Insert                   | Paste clipboard                 |
