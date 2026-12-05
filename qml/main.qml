@@ -1748,21 +1748,19 @@ ApplicationWindow {
               keywords: "tab bar title name rename format split pane new folder directory current" },
             { group: "Application", name: "Keyboard Shortcuts", icon: "preferences-desktop-keyboard-shortcut",
               page: 3, keywords: "keys keyboard hotkeys bindings accelerators" },
-            { group: "Profiles", name: "Profiles", icon: "utilities-terminal", page: 10,
+            { group: "Profiles", name: "Profiles", icon: "utilities-terminal", page: 8,
               keywords: "profile profiles default new copy rename delete" },
-            { group: "Terminal", name: "Text", icon: "preferences-desktop-font", page: 4,
-              keywords: "font size family bold bright line spacing padding preview" },
+            { group: "Terminal", name: "Appearance", icon: "preferences-desktop-font", page: 4,
+              keywords: "text font size family bold bright line spacing padding preview "
+                        + "cursor shape block beam underline blink caret" },
             { group: "Terminal", name: "Colors", icon: "preferences-desktop-color", page: 5,
               keywords: "theme themes palette color colour background foreground transparency "
                         + "opacity translucent" },
-            { group: "Terminal", name: "Cursor", icon: "edit-select-text", page: 6,
-              keywords: "cursor shape block beam underline blink caret" },
-            { group: "Terminal", name: "Scrolling", icon: "view-history", page: 7,
-              keywords: "scrollback history lines unlimited memory output wheel" },
-            { group: "Terminal", name: "Command", icon: "run-build", page: 8,
-              keywords: "shell program command login folder directory start working home" },
-            { group: "Terminal", name: "Bell", icon: "preferences-desktop-notification-bell", page: 9,
-              keywords: "bell beep sound flash visual attention notification" }
+            { group: "Terminal", name: "Behavior", icon: "preferences-system", page: 6,
+              keywords: "scrolling scrollback history lines unlimited memory output wheel "
+                        + "bell beep sound flash visual attention notification" },
+            { group: "Terminal", name: "Command", icon: "run-build", page: 7,
+              keywords: "shell program command login folder directory start working home" }
         ]
         // The page shown on the right.
         property int currentPage: 0
@@ -2165,7 +2163,7 @@ ApplicationWindow {
         modality: Qt.WindowModal
         flags: Qt.Dialog
         width: 900
-        height: 660
+        height: 720
         minimumWidth: 760
         minimumHeight: 520
 
@@ -2865,9 +2863,9 @@ ApplicationWindow {
                     }
                 }
 
-                // Text.
+                // Appearance: text and cursor.
                 SettingsPage {
-                    title: "Text"
+                    title: "Appearance"
                     profilePage: true
 
                     FormGrid {
@@ -3010,6 +3008,26 @@ ApplicationWindow {
                                 editable: true
                             }
                             Label { text: "pixels around the text" }
+                        }
+
+                        SectionHeader { text: "Cursor" }
+                        FormLabel { text: "Shape:" }
+                        RowLayout {
+                            spacing: 16
+                            RadioButton { id: cursorBlockRadio; text: "█  Block" }
+                            RadioButton { id: cursorBeamRadio; text: "▏  I-beam" }
+                            RadioButton { id: cursorUnderlineRadio; text: "▁  Underline" }
+                        }
+
+                        Item { implicitWidth: 1 }
+                        CheckBox {
+                            id: cursorBlinkBox
+                            text: "Blinking cursor"
+                        }
+
+                        Item { implicitWidth: 1 }
+                        FieldHint {
+                            text: "Programs such as vim can still change the cursor while they run."
                         }
                     }
                 }
@@ -3197,35 +3215,9 @@ ApplicationWindow {
                     }
                 }
 
-                // Cursor.
+                // Behavior: scrolling and the bell.
                 SettingsPage {
-                    title: "Cursor"
-                    profilePage: true
-
-                    FormGrid {
-                        FormLabel { text: "Shape:"; Layout.alignment: Qt.AlignRight | Qt.AlignTop; Layout.topMargin: 6 }
-                        ColumnLayout {
-                            RadioButton { id: cursorBlockRadio; text: "█  Block" }
-                            RadioButton { id: cursorBeamRadio; text: "▏  I-beam" }
-                            RadioButton { id: cursorUnderlineRadio; text: "▁  Underline" }
-                        }
-
-                        Item { implicitWidth: 1 }
-                        CheckBox {
-                            id: cursorBlinkBox
-                            text: "Blinking cursor"
-                        }
-
-                        Item { implicitWidth: 1 }
-                        FieldHint {
-                            text: "Programs such as vim can still change the cursor while they run."
-                        }
-                    }
-                }
-
-                // Scrolling.
-                SettingsPage {
-                    title: "Scrolling"
+                    title: "Behavior"
                     profilePage: true
 
                     FormGrid {
@@ -3279,6 +3271,36 @@ ApplicationWindow {
                                 editable: true
                             }
                             Label { text: "lines per step" }
+                        }
+
+                        SectionHeader { text: "Bell" }
+                        FormLabel { text: "On bell:" }
+                        ComboBox {
+                            id: bellBox
+                            model: ["Play the system bell sound", "Flash a line around the terminal", "Sound and flash",
+                                    "Do nothing"]
+                        }
+                        Item { implicitWidth: 1 }
+                        FieldHint {
+                            text: "The sound is the bell set in your desktop's notification settings."
+                        }
+
+                        Item { implicitWidth: 1 }
+                        CheckBox {
+                            id: bellAttentionBox
+                            text: "Mark the tab and ask for attention when a bell rings in the background"
+                            enabled: bellBox.currentIndex !== 3
+                        }
+
+                        Item { implicitWidth: 1 }
+                        Button {
+                            text: "Test Bell"
+                            icon.name: "preferences-desktop-notification-bell"
+                            onClicked: {
+                                const mode = settingsDialog.bellModes[bellBox.currentIndex];
+                                if (mode === "sound" || mode === "both") settingsDialog.session.beep();
+                                if (mode === "visual" || mode === "both") window.currentPane.flash();
+                            }
                         }
                     }
                 }
@@ -3348,53 +3370,17 @@ ApplicationWindow {
                     }
                 }
 
-                // Bell.
-                SettingsPage {
-                    title: "Bell"
-                    profilePage: true
-
-                    FormGrid {
-                        FormLabel { text: "On bell:" }
-                        ComboBox {
-                            id: bellBox
-                            model: ["Play the system bell sound", "Flash a line around the terminal", "Sound and flash",
-                                    "Do nothing"]
-                        }
-                        Item { implicitWidth: 1 }
-                        FieldHint {
-                            text: "The sound is the bell set in your desktop's notification settings."
-                        }
-
-                        Item { implicitWidth: 1 }
-                        CheckBox {
-                            id: bellAttentionBox
-                            text: "Mark the tab and ask for attention when a bell rings in the background"
-                            enabled: bellBox.currentIndex !== 3
-                        }
-
-                        Item { implicitWidth: 1 }
-                        Button {
-                            text: "Test Bell"
-                            icon.name: "preferences-desktop-notification-bell"
-                            onClicked: {
-                                const mode = settingsDialog.bellModes[bellBox.currentIndex];
-                                if (mode === "sound" || mode === "both") settingsDialog.session.beep();
-                                if (mode === "visual" || mode === "both") window.currentPane.flash();
-                            }
-                        }
-                    }
-                }
-
                 // Profiles.
                 SettingsPage {
                     title: "Profiles"
 
                     Hint {
-                        text: "A profile is a set of terminal settings: text, colors, cursor, scrolling, "
-                              + "command and bell. New tabs use the default profile. To use another one, "
-                              + "open a tab with the arrow next to the New Tab button, or switch a terminal "
-                              + "with Profile in its right-click menu. Pick a profile here, then change it "
-                              + "on the pages below; double-click it to go to its Text page."
+                        text: "A profile is a set of terminal settings: appearance (text and cursor), "
+                              + "colors, behavior (scrolling and bell) and command. New tabs use the default "
+                              + "profile. To use another one, open a tab with the arrow next to the New Tab "
+                              + "button, or switch a terminal with Profile in its right-click menu. Pick a "
+                              + "profile here, then change it on the pages below; double-click it to go to "
+                              + "its Appearance page."
                     }
 
                     // Not shown: the rows copy its text color, so they match the labels on the page.

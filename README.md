@@ -96,9 +96,10 @@ foot, Ghostty):
 *Profile* — these pages edit one profile, chosen at the top of each page (Settings opened from a
 terminal's right-click menu starts with that terminal's profile):
 
-- **Text** — a live preview drawn by the terminal's own renderer (so it looks exactly like the
-  terminal), font family (installed monospace fonts), size in points (matching other Qt/KDE apps),
-  bold text in bright colors, line spacing and padding
+- **Appearance** — a live preview drawn by the terminal's own renderer (so it looks exactly like
+  the terminal); **Font**: family (installed monospace fonts), size in points (matching other
+  Qt/KDE apps), bold text in bright colors; **Spacing**: line spacing and padding; **Cursor**:
+  block, I-beam or underline, blinking (programs like vim can still change it)
 - **Colors** — terminal color schemes, previewed live: **Tenebrae** (default), Eclipse, Ember,
   Abyss, Moss and Daylight (light). Built-in themes can't be changed; **Copy** one (or double-click
   it) to make your own version. **New**, **Edit**, rename and **Delete** your own themes. The theme
@@ -109,13 +110,12 @@ terminal's right-click menu starts with that terminal's profile):
   files dropped into that folder appear in Settings. (Edits made to built-in themes by older
   versions become your own themes, named e.g. "Ember (edited)".) Also background opacity (10–100 %,
   previewed live; only the default background becomes see-through)
-- **Cursor** — block, I-beam or underline; blinking (programs like vim can still change it)
-- **Scrolling** — lines kept in memory (default 10,000) or unlimited; jump to the bottom on new
-  output; mouse wheel speed
+- **Behavior** — **Scrollback**: lines kept in memory (default 10,000) or unlimited;
+  **Scrolling**: jump to the bottom on new output, mouse wheel speed; **Bell**: system bell sound
+  (your desktop's bell), a line flashing around the terminal, both, or nothing, and marking the tab
+  and asking for attention when a bell rings in the background (with a **Test Bell** button)
 - **Command** — command to run instead of the login shell; starting folder (where Tenebraetermy
   was started, home, or a chosen folder)
-- **Bell** — system bell sound (your desktop's bell), a line flashing around the terminal, both,
-  or nothing; mark the tab and ask for attention when a bell rings in the background
 
 Application settings apply to all tabs and are saved in
 `~/.config/tenebraetermy/tenebraetermy.conf`; profiles are saved one per file in
@@ -126,15 +126,18 @@ it. Both are enabled once something was changed (otherwise close with Cancel or 
 settings and the profile being edited; your other profiles and themes are kept (press OK or Apply
 to use the defaults, Cancel to keep your settings).
 
-| Text | Colors | Tabs & Panes |
-| --- | --- | --- |
-| [![Settings, Text page: live preview, font, size and spacing](docs/screenshots/settings-text.png)](docs/screenshots/settings-text.png) | [![Settings, Colors page: built-in themes and background opacity](docs/screenshots/settings-colors.png)](docs/screenshots/settings-colors.png) | [![Settings, Tabs & Panes page: tab bar and tab title format](docs/screenshots/settings-tabs.png)](docs/screenshots/settings-tabs.png) |
+| Appearance | Colors |
+| --- | --- |
+| [![Settings, Appearance page: live preview, font, spacing and cursor](docs/screenshots/settings-appearance.png)](docs/screenshots/settings-appearance.png) | [![Settings, Colors page: built-in themes and background opacity](docs/screenshots/settings-colors.png)](docs/screenshots/settings-colors.png) |
+| **Behavior** | **Tabs & Panes** |
+| [![Settings, Behavior page: scrollback, scrolling and bell](docs/screenshots/settings-behavior.png)](docs/screenshots/settings-behavior.png) | [![Settings, Tabs & Panes page: tab bar and tab title format](docs/screenshots/settings-tabs.png)](docs/screenshots/settings-tabs.png) |
 
 ## Profiles
 
-A profile is a named set of terminal settings — text, colors, cursor, scrolling, command and bell —
-as in GNOME Terminal, Konsole and Windows Terminal. Keep one with large text for presentations, a
-light one for sunny days, or one that opens `ssh my-server` or `tmux` directly.
+A profile is a named set of terminal settings — appearance (text and cursor), colors, behavior
+(scrolling and bell) and command — as in GNOME Terminal, Konsole and Windows Terminal. Keep one with
+large text for presentations, a light one for sunny days, or one that opens `ssh my-server` or
+`tmux` directly.
 
 - **New tabs** use the default profile. The arrow next to the **New Tab** button (shown once you
   have more than one profile) opens a tab with any profile.
@@ -142,8 +145,8 @@ light one for sunny days, or one that opens `ssh my-server` or `tmux` directly.
 - **Switch** a terminal to another profile with **Profile** in its right-click menu. Its look
   changes right away; the command and start folder apply to new terminals.
 - **Manage** them in Settings → **Profiles**: **New**, **Copy**, **Delete**, rename, and **Set as
-  Default**. Pick a profile there, or with the **Profile** chooser at the top of the Text, Colors,
-  Cursor, Scrolling, Command and Bell pages, to edit it.
+  Default**. Pick a profile there, or with the **Profile** chooser at the top of the Appearance,
+  Colors, Behavior and Command pages, to edit it.
 
 Profiles are readable JSON files in `~/.config/tenebraetermy/profiles/` (e.g. `big-text.json`,
 named after the profile); settings a file leaves out use their defaults. On the first start with
