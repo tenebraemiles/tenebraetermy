@@ -359,7 +359,12 @@ void TerminalView::wheelEvent(QWheelEvent *event)
 {
     showPointer();
     const QPointF p = event->position() * devicePixelRatio();
-    m_session->wheel(p.x(), p.y(), event->angleDelta().y(), event->pixelDelta().y(),
+    // Pixel-precise scrolling only for touchpads and other devices that scroll in phases
+    // (begin/update/end). Mouse wheels scroll by notches times the "lines per step" setting: on
+    // Wayland they report a pixel distance too (about 15 px per notch) and may even be labelled
+    // as a touchpad, so neither the pixel distance nor the device type tells them apart.
+    const bool precise = event->phase() != Qt::NoScrollPhase;
+    m_session->wheel(p.x(), p.y(), event->angleDelta().y(), precise ? event->pixelDelta().y() : 0,
                      modifiers(event->modifiers()));
     event->accept();
 }

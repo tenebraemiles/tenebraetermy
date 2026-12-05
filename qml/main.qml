@@ -1243,14 +1243,22 @@ ApplicationWindow {
                         function onDisplayOffsetChanged() { scrollBar.syncFromSession() }
                     }
 
-                    // The wheel over the bar scrolls like over the terminal (3 lines per notch).
+                    // The wheel over the bar scrolls like over the terminal: notches times the
+                    // profile's lines per step, or pixel-precise on touchpads.
                     WheelHandler {
                         acceptedDevices: PointerDevice.Mouse | PointerDevice.TouchPad
+                        property real pending: 0
                         onWheel: event => {
-                            const lines = event.pixelDelta.y !== 0
-                                          ? Math.round(event.pixelDelta.y / 8)
-                                          : Math.round(event.angleDelta.y / 40);
-                            view.session.scrollToOffset(view.session.displayOffset + lines);
+                            // Touchpads scroll in phases; mouse wheels (even when reported as
+                            // a touchpad) don't.
+                            const precise = event.phase !== Qt.NoScrollPhase;
+                            pending += precise && event.pixelDelta.y !== 0
+                                       ? event.pixelDelta.y / 8
+                                       : event.angleDelta.y / 120 * window.profileById(pane.profileId).wheelLines;
+                            const lines = Math.trunc(pending);
+                            pending -= lines;
+                            if (lines !== 0)
+                                view.session.scrollToOffset(view.session.displayOffset + lines);
                         }
                     }
                 }
