@@ -219,6 +219,16 @@ work with prompt themes that rewrite the prompt (Starship, oh-my-zsh, …), and 
 keeps a `DEBUG` trap you already have (e.g. bash-preexec). Shells that already send these
 sequences (fish 4, or a remote shell set up for another terminal) work without a script.
 
+## Images
+
+Programs can show images in the terminal with **Sixel** (e.g. `img2sixel`, `chafa -f sixel`,
+gnuplot's `sixelgd` terminal) or the **kitty graphics protocol** (e.g. `kitten icat`,
+`chafa -f kitty`, `timg`, yazi and other file managers' previews). Images appear where the program
+put them, scroll with the text, and go away with it (`clear`, Clear Scrollback, or when they
+scroll out of the scrollback). PNG and raw RGB(A) data (also zlib-compressed), chunked transfers,
+files and temporary files, placing an image again, deleting and the support query are understood.
+Image memory is limited (the oldest images are dropped first).
+
 ## Notifications
 
 Tenebraetermy uses your desktop's notifications (KDE Plasma's, or any freedesktop notification

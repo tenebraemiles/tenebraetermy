@@ -1,0 +1,578 @@
+//! Images in the terminal: Sixel (`ESC P … q … ST`) and the kitty graphics protocol
+//! (`ESC _ G … ST`), as sent by img2sixel, chafa, `kitten icat`, yazi, timg and others.
+//!
+//! The shell-integration scanner hands these sequences here. An image is decoded and stored (see
+//! `ImageStore`; the real store is in cpp/images.h), and in the output stream it's replaced by a
+//! marker: an OSC 8 hyperlink with a private address on the cell where the image starts, then
+//! cursor movement past the image. The marker scrolls with the text and goes away with it, so the
+//! terminal finds the images to draw by looking for markers (`ImageMark::parse`).
+
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicU32, Ordering};
+
+use base64::Engine;
+
+/// Address of the hyperlink that marks an image's top-left cell.
+pub const IMAGE_URI: &str = "tenebraetermy-image:";
+
+/// Image ids, shared by all terminals (the store is shared).
+static NEXT_ID: AtomicU32 = AtomicU32::new(1);
+
+fn next_id() -> u32 {
+    NEXT_ID.fetch_add(1, Ordering::Relaxed)
+}
+
+/// Where decoded images go.
+pub trait ImageStore {
+    /// Store an image (`format`: 32 RGBA, 24 RGB, 100 PNG or another format the store reads),
+    /// returning its size in pixels.
+    fn store(&mut self, id: u32, format: u32, width: u32, height: u32, zlib: bool, data: &[u8]) -> Option<(u32, u32)>;
+    fn remove(&mut self, id: u32);
+    /// The size of a stored image, if it's still there.
+    fn size(&self, id: u32) -> Option<(u32, u32)>;
+}
+
+/// An image placed in the terminal, as recorded in its marker.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ImageMark {
+    pub id: u32,
+    /// Size in cells.
+    pub columns: u32,
+    pub rows: u32,
+    /// Size in pixels.
+    pub width: u32,
+    pub height: u32,
+    /// Stretch the image over its cells (kitty `c`/`r`), instead of its own pixel size.
+    pub fit: bool,
+}
+
+impl ImageMark {
+    fn uri(&self) -> String {
+        format!(
+            "{IMAGE_URI}{}:{}:{}:{}:{}:{}",
+            self.id, self.columns, self.rows, self.width, self.height, self.fit as u8
+        )
+    }
+
+    pub fn parse(uri: &str) -> Option<Self> {
+        let mut fields = uri.strip_prefix(IMAGE_URI)?.split(':').map(|f| f.parse::<u32>().ok());
+        let mut next = || fields.next().flatten();
+        Some(Self { id: next()?, columns: next()?, rows: next()?, width: next()?, height: next()?, fit: next()? != 0 })
+    }
+}
+
+/// Whether a cell's hyperlink is an image marker.
+pub fn is_image_mark(uri: &str) -> bool {
+    uri.starts_with(IMAGE_URI)
+}
+
+/// How the cursor moves after an image.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum After {
+    /// Sixel: to the start of the line below the image.
+    NextLine,
+    /// kitty: to the image's last row, after its last column.
+    Right,
+    /// kitty with `C=1`: stays.
+    Stay,
+}
+
+/// Write the marker for an image at the cursor, and move the cursor past it.
+fn place(out: &mut Vec<u8>, mark: ImageMark, after: After, sequence: u32) {
+    // A marked space at the cursor; backspace returns to it.
+    out.extend_from_slice(format!("\x1b]8;id=tenebraetermy-image-{sequence};{}\x1b\\ \x1b]8;;\x1b\\\x08", mark.uri()).as_bytes());
+    match after {
+        After::NextLine => {
+            out.extend(std::iter::repeat_n(b'\n', mark.rows as usize));
+            out.push(b'\r');
+        },
+        After::Right => {
+            out.extend(std::iter::repeat_n(b'\n', mark.rows.saturating_sub(1) as usize));
+            out.extend_from_slice(format!("\x1b[{}C", mark.columns).as_bytes());
+        },
+        After::Stay => {},
+    }
+}
+
+/// Images for one terminal: kitty's pending chunks and image numbers.
+#[derive(Default)]
+pub struct Graphics {
+    /// A chunked kitty transmission (`m=1`): the first chunk's keys and the data so far.
+    pending: Option<(HashMap<char, String>, Vec<u8>)>,
+    /// kitty image numbers (`i=`) chosen by the program → store ids.
+    client_ids: HashMap<u32, u32>,
+    /// Store ids of this terminal's images.
+    owned: Vec<u32>,
+    placements: u32,
+}
+
+impl Graphics {
+    /// A Sixel image (`params`: the DCS parameters, `data`: what follows `q`).
+    pub fn sixel(&mut self, params: &[u8], data: &[u8], cell: (u32, u32), store: &mut dyn ImageStore, out: &mut Vec<u8>) {
+        let transparent = params.split(|&b| b == b';').nth(1).is_some_and(|p| p == b"1");
+        let Some((width, height, rgba)) = decode_sixel(data, transparent) else { return };
+        let id = next_id();
+        if store.store(id, 32, width, height, false, &rgba).is_none() {
+            return;
+        }
+        self.owned.push(id);
+        let mark = ImageMark {
+            id,
+            columns: width.div_ceil(cell.0.max(1)),
+            rows: height.div_ceil(cell.1.max(1)),
+            width,
+            height,
+            fit: false,
+        };
+        self.placements += 1;
+        place(out, mark, After::NextLine, self.placements);
+    }
+
+    /// A kitty graphics command (`body`: after `ESC _ G`). Replies to the program go to `reply`.
+    pub fn kitty(
+        &mut self,
+        body: &[u8],
+        cell: (u32, u32),
+        store: &mut dyn ImageStore,
+        out: &mut Vec<u8>,
+        reply: &mut Vec<u8>,
+    ) {
+        let (control, payload) = match body.iter().position(|&b| b == b';') {
+            Some(i) => (&body[..i], &body[i + 1..]),
+            None => (body, &[][..]),
+        };
+        let keys: HashMap<char, String> = std::str::from_utf8(control)
+            .unwrap_or("")
+            .split(',')
+            .filter_map(|kv| {
+                let (k, v) = kv.split_once('=')?;
+                Some((k.chars().next()?, v.to_owned()))
+            })
+            .collect();
+        let more = keys.get(&'m').is_some_and(|m| m == "1");
+
+        // Chunked transmission: the first chunk has the keys, later ones just data.
+        let (keys, data) = match self.pending.take() {
+            Some((first, mut data)) => {
+                data.extend_from_slice(payload);
+                if more {
+                    self.pending = Some((first, data));
+                    return;
+                }
+                (first, data)
+            },
+            None if more => {
+                self.pending = Some((keys, payload.to_vec()));
+                return;
+            },
+            None => (keys, payload.to_vec()),
+        };
+        self.kitty_command(&keys, &data, cell, store, out, reply);
+    }
+
+    fn kitty_command(
+        &mut self,
+        keys: &HashMap<char, String>,
+        data: &[u8],
+        cell: (u32, u32),
+        store: &mut dyn ImageStore,
+        out: &mut Vec<u8>,
+        reply: &mut Vec<u8>,
+    ) {
+        let text = |k: char, default: &str| keys.get(&k).cloned().unwrap_or_else(|| default.to_owned());
+        let number = |k: char| keys.get(&k).and_then(|v| v.parse::<u32>().ok()).unwrap_or(0);
+        let action = text('a', "t");
+        let client = number('i');
+        let quiet = number('q');
+        let mut answer = |message: &str, error: bool| {
+            if client == 0 || quiet >= 2 || quiet == 1 && !error {
+                return;
+            }
+            reply.extend_from_slice(format!("\x1b_Gi={client};{message}\x1b\\").as_bytes());
+        };
+
+        match action.as_str() {
+            "d" => {
+                // Delete: all of this terminal's images, or one by number.
+                match text('d', "a").as_str() {
+                    "i" | "I" => {
+                        if let Some(id) = self.client_ids.remove(&client) {
+                            store.remove(id);
+                        }
+                    },
+                    _ => {
+                        for id in self.owned.drain(..) {
+                            store.remove(id);
+                        }
+                        self.client_ids.clear();
+                    },
+                }
+            },
+            "p" => {
+                // Show an image sent earlier (a=t).
+                let Some((id, (width, height))) =
+                    self.client_ids.get(&client).and_then(|&id| Some((id, store.size(id)?)))
+                else {
+                    answer("ENOENT:no such image", true);
+                    return;
+                };
+                self.display(keys, id, width, height, cell, out);
+                answer("OK", false);
+            },
+            "t" | "T" | "q" => {
+                let bytes = match text('t', "d").as_str() {
+                    "d" => base64::engine::general_purpose::STANDARD.decode(strip_whitespace(data)).ok(),
+                    medium @ ("f" | "t") => read_file(data, medium == "t"),
+                    _ => None,
+                };
+                let Some(bytes) = bytes else {
+                    answer("EBADF:can't read the image data", true);
+                    return;
+                };
+                let format = match number('f') {
+                    0 => 32,
+                    f => f,
+                };
+                let zlib = text('o', "") == "z";
+                let id = next_id();
+                let Some((width, height)) = store.store(id, format, number('s'), number('v'), zlib, &bytes) else {
+                    answer("EINVAL:not an image this terminal can show", true);
+                    return;
+                };
+                if action == "q" {
+                    // Only checking that it would work.
+                    store.remove(id);
+                    answer("OK", false);
+                    return;
+                }
+                self.owned.push(id);
+                if client != 0
+                    && let Some(old) = self.client_ids.insert(client, id)
+                {
+                    store.remove(old);
+                }
+                if action == "T" {
+                    self.display(keys, id, width, height, cell, out);
+                }
+                answer("OK", false);
+            },
+            _ => answer("EINVAL:unsupported action", true),
+        }
+    }
+
+    /// Show a stored image at the cursor (kitty `c`/`r` give its size in cells).
+    fn display(&mut self, keys: &HashMap<char, String>, id: u32, width: u32, height: u32, cell: (u32, u32), out: &mut Vec<u8>) {
+        let number = |k: char| keys.get(&k).and_then(|v| v.parse::<u32>().ok()).unwrap_or(0);
+        let (columns, rows) = (number('c'), number('r'));
+        let mark = ImageMark {
+            id,
+            columns: if columns > 0 { columns } else { width.div_ceil(cell.0.max(1)) },
+            rows: if rows > 0 { rows } else { height.div_ceil(cell.1.max(1)) },
+            width,
+            height,
+            fit: columns > 0 || rows > 0,
+        };
+        self.placements += 1;
+        let after = if number('C') == 1 { After::Stay } else { After::Right };
+        place(out, mark, after, self.placements);
+    }
+}
+
+fn strip_whitespace(data: &[u8]) -> Vec<u8> {
+    data.iter().copied().filter(|b| !b.is_ascii_whitespace()).collect()
+}
+
+/// kitty `t=f` / `t=t`: the data is a base64 file path; temporary files are deleted after reading.
+fn read_file(data: &[u8], temporary: bool) -> Option<Vec<u8>> {
+    let path = base64::engine::general_purpose::STANDARD.decode(strip_whitespace(data)).ok()?;
+    let path = std::path::PathBuf::from(String::from_utf8(path).ok()?);
+    let bytes = std::fs::read(&path).ok()?;
+    // Only files the protocol says may be deleted: in a temporary folder, with its marker name.
+    let deletable = path.to_string_lossy().contains("tty-graphics-protocol")
+        && (path.starts_with(std::env::temp_dir()) || path.starts_with("/dev/shm"));
+    if temporary && deletable {
+        let _ = std::fs::remove_file(&path);
+    }
+    Some(bytes)
+}
+
+/// The VT340's 16 default colors (Sixel color registers 0-15), as RGB percentages.
+const SIXEL_PALETTE: [(u32, u32, u32); 16] = [
+    (0, 0, 0),
+    (20, 20, 80),
+    (80, 13, 13),
+    (20, 80, 20),
+    (80, 20, 80),
+    (20, 80, 80),
+    (80, 80, 20),
+    (53, 53, 53),
+    (26, 26, 26),
+    (33, 33, 60),
+    (60, 26, 26),
+    (33, 60, 33),
+    (60, 33, 60),
+    (33, 60, 60),
+    (60, 60, 33),
+    (80, 80, 80),
+];
+
+fn percent(value: u32) -> u8 {
+    ((value.min(100) * 255 + 50) / 100) as u8
+}
+
+/// DEC HLS (hue 0 = blue) to RGB, percentages in.
+fn hls(h: u32, l: u32, s: u32) -> [u8; 3] {
+    let (h, l, s) = (((h + 240) % 360) as f64, l.min(100) as f64 / 100.0, s.min(100) as f64 / 100.0);
+    let c = (1.0 - (2.0 * l - 1.0).abs()) * s;
+    let x = c * (1.0 - ((h / 60.0) % 2.0 - 1.0).abs());
+    let m = l - c / 2.0;
+    let (r, g, b) = match (h / 60.0) as u32 {
+        0 => (c, x, 0.0),
+        1 => (x, c, 0.0),
+        2 => (0.0, c, x),
+        3 => (0.0, x, c),
+        4 => (x, 0.0, c),
+        _ => (c, 0.0, x),
+    };
+    [r, g, b].map(|v| ((v + m) * 255.0).round().clamp(0.0, 255.0) as u8)
+}
+
+/// Decode Sixel data (after `q`) to RGBA. Pixels the image doesn't paint are transparent if
+/// `transparent` (P2 = 1), otherwise color register 0.
+pub fn decode_sixel(data: &[u8], transparent: bool) -> Option<(u32, u32, Vec<u8>)> {
+    const MAX_SIDE: usize = 16384;
+    const MAX_PIXELS: usize = 50_000_000;
+
+    // Read a number at `i`.
+    fn number(data: &[u8], i: &mut usize) -> u32 {
+        let mut value: u32 = 0;
+        while *i < data.len() && data[*i].is_ascii_digit() {
+            value = value.saturating_mul(10).saturating_add(u32::from(data[*i] - b'0'));
+            *i += 1;
+        }
+        value
+    }
+    fn numbers(data: &[u8], i: &mut usize) -> Vec<u32> {
+        let mut values = vec![number(data, i)];
+        while *i < data.len() && data[*i] == b';' {
+            *i += 1;
+            values.push(number(data, i));
+        }
+        values
+    }
+
+    // Two passes: the size first, then the pixels.
+    let mut size = (0usize, 0usize);
+    let mut declared = (0usize, 0usize);
+    for paint in [false, true] {
+        let (width, height) = (size.0.max(declared.0).min(MAX_SIDE), size.1.max(declared.1).min(MAX_SIDE));
+        if paint && (width == 0 || height == 0 || width * height > MAX_PIXELS) {
+            return None;
+        }
+        let mut palette: Vec<[u8; 3]> =
+            SIXEL_PALETTE.iter().map(|&(r, g, b)| [percent(r), percent(g), percent(b)]).collect();
+        palette.resize(1024, [0, 0, 0]);
+        let mut pixels = if paint {
+            let mut p = vec![0u8; width * height * 4];
+            if !transparent {
+                for px in p.as_chunks_mut::<4>().0 {
+                    px.copy_from_slice(&[palette[0][0], palette[0][1], palette[0][2], 255]);
+                }
+            }
+            p
+        } else {
+            Vec::new()
+        };
+        let (mut x, mut y, mut color) = (0usize, 0usize, 0usize);
+        let mut i = 0;
+        while i < data.len() {
+            let byte = data[i];
+            i += 1;
+            let mut count = 1usize;
+            let sixel = match byte {
+                b'"' => {
+                    let v = numbers(data, &mut i);
+                    if v.len() >= 4 {
+                        declared = (v[2] as usize, v[3] as usize);
+                    }
+                    continue;
+                },
+                b'#' => {
+                    let v = numbers(data, &mut i);
+                    let register = (v[0] as usize).min(1023);
+                    if v.len() >= 5 {
+                        palette[register] = match v[1] {
+                            1 => hls(v[2], v[3], v[4]),
+                            _ => [percent(v[2]), percent(v[3]), percent(v[4])],
+                        };
+                    }
+                    color = register;
+                    continue;
+                },
+                b'!' => {
+                    count = (number(data, &mut i) as usize).clamp(1, MAX_SIDE);
+                    match data.get(i) {
+                        Some(&b @ 63..=126) => {
+                            i += 1;
+                            b
+                        },
+                        _ => continue,
+                    }
+                },
+                b'$' => {
+                    x = 0;
+                    continue;
+                },
+                b'-' => {
+                    x = 0;
+                    y += 6;
+                    continue;
+                },
+                63..=126 => byte,
+                _ => continue,
+            };
+            let bits = sixel - 63;
+            if paint {
+                let [r, g, b] = palette[color];
+                for dx in 0..count {
+                    let px = x + dx;
+                    if px >= width {
+                        break;
+                    }
+                    for bit in 0..6 {
+                        let py = y + bit;
+                        if bits & (1 << bit) != 0 && py < height {
+                            let at = (py * width + px) * 4;
+                            pixels[at..at + 4].copy_from_slice(&[r, g, b, 255]);
+                        }
+                    }
+                }
+            } else if bits != 0 {
+                size.0 = size.0.max(x + count);
+                let top = (0..6).rev().find(|bit| bits & (1 << bit) != 0).unwrap_or(0);
+                size.1 = size.1.max(y + top + 1);
+            }
+            x += count;
+            if !paint && x > MAX_SIDE {
+                return None;
+            }
+        }
+        if paint {
+            return Some((width as u32, height as u32, pixels));
+        }
+    }
+    None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[derive(Default)]
+    struct MemoryStore(HashMap<u32, (u32, u32)>);
+
+    impl ImageStore for MemoryStore {
+        fn store(&mut self, id: u32, format: u32, width: u32, height: u32, _zlib: bool, data: &[u8]) -> Option<(u32, u32)> {
+            let size = match format {
+                32 if data.len() >= (width * height * 4) as usize => (width, height),
+                24 if data.len() >= (width * height * 3) as usize => (width, height),
+                100 if data.starts_with(b"\x89PNG") => (10, 20),
+                _ => return None,
+            };
+            self.0.insert(id, size);
+            Some(size)
+        }
+        fn remove(&mut self, id: u32) {
+            self.0.remove(&id);
+        }
+        fn size(&self, id: u32) -> Option<(u32, u32)> {
+            self.0.get(&id).copied()
+        }
+    }
+
+    fn marks(out: &[u8]) -> Vec<ImageMark> {
+        let text = String::from_utf8_lossy(out);
+        text.split(IMAGE_URI).skip(1).filter_map(|rest| ImageMark::parse(&format!("{IMAGE_URI}{}", rest.split('\x1b').next()?))).collect()
+    }
+
+    #[test]
+    fn sixel_decoding() {
+        // Raster 3x6; red register 1; a full column, then "!2" repeats a top-pixel sixel.
+        let (w, h, rgba) = decode_sixel(b"\"1;1;3;6#1;2;100;0;0#1~!2@", true).unwrap();
+        assert_eq!((w, h), (3, 6));
+        assert_eq!(&rgba[0..4], &[255, 0, 0, 255]); // (0,0) red
+        assert_eq!(&rgba[(5 * 3) * 4..(5 * 3) * 4 + 4], &[255, 0, 0, 255]); // (0,5) red
+        assert_eq!(&rgba[4..8], &[255, 0, 0, 255]); // (1,0) red
+        assert_eq!(&rgba[(3 + 1) * 4 + 3], &0); // (1,1) transparent
+        // Without raster attributes the size comes from the data; "-" starts the next band.
+        let (w, h, _) = decode_sixel(b"#0;2;0;0;100~~-~", false).unwrap();
+        assert_eq!((w, h), (2, 12));
+        assert!(decode_sixel(b"", false).is_none());
+    }
+
+    #[test]
+    fn sixel_placement() {
+        let mut graphics = Graphics::default();
+        let mut store = MemoryStore::default();
+        let mut out = Vec::new();
+        graphics.sixel(b"0;1", b"\"1;1;20;30#1;2;0;100;0!20~-!20~-!20~-!20~-!20~", (10, 16), &mut store, &mut out);
+        let mark = marks(&out)[0];
+        assert_eq!((mark.width, mark.height, mark.columns, mark.rows), (20, 30, 2, 2));
+        assert!(out.ends_with(b"\x08\n\n\r"));
+        assert!(store.size(mark.id).is_some());
+    }
+
+    #[test]
+    fn kitty_transmit_display_chunks_and_replies() {
+        let mut graphics = Graphics::default();
+        let mut store = MemoryStore::default();
+        let (mut out, mut reply) = (Vec::new(), Vec::new());
+        let rgba = base64::engine::general_purpose::STANDARD.encode([255u8; 2 * 2 * 4]);
+        let (first, second) = rgba.split_at(8);
+        graphics.kitty(format!("a=T,f=32,s=2,v=2,i=7,m=1;{first}").as_bytes(), (10, 20), &mut store, &mut out, &mut reply);
+        assert!(out.is_empty() && reply.is_empty());
+        graphics.kitty(format!("m=0;{second}").as_bytes(), (10, 20), &mut store, &mut out, &mut reply);
+        let mark = marks(&out)[0];
+        assert_eq!((mark.columns, mark.rows, mark.fit), (1, 1, false));
+        assert_eq!(reply, b"\x1b_Gi=7;OK\x1b\\");
+        assert!(out.ends_with(b"\x08\x1b[1C"));
+
+        // A query answers without keeping anything; quiet commands don't answer.
+        reply.clear();
+        let png = base64::engine::general_purpose::STANDARD.encode(b"\x89PNG....");
+        graphics.kitty(format!("a=q,i=31,f=100;{png}").as_bytes(), (10, 20), &mut store, &mut out, &mut reply);
+        assert_eq!(reply, b"\x1b_Gi=31;OK\x1b\\");
+        let before = store.0.len();
+        reply.clear();
+        out.clear();
+        graphics.kitty(format!("a=T,f=100,q=2,c=4,r=3;{png}").as_bytes(), (10, 20), &mut store, &mut out, &mut reply);
+        assert!(reply.is_empty());
+        assert_eq!(store.0.len(), before + 1);
+        let mark = marks(&out)[0];
+        assert_eq!((mark.columns, mark.rows, mark.fit), (4, 3, true));
+
+        // Transmit now, show later.
+        out.clear();
+        reply.clear();
+        graphics.kitty(format!("a=t,f=100,i=40;{png}").as_bytes(), (10, 20), &mut store, &mut out, &mut reply);
+        assert!(out.is_empty());
+        graphics.kitty(b"a=p,i=40,q=1", (10, 20), &mut store, &mut out, &mut reply);
+        assert_eq!(marks(&out)[0].height, 20);
+        graphics.kitty(b"a=p,i=41", (10, 20), &mut store, &mut Vec::new(), &mut reply);
+        assert!(reply.ends_with(b"ENOENT:no such image\x1b\\"));
+
+        // Errors are reported; deleting removes this terminal's images.
+        reply.clear();
+        graphics.kitty(b"a=T,f=32,s=5,v=5,i=9;AAAA", (10, 20), &mut store, &mut Vec::new(), &mut reply);
+        assert!(reply.starts_with(b"\x1b_Gi=9;EINVAL"));
+        graphics.kitty(b"a=d,d=A", (10, 20), &mut store, &mut Vec::new(), &mut Vec::new());
+        assert!(store.0.is_empty());
+    }
+
+    #[test]
+    fn marks_round_trip() {
+        let mark = ImageMark { id: 12, columns: 3, rows: 4, width: 30, height: 64, fit: true };
+        assert_eq!(ImageMark::parse(&mark.uri()), Some(mark));
+        assert!(ImageMark::parse("tenebraetermy-image:x").is_none());
+    }
+}

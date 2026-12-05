@@ -1144,6 +1144,7 @@ name = "tenebraetermy"
 version = "0.1.0"
 dependencies = [
  "alacritty_terminal",
+ "base64",
  "cosmic-text",
  "cxx",
  "cxx-qt",

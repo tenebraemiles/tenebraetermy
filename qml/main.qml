@@ -1519,6 +1519,26 @@ ApplicationWindow {
                     onTriggered: view.session.blinkTick()
                 }
 
+                // Images (Sixel, kitty graphics), over the text where programs placed them; they
+                // scroll with it.
+                Item {
+                    anchors.fill: parent
+                    clip: true
+                    Repeater {
+                        model: JSON.parse(view.session.images)
+                        delegate: Image {
+                            required property var modelData
+                            x: modelData.x
+                            y: modelData.y
+                            width: modelData.w
+                            height: modelData.h
+                            source: "image://terminal/" + modelData.id
+                            fillMode: Image.Stretch
+                            smooth: true
+                        }
+                    }
+                }
+
                 // With several panes in a tab, the inactive ones are slightly dimmed.
                 Rectangle {
                     anchors.fill: parent

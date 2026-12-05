@@ -22,6 +22,7 @@ use crate::colors::{self, Palette};
 use crate::font::{self, DEFAULT_FONT_SIZE};
 use crate::frame::{FrameBuilder, FrameOptions};
 use crate::input::{self, Mods, MouseAction, qt};
+use crate::images;
 use crate::links::{self, Link};
 use crate::shell_integration::{self, ShellEvent};
 use crate::shortcuts::{Action, Shortcuts};
@@ -66,6 +67,16 @@ pub mod qobject {
         #[cxx_name = "runApplication"]
         fn run_application() -> i32;
 
+        include!("images.h");
+        /// Store an image for display (see cpp/images.h): `format` 32 = RGBA, 24 = RGB, 100 =
+        /// PNG; returns (width << 32 | height), or 0 if it isn't a usable image.
+        #[cxx_name = "storeImage"]
+        fn store_image(id: u32, format: u32, width: u32, height: u32, zlib: bool, data: &[u8]) -> u64;
+        #[cxx_name = "imageSize"]
+        fn image_size(id: u32) -> u64;
+        #[cxx_name = "removeImage"]
+        fn remove_image(id: u32);
+
         include!("clipboard.h");
         /// Set the clipboard (or the X11/Wayland primary selection).
         #[cxx_name = "setClipboardText"]
@@ -84,6 +95,9 @@ pub mod qobject {
         #[qproperty(i32, history_size, cxx_name = "historySize")]
         #[qproperty(i32, screen_lines, cxx_name = "screenLines")]
         #[qproperty(i32, display_offset, cxx_name = "displayOffset")]
+        /// Images on screen (Sixel, kitty graphics) as JSON `[{id, x, y, w, h}]` in logical
+        /// pixels, for the view's image overlay.
+        #[qproperty(QString, images)]
         type TerminalSession = super::SessionRust;
 
         /// The terminal content changed and the view should repaint.
@@ -562,6 +576,7 @@ pub struct SessionRust {
     history_size: i32,
     screen_lines: i32,
     display_offset: i32,
+    images: QString,
     thread: Option<cxx_qt::CxxQtThread<TerminalSession>>,
     wakeup_pending: Arc<AtomicBool>,
     terminal: Option<Terminal>,
@@ -618,6 +633,7 @@ impl Default for SessionRust {
             history_size: 0,
             screen_lines: 0,
             display_offset: 0,
+            images: QString::from("[]"),
             thread: None,
             wakeup_pending: Arc::default(),
             terminal: None,
@@ -925,6 +941,53 @@ impl qobject::TerminalSession {
         self.redraw_requested();
     }
 
+    /// Find the image markers on and just above the screen, and publish where to draw them.
+    fn update_images(mut self: Pin<&mut Self>) {
+        // Images taller than this many rows above the view aren't looked for.
+        const MAX_ROWS_ABOVE: i32 = 500;
+        let json = {
+            let this = &*self;
+            let (Some(terminal), Some(frame)) = (this.terminal.as_ref(), this.frame.as_ref()) else { return };
+            if !terminal.shell.images.load(Ordering::Relaxed) {
+                return;
+            }
+            let cell = frame.cell();
+            let (cw, ch) = (f64::from(cell.width), f64::from(cell.height));
+            let (pad, dpr) = (f64::from(this.padding()), this.dpr);
+            let term = terminal.term.lock();
+            let grid = term.grid();
+            let offset = grid.display_offset() as i32;
+            let top = -offset;
+            let bottom = top + grid.screen_lines() as i32 - 1;
+            let first = (top - MAX_ROWS_ABOVE).max(term.topmost_line().0);
+            let mut placed = Vec::new();
+            for line in first..=bottom {
+                let row = &grid[Line(line)];
+                for col in 0..grid.columns() {
+                    let Some(link) = row[Column(col)].hyperlink() else { continue };
+                    let Some(mark) = images::ImageMark::parse(link.uri()) else { continue };
+                    if line + mark.rows as i32 - 1 < top || qobject::image_size(mark.id) == 0 {
+                        continue;
+                    }
+                    let (w, h) = if mark.fit {
+                        (f64::from(mark.columns) * cw, f64::from(mark.rows) * ch)
+                    } else {
+                        (f64::from(mark.width), f64::from(mark.height))
+                    };
+                    placed.push(serde_json::json!({
+                        "id": mark.id,
+                        "x": (pad + col as f64 * cw) / dpr,
+                        "y": (pad + f64::from(line + offset) * ch) / dpr,
+                        "w": w / dpr,
+                        "h": h / dpr,
+                    }));
+                }
+            }
+            serde_json::Value::Array(placed).to_string()
+        };
+        self.as_mut().set_images(QString::from(&json));
+    }
+
     fn update_scroll_state(mut self: Pin<&mut Self>) {
         let Some((history, lines, offset)) = self.terminal.as_ref().map(|t| {
             let term = t.term.lock();
@@ -937,6 +1000,7 @@ impl qobject::TerminalSession {
         self.as_mut().set_history_size(history);
         self.as_mut().set_screen_lines(lines);
         self.as_mut().set_display_offset(offset);
+        self.as_mut().update_images();
     }
 
     fn scroll_to_offset(self: Pin<&mut Self>, offset: i32) {

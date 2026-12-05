@@ -19,6 +19,8 @@
 #include <rhi/qrhi.h>
 #include <rhi/qrhi_platform.h>
 
+#include "images.h"
+
 // Path of the settings file (what QML's Settings and QSettings use), e.g.
 // ~/.config/tenebraetermy/tenebraetermy.conf. User themes live in a folder next to it.
 inline QString configFilePath()
@@ -127,6 +129,8 @@ inline int runApplication()
     QQuickWindow::setDefaultAlphaBuffer(true);
 
     QQmlApplicationEngine engine;
+    // Images shown in terminals (Sixel, kitty graphics): "image://terminal/<id>".
+    engine.addImageProvider(QStringLiteral("terminal"), new TerminalImageProvider);
     engine.load(QUrl(QStringLiteral("qrc:/qt/qml/com/tenebrae/term/qml/main.qml")));
     if (engine.rootObjects().isEmpty())
         return 1;

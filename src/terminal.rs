@@ -134,6 +134,7 @@ impl Terminal {
 
         // The shell's output goes through the shell-integration scanner (OSC 7 and 133).
         let shell = Arc::new(ShellState::default());
+        shell.cell.store(u64::from(cell_width) << 32 | u64::from(cell_height), std::sync::atomic::Ordering::Relaxed);
         let pty = IntegratedPty::new(pty, shell.clone())?;
         let event_loop = EventLoop::new(term.clone(), proxy, pty, pty_options.drain_on_exit, false)?;
         let notifier = Notifier(event_loop.channel());
@@ -202,6 +203,8 @@ impl Terminal {
         }
         self.size = size;
         self.cell = (cell_width, cell_height);
+        // Images are sized in cells of this size.
+        self.shell.cell.store(u64::from(cell_width) << 32 | u64::from(cell_height), std::sync::atomic::Ordering::Relaxed);
         self.term.lock().resize(size);
         let window_size = Self::window_size(size, self.cell);
         if let Some(notifier) = &mut self.notifier {

@@ -26,6 +26,9 @@ use alacritty_terminal::index::{Column, Line};
 use alacritty_terminal::term::Term;
 use alacritty_terminal::term::cell::Flags;
 use alacritty_terminal::tty::{ChildEvent, EventedPty, EventedReadWrite, Pty};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+
+use crate::images::{Graphics, ImageStore};
 use polling::{Event, PollMode, Poller};
 
 /// Address of the hyperlink that marks prompts (never shown or opened).
@@ -35,6 +38,8 @@ const ESC: u8 = 0x1b;
 const BEL: u8 = 0x07;
 /// OSC 7/133 sequences longer than this aren't ours to look at; they're passed through.
 const MAX_OSC: usize = 4096;
+/// Larger images are dropped.
+const MAX_GRAPHIC: usize = 256 * 1024 * 1024;
 
 /// Something the shell reported.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -53,6 +58,16 @@ pub struct ShellState {
     pub directory: Mutex<Option<PathBuf>>,
     /// Events not handled yet (the session takes them on its next update).
     pub events: Mutex<Vec<ShellEvent>>,
+    /// The cell size in device pixels (width << 32 | height), for sizing images in cells.
+    pub cell: AtomicU64,
+    /// Set once an image was shown: the session then looks for image markers.
+    pub images: AtomicBool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Graphic {
+    Sixel,
+    Kitty,
 }
 
 #[derive(Debug)]
@@ -69,6 +84,13 @@ enum State {
     /// Streaming another OSC through, until its end.
     Pass,
     PassEsc,
+    /// After `ESC P`: a DCS's parameters; `q` makes it Sixel.
+    DcsHead { params: Vec<u8>, esc_sent: bool },
+    /// After `ESC _`: `G` makes it a kitty graphics command.
+    ApcHead { esc_sent: bool },
+    /// Collecting an image sequence until ST.
+    Image { kind: Graphic, params: Vec<u8>, data: Vec<u8>, esc_sent: bool },
+    ImageEsc { kind: Graphic, params: Vec<u8>, data: Vec<u8>, esc_sent: bool },
 }
 
 /// Finds and rewrites the shell-integration sequences in the output (see the module docs).
@@ -78,11 +100,52 @@ pub struct Scanner {
     prompt_open: bool,
     prompts: u64,
     hostname: String,
+    /// Images (Sixel, kitty graphics), stored in `images`; without a store they're dropped.
+    graphics: Graphics,
+    images: Option<Box<dyn ImageStore + Send>>,
+    /// Cell size in device pixels.
+    pub cell: (u32, u32),
+    /// Answers for the program (kitty graphics), to write to the PTY.
+    pub replies: Vec<u8>,
+    /// Whether an image was placed.
+    pub placed_image: bool,
 }
 
 impl Scanner {
     pub fn new() -> Self {
-        Self { state: State::Ground, prompt_open: false, prompts: 0, hostname: hostname() }
+        Self {
+            state: State::Ground,
+            prompt_open: false,
+            prompts: 0,
+            hostname: hostname(),
+            graphics: Graphics::default(),
+            images: None,
+            cell: (10, 20),
+            replies: Vec::new(),
+            placed_image: false,
+        }
+    }
+
+    pub fn with_images(images: Box<dyn ImageStore + Send>) -> Self {
+        Self { images: Some(images), ..Self::new() }
+    }
+
+    /// A complete Sixel or kitty sequence. `esc_sent`: its ESC already went to the parser, which
+    /// now gets `\` to make it a harmless ST.
+    fn image(&mut self, kind: Graphic, params: &[u8], data: &[u8], esc_sent: bool, out: &mut Vec<u8>) {
+        if esc_sent {
+            out.push(b'\\');
+        }
+        let Some(store) = self.images.as_mut() else { return };
+        if data.len() >= MAX_GRAPHIC {
+            return;
+        }
+        let before = out.len();
+        match kind {
+            Graphic::Sixel => self.graphics.sixel(params, data, self.cell, store.as_mut(), out),
+            Graphic::Kitty => self.graphics.kitty(data, self.cell, store.as_mut(), out, &mut self.replies),
+        }
+        self.placed_image |= out.len() > before;
     }
 
     /// Process a chunk of output: what to pass to the terminal goes to `out`.
@@ -98,6 +161,14 @@ impl Scanner {
                                 self.state = State::Head { number: Vec::new(), esc_sent: false };
                                 i += 1;
                             },
+                            Some(b'P') => {
+                                self.state = State::DcsHead { params: Vec::new(), esc_sent: false };
+                                i += 1;
+                            },
+                            Some(b'_') => {
+                                self.state = State::ApcHead { esc_sent: false };
+                                i += 1;
+                            },
                             Some(_) => out.push(ESC),
                             None => {
                                 out.push(ESC);
@@ -108,11 +179,57 @@ impl Scanner {
                         out.push(byte);
                     }
                 },
-                State::AfterEsc => {
-                    if byte == b']' {
-                        self.state = State::Head { number: Vec::new(), esc_sent: true };
+                State::AfterEsc => match byte {
+                    b']' => self.state = State::Head { number: Vec::new(), esc_sent: true },
+                    b'P' => self.state = State::DcsHead { params: Vec::new(), esc_sent: true },
+                    b'_' => self.state = State::ApcHead { esc_sent: true },
+                    _ => continue, // reprocess in Ground
+                },
+                State::DcsHead { mut params, esc_sent } => {
+                    if (0x30..=0x3f).contains(&byte) && params.len() < 32 {
+                        params.push(byte);
+                        self.state = State::DcsHead { params, esc_sent };
+                    } else if byte == b'q' {
+                        self.state = State::Image { kind: Graphic::Sixel, params, data: Vec::new(), esc_sent };
                     } else {
-                        continue; // reprocess in Ground
+                        // Another DCS: pass it through.
+                        if !esc_sent {
+                            out.push(ESC);
+                        }
+                        out.push(b'P');
+                        out.extend_from_slice(&params);
+                        self.state = State::Pass;
+                        continue;
+                    }
+                },
+                State::ApcHead { esc_sent } => {
+                    if byte == b'G' {
+                        self.state = State::Image { kind: Graphic::Kitty, params: Vec::new(), data: Vec::new(), esc_sent };
+                    } else {
+                        if !esc_sent {
+                            out.push(ESC);
+                        }
+                        out.push(b'_');
+                        self.state = State::Pass;
+                        continue;
+                    }
+                },
+                State::Image { kind, params, mut data, esc_sent } => {
+                    if byte == ESC {
+                        self.state = State::ImageEsc { kind, params, data, esc_sent };
+                    } else {
+                        if data.len() < MAX_GRAPHIC {
+                            data.push(byte);
+                        }
+                        self.state = State::Image { kind, params, data, esc_sent };
+                    }
+                },
+                State::ImageEsc { kind, params, data, esc_sent } => {
+                    self.image(kind, &params, &data, esc_sent, out);
+                    if byte != b'\\' {
+                        out.push(ESC);
+                        self.state = State::AfterEsc;
+                        continue;
                     }
                 },
                 State::Head { mut number, esc_sent } => {
@@ -321,8 +438,19 @@ impl Read for ScanReader {
             }
             let mut out = Vec::with_capacity(n + 64);
             let mut events = Vec::new();
+            let cell = self.state.cell.load(Ordering::Relaxed);
+            if cell != 0 {
+                self.scanner.cell = ((cell >> 32) as u32, cell as u32);
+            }
             self.scanner.process(&raw[..n], &mut out, &mut events);
             self.report(events);
+            if !self.scanner.replies.is_empty() {
+                use std::io::Write;
+                let _ = self.file.write_all(&std::mem::take(&mut self.scanner.replies));
+            }
+            if std::mem::take(&mut self.scanner.placed_image) {
+                self.state.images.store(true, Ordering::Relaxed);
+            }
             self.pending.extend(out);
             // Everything read may have been held back (an unfinished OSC 7/133): read on.
         }
@@ -349,7 +477,8 @@ pub struct IntegratedPty {
 impl IntegratedPty {
     pub fn new(pty: Pty, state: Arc<ShellState>) -> io::Result<Self> {
         let file = pty.file().try_clone()?;
-        Ok(Self { pty, reader: ScanReader { file, scanner: Scanner::new(), pending: VecDeque::new(), state } })
+        let scanner = Scanner::with_images(Box::new(QtImages));
+        Ok(Self { pty, reader: ScanReader { file, scanner, pending: VecDeque::new(), state } })
     }
 }
 
@@ -388,6 +517,25 @@ impl EventedPty for IntegratedPty {
 impl OnResize for IntegratedPty {
     fn on_resize(&mut self, window_size: WindowSize) {
         self.pty.on_resize(window_size);
+    }
+}
+
+/// The image store shared by all terminals (cpp/images.h).
+struct QtImages;
+
+impl ImageStore for QtImages {
+    fn store(&mut self, id: u32, format: u32, width: u32, height: u32, zlib: bool, data: &[u8]) -> Option<(u32, u32)> {
+        let size = crate::session::qobject::store_image(id, format, width, height, zlib, data);
+        (size != 0).then_some(((size >> 32) as u32, size as u32))
+    }
+
+    fn remove(&mut self, id: u32) {
+        crate::session::qobject::remove_image(id);
+    }
+
+    fn size(&self, id: u32) -> Option<(u32, u32)> {
+        let size = crate::session::qobject::image_size(id);
+        (size != 0).then_some(((size >> 32) as u32, size as u32))
     }
 }
 
@@ -521,5 +669,43 @@ mod tests {
         // The marks aren't text: the prompt line reads as typed.
         let line = term.bounds_to_string(Point::new(Line(2), Column(0)), Point::new(Line(2), Column(29)));
         assert_eq!(line.trim_end(), "$ seq 3");
+    }
+
+    #[test]
+    fn other_dcs_and_apc_pass_through() {
+        // XTGETTCAP-style DCS and a non-kitty APC are untouched, however they're split.
+        let input: &[u8] = b"a\x1bP+q544e\x1b\\b\x1b_Xyz\x1b\\c";
+        assert_eq!(scan(&[input]).0, input);
+        for split in 1..input.len() {
+            assert_eq!(scan(&[&input[..split], &input[split..]]).0, input, "split at {split}");
+        }
+    }
+
+    #[test]
+    fn images_become_markers() {
+        use crate::images::{ImageStore, is_image_mark};
+        struct Store;
+        impl ImageStore for Store {
+            fn store(&mut self, _: u32, _: u32, w: u32, h: u32, _: bool, _: &[u8]) -> Option<(u32, u32)> {
+                Some((w.max(1), h.max(1)))
+            }
+            fn remove(&mut self, _: u32) {}
+            fn size(&self, _: u32) -> Option<(u32, u32)> {
+                None
+            }
+        }
+        let input: &[u8] = b"x\x1bP0;1;0q\"1;1;8;12#1;2;100;0;0!8~-!8~\x1b\\y";
+        for split in [0, 1, 2, 3, 10, input.len() - 2, input.len() - 1] {
+            let mut scanner = Scanner::with_images(Box::new(Store));
+            scanner.cell = (8, 12);
+            let (mut out, mut events) = (Vec::new(), Vec::new());
+            scanner.process(&input[..split], &mut out, &mut events);
+            scanner.process(&input[split..], &mut out, &mut events);
+            let text = String::from_utf8_lossy(&out).into_owned();
+            assert!(text.starts_with('x') && text.ends_with('y'), "split at {split}: {text:?}");
+            let uri = text.split("\x1b]8;").nth(1).and_then(|s| s.split(';').nth(1)).unwrap_or("");
+            assert!(is_image_mark(uri), "split at {split}: {text:?}");
+            assert!(scanner.placed_image);
+        }
     }
 }

@@ -12,6 +12,7 @@ mod boxdraw;
 mod colors;
 mod font;
 mod frame;
+mod images;
 mod input;
 mod links;
 mod profiles;
