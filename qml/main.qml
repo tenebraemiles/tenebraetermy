@@ -1194,56 +1194,64 @@ ApplicationWindow {
                 }
             }
 
-            ScrollBar {
-                id: scrollBar
-
-                // Total scrollable lines: history above the screen plus the screen itself.
-                readonly property int totalLines: view.session.historySize + view.session.screenLines
-
+            // The scroll bar on an opaque backdrop: the window is transparent (for the terminal's
+            // background opacity), and the style leaves parts of the bar unpainted.
+            Rectangle {
                 Layout.fillHeight: true
-                orientation: Qt.Vertical
-                policy: ScrollBar.AlwaysOn
-                minimumSize: 0.04
+                implicitWidth: scrollBar.implicitWidth
+                color: scrollBar.palette.window
 
-                // `position` and `size` are set imperatively rather than bound: styles (e.g.
-                // KDE's arrow buttons and page clicks) assign `position` from JavaScript, which
-                // would silently break a binding, and a size change can clamp `position`.
-                // Any position change not made by syncFromSession() is user input.
-                property bool syncing: false
+                ScrollBar {
+                    id: scrollBar
 
-                function syncFromSession() {
-                    syncing = true;
-                    size = totalLines > 0 ? view.session.screenLines / totalLines : 1;
-                    stepSize = totalLines > 0 ? 1 / totalLines : 0;
-                    position = totalLines > 0
-                               ? (view.session.historySize - view.session.displayOffset) / totalLines : 0;
-                    syncing = false;
-                }
+                    // Total scrollable lines: history above the screen plus the screen itself.
+                    readonly property int totalLines: view.session.historySize + view.session.screenLines
 
-                // Handle drag, track clicks, arrow buttons, middle-click jumps...
-                onPositionChanged: {
-                    if (syncing)
-                        return;
-                    view.session.scrollToOffset(view.session.historySize - Math.round(position * totalLines));
-                }
+                    anchors.fill: parent
+                    orientation: Qt.Vertical
+                    policy: ScrollBar.AlwaysOn
+                    minimumSize: 0.04
 
-                Component.onCompleted: syncFromSession()
+                    // `position` and `size` are set imperatively rather than bound: styles (e.g.
+                    // KDE's arrow buttons and page clicks) assign `position` from JavaScript, which
+                    // would silently break a binding, and a size change can clamp `position`.
+                    // Any position change not made by syncFromSession() is user input.
+                    property bool syncing: false
 
-                Connections {
-                    target: view.session
-                    function onHistorySizeChanged() { scrollBar.syncFromSession() }
-                    function onScreenLinesChanged() { scrollBar.syncFromSession() }
-                    function onDisplayOffsetChanged() { scrollBar.syncFromSession() }
-                }
+                    function syncFromSession() {
+                        syncing = true;
+                        size = totalLines > 0 ? view.session.screenLines / totalLines : 1;
+                        stepSize = totalLines > 0 ? 1 / totalLines : 0;
+                        position = totalLines > 0
+                                   ? (view.session.historySize - view.session.displayOffset) / totalLines : 0;
+                        syncing = false;
+                    }
 
-                // The wheel over the bar scrolls like over the terminal (3 lines per notch).
-                WheelHandler {
-                    acceptedDevices: PointerDevice.Mouse | PointerDevice.TouchPad
-                    onWheel: event => {
-                        const lines = event.pixelDelta.y !== 0
-                                      ? Math.round(event.pixelDelta.y / 8)
-                                      : Math.round(event.angleDelta.y / 40);
-                        view.session.scrollToOffset(view.session.displayOffset + lines);
+                    // Handle drag, track clicks, arrow buttons, middle-click jumps...
+                    onPositionChanged: {
+                        if (syncing)
+                            return;
+                        view.session.scrollToOffset(view.session.historySize - Math.round(position * totalLines));
+                    }
+
+                    Component.onCompleted: syncFromSession()
+
+                    Connections {
+                        target: view.session
+                        function onHistorySizeChanged() { scrollBar.syncFromSession() }
+                        function onScreenLinesChanged() { scrollBar.syncFromSession() }
+                        function onDisplayOffsetChanged() { scrollBar.syncFromSession() }
+                    }
+
+                    // The wheel over the bar scrolls like over the terminal (3 lines per notch).
+                    WheelHandler {
+                        acceptedDevices: PointerDevice.Mouse | PointerDevice.TouchPad
+                        onWheel: event => {
+                            const lines = event.pixelDelta.y !== 0
+                                          ? Math.round(event.pixelDelta.y / 8)
+                                          : Math.round(event.angleDelta.y / 40);
+                            view.session.scrollToOffset(view.session.displayOffset + lines);
+                        }
                     }
                 }
             }
