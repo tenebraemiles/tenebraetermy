@@ -18,6 +18,9 @@ GPU-accelerated Linux terminal emulator with a Qt interface and tabs.
 Runs your login shell (`$SHELL`). Truecolor, bold/italic, underline/strikeout, wide CJK, color emoji,
 combining characters, pixel-perfect box drawing, mouse reporting, bracketed paste, input methods.
 
+![Tenebraetermy with three tabs titled by program and folder, showing ls, git log, a build and the
+color palette in the default Tenebrae theme](docs/screenshots/main.png)
+
 ## Requirements
 
 Qt ≥ 6.7 with Qt Quick, Qt Quick Controls and Qt Shader Tools (`qsb`). On Arch:
@@ -56,6 +59,11 @@ Each tab can hold several terminals: split the focused pane **left / right** (Ct
 keys** move the focus to the pane in that direction, and **Ctrl+Shift+X** closes the focused pane
 (its neighbor takes the space; closing the last pane closes the tab). A pane also closes when its
 shell exits. New panes start in the focused pane's folder, like new tabs.
+
+![A tab split into three panes: vim on the left, git log and a shell on the
+right](docs/screenshots/split-panes.png)
+
+## Settings
 
 **Settings** (right-click menu) opens its own window. Like Konsole, GNOME Terminal and Windows
 Terminal, the sidebar splits it into settings for the **Application** and for what happens
@@ -106,13 +114,17 @@ Terminal, Alacritty, Kitty, WezTerm, Windows Terminal, iTerm2, foot, Ghostty):
 - **Command** — command to run instead of the login shell; starting folder (where Tenebraetermy
   was started, home, or a chosen folder)
 - **Bell** — system bell sound (your desktop's bell), a line flashing around the terminal, both,
-  or nothing; mark the tab and ask
-  for attention when a bell rings in the background
+  or nothing; mark the tab and ask for attention when a bell rings in the background
 
-Settings apply to all tabs and are saved in `~/.config/tenebraetermy/tenebraetermy.conf`. The
+Settings apply to all tabs and are saved in `~/.config/tenebraetermy/tenebraetermy.conf`.
 **Apply** saves and uses the changes while keeping Settings open; **OK** does the same and closes
-it. Both are enabled once something was changed (otherwise close with Cancel or Esc). The **Defaults** button resets every setting (press OK
-or Apply to use them, Cancel to keep your settings).
+it. Both are enabled once something was changed (otherwise close with Cancel or Esc). The
+**Defaults** button resets every setting (press OK or Apply to use them, Cancel to keep your
+settings).
+
+| Text | Colors | Tabs & Panes |
+| --- | --- | --- |
+| [![Settings, Text page: live preview, font, size and spacing](docs/screenshots/settings-text.png)](docs/screenshots/settings-text.png) | [![Settings, Colors page: built-in themes and background opacity](docs/screenshots/settings-colors.png)](docs/screenshots/settings-colors.png) | [![Settings, Tabs & Panes page: tab bar and tab title format](docs/screenshots/settings-tabs.png)](docs/screenshots/settings-tabs.png) |
 
 ## Search
 
@@ -121,6 +133,9 @@ below the terminal. The pattern is a regular expression, searched across the who
 it ignores case unless it contains an uppercase letter. All matches are highlighted and the current
 one stands out. **Up / Down** (or **Shift+Enter / Enter**, or the arrow buttons) move to the
 previous / next match, wrapping around; **Esc** closes the search.
+
+![A server log with every ERROR and WARN highlighted by the regex search
+"ERROR|WARN"](docs/screenshots/search.png)
 
 ## Layout
 
