@@ -115,6 +115,17 @@ pub mod qobject {
         #[qinvokable]
         fn paste(self: Pin<&mut TerminalSession>);
 
+        /// Paste this text (as with the clipboard: bracketed paste, multi-line warning).
+        #[qinvokable]
+        #[cxx_name = "pasteText"]
+        fn paste_text_checked(self: Pin<&mut TerminalSession>, text: &QString);
+
+        /// File paths (or other words) quoted for the shell where needed and joined with
+        /// spaces, with a trailing space: for pasting dropped files.
+        #[qinvokable]
+        #[cxx_name = "quoteForShell"]
+        fn quote_for_shell(self: &TerminalSession, words: &QStringList) -> QString;
+
         /// Scroll so the view is `offset` lines up from the bottom (clamped to the history).
         #[qinvokable]
         #[cxx_name = "scrollToOffset"]
@@ -879,6 +890,15 @@ impl qobject::TerminalSession {
     fn paste(self: Pin<&mut Self>) {
         let text = qobject::clipboard_text(false).to_string();
         self.paste_checked(text);
+    }
+
+    fn paste_text_checked(self: Pin<&mut Self>, text: &QString) {
+        self.paste_checked(text.to_string());
+    }
+
+    fn quote_for_shell(&self, words: &QStringList) -> QString {
+        let quoted: Vec<String> = words.iter().map(|w| input::shell_quote(&w.to_string())).collect();
+        QString::from(&(quoted.join(" ") + " "))
     }
 
     /// Paste, first asking for confirmation if the text has several lines and the setting is on.

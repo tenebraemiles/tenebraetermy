@@ -219,6 +219,17 @@ pub fn encode_mouse(
     }
 }
 
+/// Quote a path (or any word) for a POSIX shell, only when needed: `my file` → `'my file'`,
+/// `it's` → `'it'\''s'`. Plain names stay as they are.
+pub fn shell_quote(word: &str) -> String {
+    let plain = |c: char| c.is_alphanumeric() || "_-./:@%+=,~".contains(c);
+    if !word.is_empty() && word.chars().all(plain) {
+        word.to_owned()
+    } else {
+        format!("'{}'", word.replace('\'', "'\\''"))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -242,5 +253,15 @@ mod tests {
             encode_key(qt::KEY_UP, Mods(0), "", TermMode::APP_CURSOR),
             Some(b"\x1bOA".to_vec())
         );
+    }
+
+    #[test]
+    fn shell_quoting() {
+        assert_eq!(shell_quote("/home/user/notes.txt"), "/home/user/notes.txt");
+        assert_eq!(shell_quote("/tmp/My Photos/a b.png"), "'/tmp/My Photos/a b.png'");
+        assert_eq!(shell_quote("it's"), "'it'\\''s'");
+        assert_eq!(shell_quote("$(rm -rf ~)"), "'$(rm -rf ~)'");
+        assert_eq!(shell_quote("Ünïcode.txt"), "Ünïcode.txt");
+        assert_eq!(shell_quote(""), "''");
     }
 }

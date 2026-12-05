@@ -1082,6 +1082,25 @@ ApplicationWindow {
             bellFlash.restart();
         }
 
+        // Something dropped on the terminal: files and links become their paths/addresses, quoted
+        // for the shell where needed; text is pasted as it is.
+        function pasteDropped(urls, text) {
+            let paste = "";
+            if (urls && urls.length > 0) {
+                const words = urls.map(url => {
+                    const address = url.toString();
+                    return address.startsWith("file://") ? window.urlToPath(address) : address;
+                });
+                paste = view.session.quoteForShell(words);
+            } else if (text) {
+                paste = text;
+            }
+            if (paste !== "") {
+                view.session.pasteText(paste);
+                view.forceActiveFocus();
+            }
+        }
+
         property bool searchOpen: false
         // Result of the last search call: 1 found, 0 no match, -1 invalid, -2 empty.
         property int searchStatus: -2
@@ -1166,6 +1185,25 @@ ApplicationWindow {
                     color: "black"
                     opacity: 0.18
                     visible: pane.tabPage.paneCount > 1 && pane.tabPage.activePane !== pane
+                }
+
+                // Drag and drop: files, links and text from other applications.
+                DropArea {
+                    id: dropArea
+                    anchors.fill: parent
+                    onEntered: drag => drag.accept(Qt.CopyAction)
+                    onDropped: drop => {
+                        pane.pasteDropped(drop.hasUrls ? drop.urls : [], drop.hasText ? drop.text : "");
+                        drop.accept(Qt.CopyAction);
+                    }
+                }
+                // While something is dragged over the terminal.
+                Rectangle {
+                    anchors.fill: parent
+                    color: "transparent"
+                    border.width: 2
+                    border.color: view.palette.highlight
+                    visible: dropArea.containsDrag
                 }
 
                 // Visual bell: a line around the terminal (the desktop's highlight color) that

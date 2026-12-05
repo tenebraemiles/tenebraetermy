@@ -63,6 +63,10 @@ application (the pointer becomes a hand while Ctrl is held); right-clicking one 
 and **Copy Link Address** to the menu. Punctuation and brackets around a link aren't part of it,
 and only common link types are opened (others can still be copied).
 
+**Drag and drop** files from a file manager (or links from a browser) onto a terminal to paste
+their paths, quoted for the shell where needed (`'/tmp/My Photos/beach day.png' notes.txt`); text
+dropped from other applications is pasted as it is. Nothing runs until you press Enter.
+
 ## Split panes
 
 Each tab can hold several terminals: split the focused pane **left / right** (Ctrl+Shift+E) or
