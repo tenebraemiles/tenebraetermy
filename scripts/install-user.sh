@@ -8,6 +8,7 @@
 #   ~/.local/bin/tenebraetermy
 #   ~/.local/share/icons/hicolor/{scalable,16x16,22x22,24x24,32x32,48x48,64x64,128x128,256x256}/apps/tenebraetermy.*
 #   ~/.local/share/applications/tenebraetermy.desktop
+#   ~/.local/share/tenebraetermy/shell-integration/tenebraetermy.{bash,zsh,fish}
 set -eu
 
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
@@ -15,6 +16,7 @@ PREFIX=${PREFIX:-"$HOME/.local"}
 BIN_DIR="$PREFIX/bin"
 ICON_DIR="$PREFIX/share/icons/hicolor"
 APP_DIR="$PREFIX/share/applications"
+DATA_DIR="$PREFIX/share/tenebraetermy"
 NAME=tenebraetermy
 PNG_SIZES="16 22 24 32 48 64 128 256"
 
@@ -26,6 +28,7 @@ refresh_caches() {
 
 if [ "${1:-}" = "--uninstall" ]; then
     rm -f "$BIN_DIR/$NAME" "$APP_DIR/$NAME.desktop" "$ICON_DIR/scalable/apps/$NAME.svg"
+    rm -rf "$DATA_DIR"
     for size in $PNG_SIZES; do
         rm -f "$ICON_DIR/${size}x${size}/apps/$NAME.png"
     done
@@ -55,6 +58,11 @@ fi
 mkdir -p "$APP_DIR"
 sed "s|^Exec=.*|Exec=$BIN_DIR/$NAME|" "$ROOT/assets/$NAME.desktop" > "$APP_DIR/$NAME.desktop"
 chmod 644 "$APP_DIR/$NAME.desktop"
+
+# Shell integration scripts (see the README): source the one for your shell from its rc file.
+for shell in bash zsh fish; do
+    install -Dm644 "$ROOT/shell-integration/$NAME.$shell" "$DATA_DIR/shell-integration/$NAME.$shell"
+done
 
 refresh_caches
 echo "Installed $NAME into $PREFIX"

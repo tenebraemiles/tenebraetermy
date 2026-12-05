@@ -16,6 +16,7 @@ use alacritty_terminal::tty;
 use alacritty_terminal::vte::ansi::{CursorStyle, Processor};
 
 use crate::session::EventProxy;
+use crate::shell_integration::{IntegratedPty, ShellState};
 
 /// Scrollback limit used for "unlimited" history. History storage grows lazily, so this costs
 /// nothing up front; it's below `usize::MAX` because alacritty_terminal adds the screen height to
@@ -93,6 +94,8 @@ pub struct Terminal {
     /// The shell's process id, and the PTY (to ask which process is in the foreground).
     shell_pid: u32,
     pty: Option<File>,
+    /// What the shell reported through shell integration (folder, finished commands).
+    pub shell: Arc<ShellState>,
 }
 
 impl Terminal {
@@ -122,12 +125,16 @@ impl Terminal {
             shell,
             working_directory,
             drain_on_exit: true,
-            env: Default::default(),
+            // Lets programs and shell-integration scripts know which terminal they run in.
+            env: [("TERM_PROGRAM".to_owned(), "tenebraetermy".to_owned())].into_iter().collect(),
         };
         let pty = tty::new(&pty_options, Self::window_size(size, (cell_width, cell_height)), 0)?;
         let shell_pid = pty.child().id();
         let pty_file = pty.file().try_clone().ok();
 
+        // The shell's output goes through the shell-integration scanner (OSC 7 and 133).
+        let shell = Arc::new(ShellState::default());
+        let pty = IntegratedPty::new(pty, shell.clone())?;
         let event_loop = EventLoop::new(term.clone(), proxy, pty, pty_options.drain_on_exit, false)?;
         let notifier = Notifier(event_loop.channel());
         event_loop.spawn();
@@ -140,6 +147,7 @@ impl Terminal {
             options,
             shell_pid,
             pty: pty_file,
+            shell,
         })
     }
 
@@ -164,6 +172,7 @@ impl Terminal {
             options,
             shell_pid: 0,
             pty: None,
+            shell: Arc::default(),
         }
     }
 
@@ -236,7 +245,10 @@ impl Terminal {
         if self.shell_pid == 0 {
             return None;
         }
-        std::fs::read_link(format!("/proc/{}/cwd", self.shell_pid)).ok()
+        // The folder the shell reported (OSC 7) if it did, as it's the shell's own idea of it
+        // (symbolic links kept); otherwise the shell process's folder.
+        let reported = self.shell.directory.lock().unwrap().clone().filter(|dir| dir.is_dir());
+        reported.or_else(|| std::fs::read_link(format!("/proc/{}/cwd", self.shell_pid)).ok())
     }
 
     pub fn shutdown(&self) {

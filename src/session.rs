@@ -23,6 +23,7 @@ use crate::font::{self, DEFAULT_FONT_SIZE};
 use crate::frame::{FrameBuilder, FrameOptions};
 use crate::input::{self, Mods, MouseAction, qt};
 use crate::links::{self, Link};
+use crate::shell_integration::{self, ShellEvent};
 use crate::shortcuts::{Action, Shortcuts};
 use crate::terminal::{DEFAULT_WORD_SEPARATORS, Startup, TermOptions, TermSize, Terminal, UNLIMITED_HISTORY};
 
@@ -109,11 +110,34 @@ pub mod qobject {
         #[cxx_name = "pasteConfirmationRequested"]
         fn paste_confirmation_requested(self: Pin<&mut TerminalSession>, lines: i32);
 
+        /// A command finished (shell integration, OSC 133 D), with its exit status, or -1 if the
+        /// shell didn't give one.
+        #[qsignal]
+        #[cxx_name = "commandFinished"]
+        fn command_finished(self: Pin<&mut TerminalSession>, exit_status: i32);
+
         #[qinvokable]
         fn copy(self: Pin<&mut TerminalSession>);
 
         #[qinvokable]
         fn paste(self: Pin<&mut TerminalSession>);
+
+        /// Select the output of the last command and copy it (shell integration). Returns false
+        /// if there is none (or the shell doesn't mark its prompts).
+        #[qinvokable]
+        #[cxx_name = "copyLastOutput"]
+        fn copy_last_output(self: Pin<&mut TerminalSession>) -> bool;
+
+        /// Scroll the previous (or next) prompt to the top of the view (shell integration).
+        #[qinvokable]
+        #[cxx_name = "jumpToPrompt"]
+        fn jump_to_prompt(self: Pin<&mut TerminalSession>, up: bool);
+
+        /// Whether the shell marks its prompts (shell integration), so prompt jumps and "copy last
+        /// output" work.
+        #[qinvokable]
+        #[cxx_name = "hasPromptMarks"]
+        fn has_prompt_marks(self: &TerminalSession) -> bool;
 
         /// Forget the lines scrolled out of view (the screen stays).
         #[qinvokable]
@@ -750,6 +774,19 @@ impl qobject::TerminalSession {
         match event {
             Event::Wakeup => {
                 self.wakeup_pending.store(false, Ordering::Release);
+                // Commands the shell reported as finished (shell integration).
+                let finished: Vec<i32> = self.terminal.as_ref().map_or_else(Vec::new, |t| {
+                    std::mem::take(&mut *t.shell.events.lock().unwrap())
+                        .into_iter()
+                        .filter_map(|event| match event {
+                            ShellEvent::CommandFinished(status) => Some(status.unwrap_or(-1)),
+                            ShellEvent::Directory(_) => None,
+                        })
+                        .collect()
+                });
+                for status in finished {
+                    self.as_mut().command_finished(status);
+                }
                 if self.scroll_on_output {
                     self.scroll(Scroll::Bottom);
                 }
@@ -930,6 +967,49 @@ impl qobject::TerminalSession {
             Ok(()) => QString::default(),
             Err(e) => QString::from(&e.to_string()),
         }
+    }
+
+    /// Scroll so the previous (or next) prompt is at the top of the view.
+    fn jump_to_prompt(mut self: Pin<&mut Self>, up: bool) {
+        if let Some(terminal) = &self.terminal {
+            let mut term = terminal.term.lock();
+            let prompts = shell_integration::prompt_lines(&*term);
+            let offset = term.grid().display_offset() as i32;
+            let top = Line(-offset);
+            let target = if up {
+                prompts.iter().rev().find(|(start, _)| *start < top)
+            } else {
+                prompts.iter().find(|(start, _)| *start > top)
+            };
+            if let Some((start, _)) = target {
+                let wanted = (-start.0).clamp(0, term.grid().history_size() as i32);
+                term.scroll_display(Scroll::Delta(wanted - offset));
+            }
+        }
+        self.as_mut().update_scroll_state();
+        self.redraw_requested();
+    }
+
+    fn copy_last_output(self: Pin<&mut Self>) -> bool {
+        let text = self.terminal.as_ref().and_then(|terminal| {
+            let mut term = terminal.term.lock();
+            let (start, end) = shell_integration::last_output_lines(&*term)?;
+            let last_column = term.last_column();
+            let mut selection = Selection::new(SelectionType::Lines, Point::new(start, Column(0)), Side::Left);
+            selection.update(Point::new(end, last_column), Side::Right);
+            term.selection = Some(selection);
+            term.selection_to_string().filter(|t| !t.trim().is_empty())
+        });
+        self.redraw_requested();
+        let Some(text) = text else { return false };
+        let text = QString::from(text.trim_end_matches('\n'));
+        qobject::set_clipboard_text(&text, false);
+        qobject::set_clipboard_text(&text, true);
+        true
+    }
+
+    fn has_prompt_marks(&self) -> bool {
+        self.terminal.as_ref().is_some_and(|t| !shell_integration::prompt_lines(&*t.term.lock()).is_empty())
     }
 
     fn paste_text_checked(self: Pin<&mut Self>, text: &QString) {
@@ -1391,6 +1471,11 @@ impl qobject::TerminalSession {
             Action::ScrollPageDown => return self.as_mut().scroll_and_redraw(Scroll::PageDown),
             Action::ScrollTop => return self.as_mut().scroll_and_redraw(Scroll::Top),
             Action::ScrollBottom => return self.as_mut().scroll_and_redraw(Scroll::Bottom),
+            Action::PreviousPrompt => self.as_mut().jump_to_prompt(true),
+            Action::NextPrompt => self.as_mut().jump_to_prompt(false),
+            Action::CopyLastOutput => {
+                self.as_mut().copy_last_output();
+            },
         }
         KeyAction::Handled
     }

@@ -47,7 +47,8 @@ pub fn link_at<T>(term: &Term<T>, regex: &mut RegexSearch, point: Point) -> Opti
 
 /// An OSC 8 hyperlink: the run of cells (also across wrapped lines) with the same link.
 fn hyperlink_at<T>(term: &Term<T>, point: Point) -> Option<Link> {
-    let link = term.grid()[point].hyperlink()?;
+    // Prompt marks from shell integration aren't links.
+    let link = term.grid()[point].hyperlink().filter(|l| !crate::shell_integration::is_prompt_mark(l.uri()))?;
     let same = |p: Point| term.grid()[p].hyperlink().as_ref() == Some(&link);
     let mut start = point;
     loop {

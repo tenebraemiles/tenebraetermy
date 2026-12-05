@@ -16,6 +16,7 @@ mod input;
 mod links;
 mod profiles;
 mod session;
+mod shell_integration;
 mod shortcuts;
 mod terminal;
 mod themes;

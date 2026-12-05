@@ -28,6 +28,9 @@ pub enum Action {
     ScrollPageDown,
     ScrollTop,
     ScrollBottom,
+    PreviousPrompt,
+    NextPrompt,
+    CopyLastOutput,
     SplitLeftRight,
     SplitTopBottom,
     ClosePane,
@@ -39,7 +42,7 @@ pub enum Action {
 }
 
 impl Action {
-    pub const ALL: [Action; 27] = [
+    pub const ALL: [Action; 30] = [
         Action::NewTab,
         Action::CloseTab,
         Action::NextTab,
@@ -59,6 +62,9 @@ impl Action {
         Action::ScrollPageDown,
         Action::ScrollTop,
         Action::ScrollBottom,
+        Action::PreviousPrompt,
+        Action::NextPrompt,
+        Action::CopyLastOutput,
         Action::SplitLeftRight,
         Action::SplitTopBottom,
         Action::ClosePane,
@@ -90,6 +96,9 @@ impl Action {
             Action::ScrollPageDown => "scroll-page-down",
             Action::ScrollTop => "scroll-top",
             Action::ScrollBottom => "scroll-bottom",
+            Action::PreviousPrompt => "previous-prompt",
+            Action::NextPrompt => "next-prompt",
+            Action::CopyLastOutput => "copy-last-output",
             Action::SplitLeftRight => "split-left-right",
             Action::SplitTopBottom => "split-top-bottom",
             Action::ClosePane => "close-pane",
@@ -130,6 +139,11 @@ impl Action {
             Action::ScrollPageDown => &["Shift+PgDown"],
             Action::ScrollTop => &["Shift+Home"],
             Action::ScrollBottom => &["Shift+End"],
+            // Shell integration (OSC 133 prompt marks).
+            Action::PreviousPrompt => &["Ctrl+Shift+Up"],
+            Action::NextPrompt => &["Ctrl+Shift+Down"],
+            // As in kitty.
+            Action::CopyLastOutput => &["Ctrl+Shift+G"],
             // Split and pane navigation keys as in Terminator.
             Action::SplitLeftRight => &["Ctrl+Shift+E"],
             Action::SplitTopBottom => &["Ctrl+Shift+O"],

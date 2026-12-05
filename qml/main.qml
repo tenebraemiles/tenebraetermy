@@ -115,6 +115,9 @@ ApplicationWindow {
         { id: "scroll-page-down", name: "Scroll down one page" },
         { id: "scroll-top", name: "Scroll to top" },
         { id: "scroll-bottom", name: "Scroll to bottom" },
+        { id: "previous-prompt", name: "Jump to previous prompt (shell integration)" },
+        { id: "next-prompt", name: "Jump to next prompt (shell integration)" },
+        { id: "copy-last-output", name: "Copy last command output (shell integration)" },
         { id: "split-left-right", name: "Split pane left / right" },
         { id: "split-top-bottom", name: "Split pane top / bottom" },
         { id: "close-pane", name: "Close pane" },
@@ -1938,11 +1941,14 @@ ApplicationWindow {
         property bool hasSelection: false
         // The link under the pointer when the menu opened ("" if none).
         property string link: ""
+        // Whether the shell marks its prompts (shell integration).
+        property bool promptMarks: false
 
         function openFor(pane, position) {
             target = pane;
             hasSelection = pane.view.session.hasSelection();
             link = pane.view.session.linkAt(position.x, position.y);
+            promptMarks = pane.view.session.hasPromptMarks();
             popup(pane.view, position.x, position.y);
         }
 
@@ -2032,6 +2038,13 @@ ApplicationWindow {
             enabled: contextMenu.visible
             // Open after the menu has closed, so its focus handling doesn't take focus back.
             onTriggered: Qt.callLater(contextMenu.target.openSearch)
+        }
+        Action {
+            text: "Copy Last Command &Output"
+            icon.name: "edit-copy"
+            shortcut: window.shortcutFor("copy-last-output")
+            enabled: contextMenu.visible && contextMenu.promptMarks
+            onTriggered: contextMenu.target.view.session.copyLastOutput()
         }
         Action {
             text: "Clear Scroll&back"

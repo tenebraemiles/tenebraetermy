@@ -1152,6 +1152,7 @@ dependencies = [
  "env_logger",
  "libc",
  "log",
+ "polling",
  "serde",
  "serde_json",
 ]

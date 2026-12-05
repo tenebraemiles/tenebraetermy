@@ -182,6 +182,35 @@ menu listing the profiles Big Text, Default and Light](docs/screenshots/profiles
 ![Settings, Profiles page: the list of profiles with their font, size, theme and command, the
 buttons New, Copy, Delete and Set as Default, and the profile's name](docs/screenshots/settings-profiles.png)
 
+## Shell integration
+
+With shell integration, the shell tells the terminal where each prompt and each command's output
+starts (OSC 133) and which folder it's in (OSC 7). That enables:
+
+- **Ctrl+Shift+Up / Down** — jump to the previous / next prompt in the scrollback
+- **Ctrl+Shift+G** (or **Copy Last Command Output** in the menu) — select and copy the output of
+  the last command
+- new tabs and panes open in the shell's folder exactly as the shell sees it (symbolic links
+  included), and the terminal learns when each command finishes and with which exit status
+
+To set it up, add one line to your shell's startup file (`scripts/install-user.sh` installs the
+scripts into `~/.local/share/tenebraetermy/shell-integration/`; you can also use the
+`shell-integration/` folder of this repository):
+
+```sh
+# bash: end of ~/.bashrc
+[ "$TERM_PROGRAM" = tenebraetermy ] && . ~/.local/share/tenebraetermy/shell-integration/tenebraetermy.bash
+# zsh: end of ~/.zshrc
+[[ $TERM_PROGRAM == tenebraetermy ]] && source ~/.local/share/tenebraetermy/shell-integration/tenebraetermy.zsh
+# fish: ~/.config/fish/config.fish
+test "$TERM_PROGRAM" = tenebraetermy; and source ~/.local/share/tenebraetermy/shell-integration/tenebraetermy.fish
+```
+
+The terminal sets `TERM_PROGRAM=tenebraetermy`, so the scripts do nothing in other terminals. They
+work with prompt themes that rewrite the prompt (Starship, oh-my-zsh, …), and the bash script
+keeps a `DEBUG` trap you already have (e.g. bash-preexec). Shells that already send these
+sequences (fish 4, or a remote shell set up for another terminal) work without a script.
+
 ## Search
 
 **Ctrl+Shift+F** (or the toolbar's search button, or **Find…** in the menu) opens a search bar
@@ -229,6 +258,8 @@ Defaults below; the application shortcuts can be changed in **Settings → Keybo
 | Arrows / mouse wheel on tabs   | Scroll the tabs (when they don't all fit) |
 | Ctrl+Shift+F                   | Find (regex search bar)         |
 | Ctrl+Shift+K                   | Clear scrollback                |
+| Ctrl+Shift+Up / Down           | Previous / next prompt (shell integration) |
+| Ctrl+Shift+G                   | Copy last command output (shell integration) |
 | Ctrl+Shift+S                   | Save output as…                 |
 | Ctrl+Shift+C / Ctrl+Shift+V    | Copy / paste clipboard          |
 | Shift+Insert                   | Paste clipboard                 |
