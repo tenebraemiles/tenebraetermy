@@ -1714,7 +1714,7 @@ ApplicationWindow {
         // Esc cancels (while recording a shortcut, the shortcut button takes Esc instead).
         Shortcut {
             sequence: "Escape"
-            enabled: settingsDialog.recordingId === ""
+            enabled: settingsDialog.recordingId === "" && !resetConfirm.visible
             onActivated: settingsDialog.reject()
         }
 
@@ -2433,20 +2433,72 @@ ApplicationWindow {
                       + "” were reset to their defaults. Press OK or Apply to use them, or Cancel to "
                       + "keep your current settings."
             }
-            DialogButtonBox {
+            // Defaults at the far left, away from OK/Apply/Cancel (as in KDE's settings windows),
+            // and it asks first.
+            RowLayout {
                 Layout.fillWidth: true
                 Layout.margins: 6
-                standardButtons: DialogButtonBox.Ok | DialogButtonBox.Apply | DialogButtonBox.Cancel
-                                 | DialogButtonBox.RestoreDefaults
-                onAccepted: settingsDialog.accept()
-                onApplied: settingsDialog.applyAndStay()
-                // OK and Apply only when something was changed (Cancel closes otherwise).
-                Component.onCompleted: {
-                    for (const button of [DialogButtonBox.Ok, DialogButtonBox.Apply])
-                        standardButton(button).enabled = Qt.binding(() => settingsDialog.changed);
+                spacing: 0
+
+                Button {
+                    Layout.leftMargin: 6
+                    text: "Defaults…"
+                    icon.name: "document-revert"
+                    onClicked: resetConfirm.open()
+                    ToolTip.visible: hovered
+                    ToolTip.delay: 600
+                    ToolTip.text: "Reset the application settings and this profile to their defaults"
                 }
-                onRejected: settingsDialog.reject()
-                onReset: settingsDialog.loadDefaults()
+
+                Item { Layout.fillWidth: true }
+
+                DialogButtonBox {
+                    standardButtons: DialogButtonBox.Ok | DialogButtonBox.Apply | DialogButtonBox.Cancel
+                    onAccepted: settingsDialog.accept()
+                    onApplied: settingsDialog.applyAndStay()
+                    // OK and Apply only when something was changed (Cancel closes otherwise).
+                    Component.onCompleted: {
+                        for (const button of [DialogButtonBox.Ok, DialogButtonBox.Apply])
+                            standardButton(button).enabled = Qt.binding(() => settingsDialog.changed);
+                    }
+                    onRejected: settingsDialog.reject()
+                }
+            }
+        }
+
+        // "Defaults…" asks first. Nothing is saved until OK or Apply either way.
+        Dialog {
+            id: resetConfirm
+            title: "Restore Defaults?"
+            anchors.centerIn: parent
+            width: Math.min(460, settingsDialog.width - 40)
+            modal: true
+
+            onAccepted: settingsDialog.loadDefaults()
+            onOpened: keepButton.forceActiveFocus()
+
+            Label {
+                width: parent.width
+                wrapMode: Text.WordWrap
+                text: "This resets all application settings (Startup, Interaction, Tabs & Panes and "
+                      + "Keyboard Shortcuts) and the profile “" + settingsDialog.editProfileName
+                      + "” to their defaults. Your other profiles and your themes are kept.\n\n"
+                      + "Nothing is saved until you press OK or Apply; Cancel in Settings still "
+                      + "keeps your current settings."
+            }
+
+            footer: DialogButtonBox {
+                Button {
+                    text: "Restore Defaults"
+                    icon.name: "document-revert"
+                    DialogButtonBox.buttonRole: DialogButtonBox.AcceptRole
+                }
+                Button {
+                    id: keepButton
+                    text: "Cancel"
+                    icon.name: "dialog-cancel"
+                    DialogButtonBox.buttonRole: DialogButtonBox.RejectRole
+                }
             }
         }
 

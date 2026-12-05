@@ -121,9 +121,10 @@ Application settings apply to all tabs and are saved in
 `~/.config/tenebraetermy/tenebraetermy.conf`; profiles are saved one per file in
 `~/.config/tenebraetermy/profiles/`.
 **Apply** saves and uses the changes while keeping Settings open; **OK** does the same and closes
-it. Both are enabled once something was changed (otherwise close with Cancel or Esc). The
-**Defaults** button resets the application settings and the profile being edited (press OK or
-Apply to use them, Cancel to keep your settings).
+it. Both are enabled once something was changed (otherwise close with Cancel or Esc).
+**Defaults…** (bottom left, away from OK) asks for confirmation, then resets the application
+settings and the profile being edited; your other profiles and themes are kept (press OK or Apply
+to use the defaults, Cancel to keep your settings).
 
 | Text | Colors | Tabs & Panes |
 | --- | --- | --- |
