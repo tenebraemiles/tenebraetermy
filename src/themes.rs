@@ -92,6 +92,13 @@ fn default_colors() -> ThemeColors {
     ThemeColors::from(colors::theme(colors::DEFAULT_THEME))
 }
 
+/// Write one theme to a file in the readable format of the themes folder (for sharing).
+pub fn export(path: &Path, name: &str, colors: &[String]) -> io::Result<()> {
+    let parsed: Vec<Option<u32>> = colors.iter().map(|c| colors::parse_hex(c)).collect();
+    let file = ThemeFile::from_colors(name.trim(), &ThemeColors::from_list(&parsed, &default_colors()));
+    fs::write(path, serde_json::to_string_pretty(&file).map_err(io::Error::other)? + "\n")
+}
+
 /// The themes folder for a configuration file path.
 pub fn directory(config_file: &Path) -> PathBuf {
     config_file.parent().unwrap_or(Path::new(".")).join("themes")

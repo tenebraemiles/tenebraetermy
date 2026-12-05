@@ -357,6 +357,17 @@ pub mod qobject {
         #[cxx_name = "saveProfiles"]
         fn save_profiles(self: &TerminalSession, profiles: &QString) -> QString;
 
+        /// Read a theme made for another terminal (iTerm2, Alacritty, Base16, Konsole, Windows
+        /// Terminal) or exported from this one. Returns JSON `{name, colors}` or `{error}`.
+        #[qinvokable]
+        #[cxx_name = "importTheme"]
+        fn import_theme(self: &TerminalSession, path: &QString) -> QString;
+
+        /// Write a theme to a file (Tenebraetermy's JSON format). Returns "" or the error.
+        #[qinvokable]
+        #[cxx_name = "exportTheme"]
+        fn export_theme(self: &TerminalSession, path: &QString, name: &QString, colors: &QStringList) -> QString;
+
         /// Use these theme colors (the list order of `themeColors`). Built-in and user-made themes
         /// both arrive this way; invalid entries keep the default theme's colors.
         #[qinvokable]
@@ -1346,6 +1357,22 @@ impl qobject::TerminalSession {
             },
         };
         QString::from(&reply.to_string())
+    }
+
+    fn import_theme(&self, path: &QString) -> QString {
+        let reply = match crate::theme_import::import(std::path::Path::new(&path.to_string())) {
+            Ok((name, colors)) => serde_json::json!({ "name": name, "colors": colors }),
+            Err(error) => serde_json::json!({ "error": error }),
+        };
+        QString::from(&reply.to_string())
+    }
+
+    fn export_theme(&self, path: &QString, name: &QString, colors: &QStringList) -> QString {
+        let colors: Vec<String> = colors.iter().map(|c| c.to_string()).collect();
+        match crate::themes::export(std::path::Path::new(&path.to_string()), &name.to_string(), &colors) {
+            Ok(()) => QString::default(),
+            Err(e) => QString::from(&e.to_string()),
+        }
     }
 
     fn load_profiles(&self) -> QString {

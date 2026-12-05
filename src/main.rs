@@ -19,6 +19,7 @@ mod session;
 mod shell_integration;
 mod shortcuts;
 mod terminal;
+mod theme_import;
 mod themes;
 
 fn main() {

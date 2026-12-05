@@ -135,8 +135,11 @@ terminal's right-click menu starts with that terminal's profile):
   themes are saved one per file in `~/.config/tenebraetermy/themes/` (readable JSON, e.g.
   `my-theme.json`, named after the theme), so they're easy to back up, share or edit by hand — theme
   files dropped into that folder appear in Settings. (Edits made to built-in themes by older
-  versions become your own themes, named e.g. "Ember (edited)".) Also background opacity (10–100 %,
-  previewed live; only the default background becomes see-through)
+  versions become your own themes, named e.g. "Ember (edited)".) **Import…** themes made for iTerm2
+  (`.itermcolors`, e.g. the iTerm2-Color-Schemes collection), Alacritty (`.toml`), Base16 (`.yaml`),
+  Konsole (`.colorscheme`) or Windows Terminal (`.json`); **Export…** saves a theme as a readable
+  JSON file to share. Also background opacity (10–100 %, previewed live; only the default background
+  becomes see-through)
 - **Behavior** — **Scrollback**: lines kept in memory (default 10,000) or unlimited;
   **Scrolling**: jump to the bottom on new output, mouse wheel speed; **Bell**: system bell sound
   (your desktop's bell), a line flashing around the terminal, both, or nothing, and marking the tab

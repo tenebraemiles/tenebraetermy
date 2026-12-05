@@ -2283,7 +2283,7 @@ ApplicationWindow {
                         + "cursor shape block beam underline blink caret" },
             { group: "Terminal", name: "Colors", icon: "preferences-desktop-color", page: 5,
               keywords: "theme themes palette color colour background foreground transparency "
-                        + "opacity translucent" },
+                        + "opacity translucent import export itermcolors alacritty base16 konsole" },
             { group: "Terminal", name: "Behavior", icon: "preferences-system", page: 6,
               keywords: "scrolling scrollback history lines unlimited memory output wheel "
                         + "bell beep sound flash visual attention notification" },
@@ -2592,6 +2592,55 @@ ApplicationWindow {
 
         function newTheme() {
             addTheme("New Theme", (themeById("tenebrae") || themeList[0]).colors);
+        }
+
+        // A theme file from another terminal (or exported from this one) becomes a user theme,
+        // selected and previewed; OK or Apply saves it.
+        function importThemeFile(path) {
+            const reply = window.parseJson(session.importTheme(path), {});
+            if (!Array.isArray(reply.colors)) {
+                themeMessage.show("Couldn't Import the Theme", reply.error || "Unknown error.");
+                return;
+            }
+            const id = "custom-" + Date.now().toString(36) + "-" + Math.floor(Math.random() * 1e6).toString(36);
+            updateThemes(list => list.push({ id: id, name: uniqueThemeName(reply.name), colors: reply.colors,
+                                            builtin: false }));
+            selectTheme(id);
+        }
+
+        function exportSelectedTheme() {
+            const theme = themeById(selectedTheme);
+            if (!theme)
+                return;
+            const file = theme.name.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "") || "theme";
+            themeExportDialog.selectedFile = themeExportDialog.currentFolder.toString().replace(/\/$/, "")
+                                             + "/" + file + ".json";
+            themeExportDialog.open();
+        }
+
+        FileDialog {
+            id: themeImportDialog
+            parentWindow: settingsDialog
+            title: "Import Theme"
+            fileMode: FileDialog.OpenFile
+            nameFilters: ["Color themes (*.itermcolors *.toml *.yaml *.yml *.colorscheme *.json)", "All files (*)"]
+            onAccepted: settingsDialog.importThemeFile(window.urlToPath(selectedFile))
+        }
+
+        FileDialog {
+            id: themeExportDialog
+            parentWindow: settingsDialog
+            title: "Export Theme"
+            fileMode: FileDialog.SaveFile
+            nameFilters: ["Tenebraetermy themes (*.json)"]
+            defaultSuffix: "json"
+            currentFolder: StandardPaths.writableLocation(StandardPaths.DocumentsLocation)
+            onAccepted: {
+                const theme = settingsDialog.themeById(settingsDialog.selectedTheme);
+                const error = settingsDialog.session.exportTheme(window.urlToPath(selectedFile), theme.name, theme.colors);
+                if (error !== "")
+                    themeMessage.show("Couldn't Export the Theme", error);
+            }
         }
 
         function copyTheme(id) {
@@ -3002,6 +3051,26 @@ ApplicationWindow {
                     }
                     onRejected: settingsDialog.reject()
                 }
+            }
+        }
+
+        // A message inside Settings (a dialog in the main window would be hidden behind it).
+        Dialog {
+            id: themeMessage
+            property alias text: themeMessageLabel.text
+            function show(heading, message) {
+                title = heading;
+                text = message;
+                open();
+            }
+            anchors.centerIn: parent
+            width: Math.min(460, settingsDialog.width - 40)
+            modal: true
+            standardButtons: Dialog.Ok
+            Label {
+                id: themeMessageLabel
+                width: parent.width
+                wrapMode: Text.WordWrap
             }
         }
 
@@ -3768,6 +3837,20 @@ ApplicationWindow {
                             icon.name: "document-edit"
                             enabled: themeActions.current !== null && !themeActions.current.builtin
                             onClicked: themeEditor.edit(settingsDialog.selectedTheme)
+                        }
+                        Button {
+                            text: "Import…"
+                            icon.name: "document-import"
+                            onClicked: themeImportDialog.open()
+                            ToolTip.visible: hovered
+                            ToolTip.delay: 600
+                            ToolTip.text: "Themes from iTerm2, Alacritty, Base16, Konsole or Windows Terminal"
+                        }
+                        Button {
+                            text: "Export…"
+                            icon.name: "document-export"
+                            enabled: themeActions.current !== null
+                            onClicked: settingsDialog.exportSelectedTheme()
                         }
                         Item { Layout.fillWidth: true }
                         Button {
