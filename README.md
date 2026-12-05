@@ -10,6 +10,10 @@
 
 GPU-accelerated Linux terminal emulator with a Qt interface and tabs.
 
+The name is on purpose: **T**enebrae **T**erm**Y** abbreviates to **TTY**, short for *teletypewriter*,
+the machines that terminals (and terminal emulators) descend from — the name Unix still uses for
+terminal devices (`/dev/tty`).
+
 - **Interface** — Qt Quick / QML (window, tabs) following the desktop theme — on KDE Plasma the `org.kde.desktop` style (Breeze, your color scheme and icons) — bridged to Rust with [`cxx-qt`](https://github.com/KDAB/cxx-qt)
 - **Rendering** — Qt RHI through a `QQuickRhiItem`, **Vulkan by default** (falls back to OpenGL when Vulkan is unavailable): one instanced draw call per frame, glyph atlas
 - **Terminal emulation** — [`alacritty_terminal`](https://crates.io/crates/alacritty_terminal) (VT parser, grid, scrollback, PTY)
