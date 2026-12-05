@@ -1594,15 +1594,38 @@ ApplicationWindow {
         // The pane the menu was opened on.
         property Item target: null
         property bool hasSelection: false
+        // The link under the pointer when the menu opened ("" if none).
+        property string link: ""
 
         function openFor(pane, position) {
             target = pane;
             hasSelection = pane.view.session.hasSelection();
+            link = pane.view.session.linkAt(position.x, position.y);
             popup(pane.view, position.x, position.y);
         }
 
         onClosed: if (target && !settingsDialog.visible && !confirmDialog.visible && !target.searchOpen)
                       target.view.forceActiveFocus()
+
+        // Right-clicked on a link: open or copy it.
+        MenuItem {
+            text: "&Open Link"
+            icon.name: "internet-services"
+            visible: contextMenu.link !== ""
+            height: visible ? implicitHeight : 0
+            onTriggered: contextMenu.target.view.session.openLink(contextMenu.link)
+        }
+        MenuItem {
+            text: "Copy &Link Address"
+            icon.name: "edit-copy"
+            visible: contextMenu.link !== ""
+            height: visible ? implicitHeight : 0
+            onTriggered: contextMenu.target.view.session.copyText(contextMenu.link)
+        }
+        MenuSeparator {
+            visible: contextMenu.link !== ""
+            height: visible ? implicitHeight : 0
+        }
 
         // The shortcuts are shown in the menu. The actions are only enabled while the menu is open:
         // otherwise their window-wide shortcuts would steal keys from text fields (search, dialog).

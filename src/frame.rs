@@ -63,6 +63,8 @@ pub struct FrameOptions<'a> {
     pub search: Option<&'a mut RegexSearch>,
     /// ...and the current match stands out.
     pub search_focus: Option<&'a Match>,
+    /// The link under the mouse pointer (first and last cell), drawn underlined.
+    pub link: Option<(Point, Point)>,
 }
 
 pub struct FrameBuilder {
@@ -125,13 +127,13 @@ impl FrameBuilder {
 
     /// Build the frame from the terminal state. Call while holding the term lock.
     pub fn build<T: EventListener>(&mut self, term: &Term<T>, palette: &Palette, options: FrameOptions) {
-        let FrameOptions { focused, padding, cursor_visible, search, search_focus } = options;
+        let FrameOptions { focused, padding, cursor_visible, search, search_focus, link } = options;
         self.atlas.clear_uploads();
         self.find_visible_matches(term, search);
-        if self.build_inner(term, palette, focused, padding, search_focus, cursor_visible).is_err() {
+        if self.build_inner(term, palette, focused, padding, search_focus, cursor_visible, link).is_err() {
             // Atlas overflowed: start fresh and rebuild once.
             self.atlas.clear();
-            if self.build_inner(term, palette, focused, padding, search_focus, cursor_visible).is_err() {
+            if self.build_inner(term, palette, focused, padding, search_focus, cursor_visible, link).is_err() {
                 log::warn!("glyph atlas too small for current frame");
             }
         }
@@ -154,6 +156,8 @@ impl FrameBuilder {
             .extend(RegexIter::new(start, end, Direction::Right, term, regex).take(MAX_VISIBLE_MATCHES));
     }
 
+    // The options of `FrameOptions`, unpacked (the search state is used before this).
+    #[allow(clippy::too_many_arguments)]
     fn build_inner<T: EventListener>(
         &mut self,
         term: &Term<T>,
@@ -162,6 +166,7 @@ impl FrameBuilder {
         pad: f32,
         focus: Option<&Match>,
         cursor_visible: bool,
+        link: Option<(Point, Point)>,
     ) -> Result<(), AtlasFull> {
         self.backgrounds.clear();
         self.glyphs.clear();
@@ -247,6 +252,13 @@ impl FrameBuilder {
                     let uy2 = (uy + 2.0 * m.stroke).min(y + m.height - m.stroke);
                     self.overlays.push(Instance::rect(x, uy2, w, m.stroke, color));
                 }
+            }
+            // The link under the pointer.
+            if link.is_some_and(|(start, end)| start <= point && point <= end)
+                && !flags.intersects(Flags::ALL_UNDERLINES)
+            {
+                let uy = y + m.baseline + m.underline_offset;
+                self.overlays.push(Instance::rect(x, uy, w, m.stroke, fg));
             }
             if flags.contains(Flags::STRIKEOUT) {
                 let sy = y + m.baseline - m.strikeout_offset;

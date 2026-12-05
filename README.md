@@ -56,6 +56,13 @@ Right click opens a menu with **Copy**, **Paste**, **Split** and **Close Pane**,
 **Find…**, **Profile** (switch this terminal's profile) and **Settings…** (hold Shift in apps that
 use the mouse, like vim or htop). Middle click pastes from the clipboard.
 
+**Links** are underlined when you point at them: web addresses (`https://`, `ftp://`, `mailto:`,
+`file:`…) in the text, and links programs set themselves (OSC 8 hyperlinks, e.g. from
+`ls --hyperlink`, gcc or systemd). **Ctrl+click** opens a link with your desktop's default
+application (the pointer becomes a hand while Ctrl is held); right-clicking one adds **Open Link**
+and **Copy Link Address** to the menu. Punctuation and brackets around a link aren't part of it,
+and only common link types are opened (others can still be copied).
+
 ## Split panes
 
 Each tab can hold several terminals: split the focused pane **left / right** (Ctrl+Shift+E) or

@@ -32,6 +32,8 @@ protected:
 
     bool event(QEvent *event) override;
     void keyPressEvent(QKeyEvent *event) override;
+    void keyReleaseEvent(QKeyEvent *event) override;
+    void hoverLeaveEvent(QHoverEvent *event) override;
     void inputMethodEvent(QInputMethodEvent *event) override;
     QVariant inputMethodQuery(Qt::InputMethodQuery query) const override;
     void mousePressEvent(QMouseEvent *event) override;
@@ -49,9 +51,12 @@ private:
     qreal devicePixelRatio() const;
     void updateSessionSize();
     void showPointer();
+    // A pointing hand over a link while Ctrl is held (Ctrl+click opens it).
+    void updateLinkPointer(Qt::KeyboardModifiers modifiers);
 
     TerminalSession *m_session;
     bool m_hidePointerWhileTyping = true;
     bool m_pointerHidden = false;
+    bool m_overLink = false;
     ulong m_lastPressTimestamp = 0;
 };

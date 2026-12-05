@@ -8,6 +8,7 @@
 #include <QtCore/QStandardPaths>
 #include <QtCore/QUrl>
 #include <QtCore/QtGlobal>
+#include <QtGui/QDesktopServices>
 #include <QtGui/QIcon>
 #include <QtGui/QVulkanInstance>
 #include <QtQml/QQmlApplicationEngine>
@@ -30,6 +31,12 @@ inline QString configFilePath()
 inline void systemBeep()
 {
     QApplication::beep();
+}
+
+// Open a link with the desktop's default application (browser, file manager, mail client...).
+inline void openUrl(const QString &url)
+{
+    QDesktopServices::openUrl(QUrl(url, QUrl::TolerantMode));
 }
 
 // Make Qt Quick render with Vulkan when it works on this machine, otherwise keep Qt's default

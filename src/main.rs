@@ -13,6 +13,7 @@ mod colors;
 mod font;
 mod frame;
 mod input;
+mod links;
 mod profiles;
 mod session;
 mod shortcuts;

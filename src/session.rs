@@ -22,6 +22,7 @@ use crate::colors::{self, Palette};
 use crate::font::{self, DEFAULT_FONT_SIZE};
 use crate::frame::{FrameBuilder, FrameOptions};
 use crate::input::{self, Mods, MouseAction, qt};
+use crate::links::{self, Link};
 use crate::shortcuts::{Action, Shortcuts};
 use crate::terminal::{DEFAULT_WORD_SEPARATORS, Startup, TermOptions, TermSize, Terminal, UNLIMITED_HISTORY};
 
@@ -54,6 +55,10 @@ pub mod qobject {
         /// Ring the desktop's bell sound (Wayland: xdg-system-bell; KDE plays its bell sound).
         #[cxx_name = "systemBeep"]
         fn system_beep();
+
+        /// Open a link with the desktop's default application (browser, file manager...).
+        #[cxx_name = "openUrl"]
+        fn open_url(url: &QString);
 
         /// Create the Qt application (desktop style, Vulkan when available), load the QML
         /// interface and run the event loop. Returns the exit code.
@@ -241,6 +246,22 @@ pub mod qobject {
         #[cxx_name = "processName"]
         fn process_name(self: &TerminalSession) -> QString;
 
+        /// The link (URL or program-set hyperlink) at a point in logical pixels, or "".
+        #[qinvokable]
+        #[cxx_name = "linkAt"]
+        fn link_at(self: &TerminalSession, x: f64, y: f64) -> QString;
+
+        /// Open a link with the desktop's default application. Only common schemes (http, https,
+        /// file, mailto, ssh...) are opened. Returns whether it was opened.
+        #[qinvokable]
+        #[cxx_name = "openLink"]
+        fn open_link(self: &TerminalSession, uri: &QString) -> bool;
+
+        /// Put text on the clipboard.
+        #[qinvokable]
+        #[cxx_name = "copyText"]
+        fn copy_text(self: &TerminalSession, text: &QString);
+
         /// The shell's current directory, or "".
         #[qinvokable]
         #[cxx_name = "currentDirectory"]
@@ -350,7 +371,12 @@ pub mod qobject {
         fn mouse_release(self: Pin<&mut TerminalSession>, x: f64, y: f64, button: i32, modifiers: u32);
 
         #[cxx_name = "mouseMove"]
-        fn mouse_move(self: Pin<&mut TerminalSession>, x: f64, y: f64, buttons: i32, modifiers: u32);
+        fn mouse_move(self: Pin<&mut TerminalSession>, x: f64, y: f64, buttons: i32, modifiers: u32)
+            -> i32;
+
+        /// The pointer left the view.
+        #[cxx_name = "mouseLeave"]
+        fn mouse_leave(self: Pin<&mut TerminalSession>);
 
         fn wheel(
             self: Pin<&mut TerminalSession>,
@@ -456,6 +482,12 @@ struct Mouse {
     last_click: Option<(Instant, (usize, usize))>,
     clicks: u8,
     scroll_accum: f64,
+    /// The cell under the pointer (viewport column and line), while it is over the view.
+    hover: Option<(usize, usize)>,
+    /// The link under the pointer.
+    hover_link: Option<Link>,
+    /// A Ctrl+click on a link: opened on release if the pointer stayed on the same cell.
+    pending_link: Option<(Link, (usize, usize))>,
 }
 
 pub struct SessionRust {
@@ -504,6 +536,8 @@ pub struct SessionRust {
     shortcuts: Shortcuts,
     mouse: Mouse,
     double_click: Duration,
+    /// Finds URLs in the text (see `links`).
+    url_regex: RegexSearch,
 }
 
 impl Default for SessionRust {
@@ -545,6 +579,7 @@ impl Default for SessionRust {
             shortcuts: Shortcuts::default(),
             mouse: Mouse::default(),
             double_click: DEFAULT_DOUBLE_CLICK,
+            url_regex: links::url_regex(),
         }
     }
 }
@@ -647,6 +682,14 @@ impl SessionRust {
         let line = ((y / ch) as usize).min(terminal.size.lines - 1);
         let side = if x % cw < cw / 2.0 { Side::Left } else { Side::Right };
         Some((col, line, side))
+    }
+
+    /// The link at a viewport cell.
+    fn link_at_cell(&mut self, col: usize, line: usize) -> Option<Link> {
+        let terminal = self.terminal.as_ref()?;
+        let term = terminal.term.lock();
+        let point = viewport_to_point(term.grid().display_offset(), Point::new(line, Column(col)));
+        links::link_at(&term, &mut self.url_regex, point)
     }
 
     fn mouse_reporting(&self, mode: TermMode, mods: Mods) -> bool {
@@ -1053,6 +1096,28 @@ impl qobject::TerminalSession {
         QString::from(&name.unwrap_or_default())
     }
 
+    fn link_at(&self, x: f64, y: f64) -> QString {
+        let Some((col, line, _)) = self.cell_at(x * self.dpr, y * self.dpr) else { return QString::default() };
+        let Some(terminal) = self.terminal.as_ref() else { return QString::default() };
+        let term = terminal.term.lock();
+        let point = viewport_to_point(term.grid().display_offset(), Point::new(line, Column(col)));
+        // A fresh regex: this is a `&self` method, and the search keeps state.
+        let link = links::link_at(&term, &mut links::url_regex(), point);
+        QString::from(&link.map(|l| l.uri).unwrap_or_default())
+    }
+
+    fn open_link(&self, uri: &QString) -> bool {
+        let link = Link { uri: uri.to_string(), start: Point::default(), end: Point::default() };
+        if link.openable() {
+            qobject::open_url(uri);
+        }
+        link.openable()
+    }
+
+    fn copy_text(&self, text: &QString) {
+        qobject::set_clipboard_text(text, false);
+    }
+
     fn current_directory(&self) -> QString {
         let dir = match &self.terminal {
             Some(terminal) => terminal.current_directory(),
@@ -1338,6 +1403,10 @@ impl qobject::TerminalSession {
                         _ => SelectionType::Lines,
                     }
                 };
+                // Ctrl+click on a link opens it (on release, if the pointer didn't move away);
+                // Ctrl+drag still makes a block selection.
+                let link = if mods.ctrl() { self.as_mut().rust_mut().link_at_cell(col, line) } else { None };
+                self.as_mut().rust_mut().mouse.pending_link = link.map(|link| (link, (col, line)));
                 if let Some(terminal) = &self.terminal {
                     let mut term = terminal.term.lock();
                     let point = viewport_to_point(term.grid().display_offset(), Point::new(line, Column(col)));
@@ -1363,6 +1432,18 @@ impl qobject::TerminalSession {
             return;
         }
 
+        let pending = self.as_mut().rust_mut().mouse.pending_link.take();
+        if let Some((link, _)) = pending.filter(|(_, cell)| button == qt::LEFT_BUTTON && *cell == (col, line)) {
+            if let Some(terminal) = &self.terminal {
+                terminal.term.lock().selection = None;
+            }
+            self.redraw_requested();
+            if link.openable() {
+                qobject::open_url(&QString::from(&link.uri));
+            }
+            return;
+        }
+
         if button == qt::LEFT_BUTTON {
             // Selected text goes to the primary selection, and to the clipboard with
             // "copy on select".
@@ -1376,7 +1457,43 @@ impl qobject::TerminalSession {
         }
     }
 
-    fn mouse_move(mut self: Pin<&mut Self>, x: f64, y: f64, buttons: i32, modifiers: u32) {
+    fn mouse_move(mut self: Pin<&mut Self>, x: f64, y: f64, buttons: i32, modifiers: u32) -> i32 {
+        let over_link = self.as_mut().update_hover(x, y);
+        self.as_mut().track_mouse(x, y, buttons, modifiers);
+        over_link as i32
+    }
+
+    /// Remember the cell and link under the pointer; redraw when the link changes. Returns
+    /// whether the pointer is over a link.
+    fn update_hover(mut self: Pin<&mut Self>, x: f64, y: f64) -> bool {
+        let Some((col, line, _)) = self.cell_at(x, y) else { return false };
+        let link = self.as_mut().rust_mut().link_at_cell(col, line);
+        let over = link.is_some();
+        let changed = link != self.mouse.hover_link;
+        {
+            let mut this = self.as_mut().rust_mut();
+            this.mouse.hover = Some((col, line));
+            this.mouse.hover_link = link;
+        }
+        if changed {
+            self.redraw_requested();
+        }
+        over
+    }
+
+    fn mouse_leave(mut self: Pin<&mut Self>) {
+        let had_link = self.mouse.hover_link.is_some();
+        {
+            let mut this = self.as_mut().rust_mut();
+            this.mouse.hover = None;
+            this.mouse.hover_link = None;
+        }
+        if had_link {
+            self.redraw_requested();
+        }
+    }
+
+    fn track_mouse(mut self: Pin<&mut Self>, x: f64, y: f64, buttons: i32, modifiers: u32) {
         let Some((col, line, side)) = self.cell_at(x, y) else { return };
         let mods = Mods(modifiers);
         let moved_cell = (col, line) != self.mouse.last_cell;
@@ -1496,12 +1613,17 @@ impl qobject::TerminalSession {
             Some(terminal) => {
                 let term = terminal.term.lock();
                 let focus = this.search_focus.map(|f| f.to_match(&term));
+                let link = this.mouse.hover.and_then(|(col, line)| {
+                    let point = viewport_to_point(term.grid().display_offset(), Point::new(line, Column(col)));
+                    links::link_at(&term, &mut this.url_regex, point)
+                });
                 let options = FrameOptions {
                     focused: this.focused,
                     padding: pad,
                     cursor_visible: this.cursor_blink_on,
                     search: this.search.as_mut(),
                     search_focus: focus.as_ref(),
+                    link: link.map(|l| (l.start, l.end)),
                 };
                 frame.build(&term, &this.palette, options);
             },

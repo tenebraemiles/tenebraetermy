@@ -261,8 +261,31 @@ bool TerminalView::event(QEvent *event)
     return QQuickRhiItem::event(event);
 }
 
+void TerminalView::updateLinkPointer(Qt::KeyboardModifiers modifiers)
+{
+    if (m_pointerHidden)
+        return;
+    setCursor(m_overLink && (modifiers & Qt::ControlModifier) ? Qt::PointingHandCursor : Qt::IBeamCursor);
+}
+
+void TerminalView::keyReleaseEvent(QKeyEvent *event)
+{
+    if (event->key() == Qt::Key_Control)
+        updateLinkPointer(event->modifiers() & ~Qt::ControlModifier);
+    QQuickRhiItem::keyReleaseEvent(event);
+}
+
+void TerminalView::hoverLeaveEvent(QHoverEvent *event)
+{
+    m_overLink = false;
+    m_session->mouseLeave();
+    QQuickRhiItem::hoverLeaveEvent(event);
+}
+
 void TerminalView::keyPressEvent(QKeyEvent *event)
 {
+    if (event->key() == Qt::Key_Control)
+        updateLinkPointer(event->modifiers() | Qt::ControlModifier);
     // The key press as a portable key sequence ("Ctrl+Shift+T"), matched against the shortcuts.
     const QString sequence = QKeySequence(event->keyCombination()).toString(QKeySequence::PortableText);
     // Shortcuts for interface actions (tabs, panes, search) arrive as the session's
@@ -340,7 +363,9 @@ void TerminalView::mouseMoveEvent(QMouseEvent *event)
 {
     showPointer();
     const QPointF p = event->position() * devicePixelRatio();
-    m_session->mouseMove(p.x(), p.y(), int(event->buttons().toInt()), modifiers(event->modifiers()));
+    m_overLink = m_session->mouseMove(p.x(), p.y(), int(event->buttons().toInt()),
+                                      modifiers(event->modifiers())) == 1;
+    updateLinkPointer(event->modifiers());
     event->accept();
 }
 
@@ -351,7 +376,8 @@ void TerminalView::hoverMoveEvent(QHoverEvent *event)
     if (event->position() != event->oldPosF())
         showPointer();
     const QPointF p = event->position() * devicePixelRatio();
-    m_session->mouseMove(p.x(), p.y(), 0, modifiers(event->modifiers()));
+    m_overLink = m_session->mouseMove(p.x(), p.y(), 0, modifiers(event->modifiers())) == 1;
+    updateLinkPointer(event->modifiers());
     event->accept();
 }
 
