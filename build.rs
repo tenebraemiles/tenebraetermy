@@ -46,10 +46,13 @@ fn main() {
         .qt_module("Quick")
         .qt_module("QuickControls2")
         .qt_module("Widgets")
+        .qt_module("DBus")
         .file("src/session.rs")
         .qrc("assets/resources.qrc")
         .cpp_file(CppFile::from("cpp/terminalview.h").moc_arguments(MocArguments::default().uri(QML_URI)))
-        .cpp_file("cpp/terminalview.cpp");
+        .cpp_file("cpp/terminalview.cpp")
+        .cpp_file(CppFile::from("cpp/notifications.h").moc_arguments(MocArguments::default().uri(QML_URI)))
+        .cpp_file("cpp/notifications.cpp");
     // SAFETY: only adds include paths.
     let builder = unsafe {
         builder.cc_builder(|cc| {

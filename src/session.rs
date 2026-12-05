@@ -110,11 +110,16 @@ pub mod qobject {
         #[cxx_name = "pasteConfirmationRequested"]
         fn paste_confirmation_requested(self: Pin<&mut TerminalSession>, lines: i32);
 
-        /// A command finished (shell integration, OSC 133 D), with its exit status, or -1 if the
-        /// shell didn't give one.
+        /// A command finished (shell integration, OSC 133 D), with its exit status (-1 if the
+        /// shell didn't give one) and how long it ran in seconds (-1 if unknown).
         #[qsignal]
         #[cxx_name = "commandFinished"]
-        fn command_finished(self: Pin<&mut TerminalSession>, exit_status: i32);
+        fn command_finished(self: Pin<&mut TerminalSession>, exit_status: i32, seconds: f64);
+
+        /// The program printed something (for activity and silence monitoring).
+        #[qsignal]
+        #[cxx_name = "outputReceived"]
+        fn output_received(self: Pin<&mut TerminalSession>);
 
         #[qinvokable]
         fn copy(self: Pin<&mut TerminalSession>);
@@ -584,6 +589,8 @@ pub struct SessionRust {
     double_click: Duration,
     /// Finds URLs in the text (see `links`).
     url_regex: RegexSearch,
+    /// When the running command started (shell integration).
+    command_started: Option<Instant>,
 }
 
 impl Default for SessionRust {
@@ -626,6 +633,7 @@ impl Default for SessionRust {
             mouse: Mouse::default(),
             double_click: DEFAULT_DOUBLE_CLICK,
             url_regex: links::url_regex(),
+            command_started: None,
         }
     }
 }
@@ -774,19 +782,25 @@ impl qobject::TerminalSession {
         match event {
             Event::Wakeup => {
                 self.wakeup_pending.store(false, Ordering::Release);
-                // Commands the shell reported as finished (shell integration).
-                let finished: Vec<i32> = self.terminal.as_ref().map_or_else(Vec::new, |t| {
-                    std::mem::take(&mut *t.shell.events.lock().unwrap())
-                        .into_iter()
-                        .filter_map(|event| match event {
-                            ShellEvent::CommandFinished(status) => Some(status.unwrap_or(-1)),
-                            ShellEvent::Directory(_) => None,
-                        })
-                        .collect()
-                });
-                for status in finished {
-                    self.as_mut().command_finished(status);
+                // Commands the shell reported starting and finishing (shell integration).
+                let events = self
+                    .terminal
+                    .as_ref()
+                    .map_or_else(Vec::new, |t| std::mem::take(&mut *t.shell.events.lock().unwrap()));
+                for event in events {
+                    match event {
+                        ShellEvent::CommandStarted => {
+                            self.as_mut().rust_mut().command_started = Some(Instant::now());
+                        },
+                        ShellEvent::CommandFinished(status) => {
+                            let started = self.as_mut().rust_mut().command_started.take();
+                            let seconds = started.map_or(-1.0, |t| t.elapsed().as_secs_f64());
+                            self.as_mut().command_finished(status.unwrap_or(-1), seconds);
+                        },
+                        ShellEvent::Directory(_) => {},
+                    }
                 }
+                self.as_mut().output_received();
                 if self.scroll_on_output {
                     self.scroll(Scroll::Bottom);
                 }

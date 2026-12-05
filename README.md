@@ -101,7 +101,10 @@ foot, Ghostty):
   starts fresh next time)
 - **Interaction** — copy on select, ask before pasting several lines, word separators for
   double-click; swap the middle and right mouse buttons, hide the pointer while typing; ask before
-  closing a tab, pane or the window while a program is running
+  closing a tab, pane or the window while a program is running; **notifications**: a desktop
+  notification when a command that ran at least N seconds (default 10) finishes in the background
+  (needs [shell integration](#shell-integration)), and how long a tab must be quiet to count as
+  silent
 - **Tabs & Panes** — tab bar always shown or only with several tabs; the tab title format, with
   placeholders `%p` (program running), `%D` (folder path, `~` for home), `%d` (folder name), `%t`
   (title set by the shell), `%n` (tab number), and presets. The default is `%p:%D`, e.g.
@@ -210,6 +213,18 @@ The terminal sets `TERM_PROGRAM=tenebraetermy`, so the scripts do nothing in oth
 work with prompt themes that rewrite the prompt (Starship, oh-my-zsh, …), and the bash script
 keeps a `DEBUG` trap you already have (e.g. bash-preexec). Shells that already send these
 sequences (fish 4, or a remote shell set up for another terminal) work without a script.
+
+## Notifications
+
+Tenebraetermy uses your desktop's notifications (KDE Plasma's, or any freedesktop notification
+service). Clicking a notification brings you to its tab, and a tab with news shows ● until you
+look at it.
+
+- **Command finished** — when a command that ran at least 10 seconds (configurable in Settings →
+  Interaction) finishes in another tab or while the window isn't active, with its running time and
+  exit status. This needs [shell integration](#shell-integration).
+- **Monitor for Activity / Silence** — right-click a tab to be told when it starts printing, or
+  when it has been quiet for 10 seconds (configurable), while you're elsewhere; as in Konsole.
 
 ## Search
 

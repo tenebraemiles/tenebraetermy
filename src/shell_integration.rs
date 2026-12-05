@@ -41,6 +41,8 @@ const MAX_OSC: usize = 4096;
 pub enum ShellEvent {
     /// The current folder (OSC 7), if it's on this machine.
     Directory(PathBuf),
+    /// A command started (OSC 133 C).
+    CommandStarted,
     /// A command finished (OSC 133 D), with its exit status if the shell gave one.
     CommandFinished(Option<i32>),
 }
@@ -229,9 +231,15 @@ impl Scanner {
             },
             Some(b'B' | b'C' | b'D') if self.prompt_open => {
                 close_prompt(self, out, false);
-                if text.first() == Some(&b'D') {
-                    events.push(ShellEvent::CommandFinished(exit_status(text)));
+                match text.first() {
+                    Some(b'C') => events.push(ShellEvent::CommandStarted),
+                    Some(b'D') => events.push(ShellEvent::CommandFinished(exit_status(text))),
+                    _ => {},
                 }
+            },
+            Some(b'C') => {
+                events.push(ShellEvent::CommandStarted);
+                original(out);
             },
             Some(b'D') => {
                 events.push(ShellEvent::CommandFinished(exit_status(text)));
@@ -465,7 +473,7 @@ mod tests {
             "\x1b]8;id=tenebraetermy-prompt-1;{PROMPT_URI}\x1b\\$ \x1b]8;;\x1b\\ls\r\n\x1b]133;C\x07out\r\n\x1b]133;D;2\x07"
         );
         assert_eq!(String::from_utf8(out).unwrap(), expected);
-        assert_eq!(events, [ShellEvent::CommandFinished(Some(2))]);
+        assert_eq!(events, [ShellEvent::CommandStarted, ShellEvent::CommandFinished(Some(2))]);
     }
 
     #[test]
@@ -506,7 +514,8 @@ mod tests {
         let mut parser: Processor = Processor::new();
         parser.advance(&mut term, &out);
 
-        assert_eq!(events, [ShellEvent::CommandFinished(Some(0)), ShellEvent::CommandFinished(Some(0))]);
+        use ShellEvent::{CommandFinished, CommandStarted};
+        assert_eq!(events, [CommandStarted, CommandFinished(Some(0)), CommandStarted, CommandFinished(Some(0))]);
         assert_eq!(prompt_lines(&term), [(Line(0), Line(0)), (Line(2), Line(2)), (Line(6), Line(6))]);
         assert_eq!(last_output_lines(&term), Some((Line(3), Line(5))));
         // The marks aren't text: the prompt line reads as typed.

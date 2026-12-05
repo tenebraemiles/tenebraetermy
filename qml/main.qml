@@ -92,6 +92,11 @@ ApplicationWindow {
         // Bell
         property string bellMode: "sound"           // "sound", "visual", "both" or "off"
         property bool bellAttention: true
+        // Notifications: a command that ran at least this long finished in the background (needs
+        // shell integration), and how long a monitored tab must be quiet to count as silent.
+        property bool notifyCommands: true
+        property int notifyCommandSeconds: 10
+        property int silenceSeconds: 10
     }
 
     // Shortcut actions shown in Settings. The ids and default keys live in src/shortcuts.rs.
@@ -857,7 +862,7 @@ ApplicationWindow {
                         ? currentView.session.currentDirectory() : "";
         tabs.append({ uid: nextUid++, title: "", titleShort: "", titleShortest: "", customTitle: "",
                       directory: directory, profile: profileId || defaultProfileId, bell: false,
-                      zoomed: false });
+                      zoomed: false, attention: false });
         tabBar.currentIndex = tabs.count - 1;
     }
 
@@ -1079,8 +1084,61 @@ ApplicationWindow {
         target: tabBar
         function onCurrentIndexChanged() {
             if (tabBar.currentIndex >= 0 && tabBar.currentIndex < tabs.count)
-                tabs.setProperty(tabBar.currentIndex, "bell", false);
+                window.clearAttention(tabBar.currentIndex);
         }
+    }
+    // Back in the window: the current tab has been seen.
+    onActiveChanged: if (active) clearAttention(tabBar.currentIndex)
+
+    function clearAttention(index) {
+        if (index >= 0 && index < tabs.count) {
+            tabs.setProperty(index, "bell", false);
+            tabs.setProperty(index, "attention", false);
+            views.itemAt(index).activityNotified = false;
+        }
+    }
+
+    // --- Notifications (desktop notifications through D-Bus) -----------------------------------
+
+    DesktopNotifications {
+        id: notifications
+        // A notification was clicked: show its tab.
+        onActivated: key => {
+            for (let i = 0; i < tabs.count; ++i) {
+                if (String(tabs.get(i).uid) === key) {
+                    tabBar.currentIndex = i;
+                    break;
+                }
+            }
+            if (window.visibility === Window.Minimized)
+                window.showNormal();
+            window.raise();
+            window.requestActivate();
+        }
+    }
+
+    // Whether a pane is out of sight: another tab, another pane of a zoomed tab, or the window
+    // isn't active.
+    function paneHidden(pane) {
+        const page = pane.tabPage;
+        return !window.active || page !== currentPage || (page.zoomedPane !== null && page.zoomedPane !== pane);
+    }
+
+    // Tell the user about something in a pane: a desktop notification, and a mark on its tab
+    // until the tab is looked at.
+    function notifyFrom(pane, title, body) {
+        const page = pane.tabPage;
+        notifications.notify(String(page.uid), title, body + "\n" + tabs.get(page.index).title);
+        if (page !== currentPage || !window.active)
+            tabs.setProperty(page.index, "attention", true);
+    }
+
+    function durationText(seconds) {
+        const s = Math.round(seconds);
+        if (s < 60)
+            return s + " s";
+        const m = Math.floor(s / 60);
+        return m < 60 ? m + " min " + (s % 60) + " s" : Math.floor(m / 60) + " h " + (m % 60) + " min";
     }
     Component.onCompleted: {
         // Settings are loaded by now (they're read while the components are created).
@@ -1172,6 +1230,7 @@ ApplicationWindow {
                         required property string titleShortest
                         required property bool bell
                         required property bool zoomed
+                        required property bool attention
 
                         // Tabs keep one size; titles that don't fit get a shorter folder path.
                         width: window.tabWidth
@@ -1189,7 +1248,8 @@ ApplicationWindow {
                             anchors.rightMargin: 4
                             anchors.verticalCenter: parent.verticalCenter
                             // A bell rang in this tab while it was in the background.
-                            readonly property string prefix: (tab.bell ? "🔔 " : "") + (tab.zoomed ? "⤢ " : "")
+                            readonly property string prefix: (tab.bell ? "🔔 " : "") + (tab.attention ? "● " : "")
+                                                             + (tab.zoomed ? "⤢ " : "")
                             // The longest title that fits; the shortest one is elided if needed.
                             text: prefix + ([tab.title, tab.titleShort].find(t => tabFont.advanceWidth(prefix + t) <= width)
                                             ?? tab.titleShortest)
@@ -1424,6 +1484,21 @@ ApplicationWindow {
                     function onExited() { Qt.callLater(window.closePane, pane) }
                     function onActionRequested(action) { window.runAction(action, pane) }
                     function onBell() { window.ringBell(pane) }
+                    function onCommandFinished(status, seconds) {
+                        if (!settings.notifyCommands || seconds < settings.notifyCommandSeconds || !window.paneHidden(pane))
+                            return;
+                        const title = status > 0 ? "Command failed (exit status " + status + ")" : "Command finished";
+                        window.notifyFrom(pane, title, "It ran for " + window.durationText(seconds) + ".");
+                    }
+                    function onOutputReceived() {
+                        const page = pane.tabPage;
+                        page.lastOutput = Date.now();
+                        page.silenceArmed = true;
+                        if (page.monitorActivity && !page.activityNotified && window.paneHidden(pane)) {
+                            page.activityNotified = true;
+                            window.notifyFrom(pane, "Activity", "New output.");
+                        }
+                    }
                     function onScreenLinesChanged() { window.applyFixedSize(pane) }
                     function onPasteConfirmationRequested(lines) {
                         confirmDialog.ask("Paste " + lines + " Lines?",
@@ -1661,6 +1736,26 @@ ApplicationWindow {
                 // Sizes of the panes and splits before zooming in.
                 property var zoomSizes: []
 
+                // Activity / silence monitoring (tab menu), as in Konsole.
+                property bool monitorActivity: false
+                property bool monitorSilence: false
+                property bool activityNotified: false
+                property real lastOutput: 0
+                property bool silenceArmed: false
+                Timer {
+                    interval: 1000
+                    repeat: true
+                    running: page.monitorSilence
+                    onTriggered: {
+                        if (page.silenceArmed && Date.now() - page.lastOutput >= settings.silenceSeconds * 1000) {
+                            page.silenceArmed = false;
+                            if (page.activePane && window.paneHidden(page.activePane))
+                                window.notifyFrom(page.activePane, "Silence",
+                                                  "No output for " + window.durationText(settings.silenceSeconds) + ".");
+                        }
+                    }
+                }
+
                 function panes() {
                     const found = [];
                     const collect = item => {
@@ -1816,6 +1911,29 @@ ApplicationWindow {
             icon.name: "edit-undo"
             enabled: tabMenu.renamed
             onTriggered: window.setCustomTitle(tabMenu.index, "")
+        }
+        MenuSeparator {}
+        MenuItem {
+            text: "Monitor for &Activity"
+            icon.name: "dialog-information"
+            checkable: true
+            checked: tabMenu.index >= 0 && tabMenu.index < tabs.count && views.itemAt(tabMenu.index).monitorActivity
+            onTriggered: {
+                const page = views.itemAt(tabMenu.index);
+                page.monitorActivity = !page.monitorActivity;
+                page.activityNotified = false;
+            }
+        }
+        MenuItem {
+            text: "Monitor for &Silence"
+            icon.name: "player-volume-muted"
+            checkable: true
+            checked: tabMenu.index >= 0 && tabMenu.index < tabs.count && views.itemAt(tabMenu.index).monitorSilence
+            onTriggered: {
+                const page = views.itemAt(tabMenu.index);
+                page.monitorSilence = !page.monitorSilence;
+                page.silenceArmed = false;
+            }
         }
         MenuSeparator {}
         MenuItem {
@@ -2152,7 +2270,8 @@ ApplicationWindow {
               keywords: "window size maximized remember columns rows launch restore session reopen tabs last time" },
             { group: "Application", name: "Interaction", icon: "input-mouse", page: 1,
               keywords: "mouse clipboard copy paste selection select word separators double click "
-                        + "swap middle right button pointer hide close confirm ask" },
+                        + "swap middle right button pointer hide close confirm ask notify notification "
+                        + "finished command activity silence monitor" },
             { group: "Application", name: "Tabs & Panes", icon: "view-split-left-right", page: 2,
               keywords: "tab bar title name rename format split pane new folder directory current" },
             { group: "Application", name: "Keyboard Shortcuts", icon: "preferences-desktop-keyboard-shortcut",
@@ -2220,6 +2339,9 @@ ApplicationWindow {
             tabTitleField.text = settings.tabTitleFormat;
             newTabsDirBox.checked = settings.newTabsInCurrentDirectory;
             confirmCloseBox.checked = settings.confirmClose;
+            notifyCommandsBox.checked = settings.notifyCommands;
+            notifySecondsBox.value = settings.notifyCommandSeconds;
+            silenceSecondsBox.value = settings.silenceSeconds;
             copyOnSelectBox.checked = settings.copyOnSelect;
             warnPasteBox.checked = settings.warnMultilinePaste;
             hidePointerBox.checked = settings.hidePointerWhileTyping;
@@ -2395,6 +2517,9 @@ ApplicationWindow {
             tabTitleField.text = "%p:%D";
             newTabsDirBox.checked = true;
             confirmCloseBox.checked = true;
+            notifyCommandsBox.checked = true;
+            notifySecondsBox.value = 10;
+            silenceSecondsBox.value = 10;
             swapBox.checked = false;
             copyOnSelectBox.checked = false;
             warnPasteBox.checked = true;
@@ -2608,6 +2733,7 @@ ApplicationWindow {
                 rememberRadio.checked, maximizedRadio.checked, fixedRadio.checked, restoreSessionBox.checked,
                 columnsBox.value, rowsBox.value, tabBarBox.currentIndex, tabTitleField.text,
                 newTabsDirBox.checked, confirmCloseBox.checked,
+                notifyCommandsBox.checked, notifySecondsBox.value, silenceSecondsBox.value,
                 swapBox.checked, copyOnSelectBox.checked, warnPasteBox.checked,
                 hidePointerBox.checked, wordSeparatorsField.text,
                 // Profiles, with the edited one's values from the pages (picking another profile to
@@ -2630,6 +2756,9 @@ ApplicationWindow {
             settings.tabTitleFormat = tabTitleField.text.trim() !== "" ? tabTitleField.text.trim() : "%p:%D";
             settings.newTabsInCurrentDirectory = newTabsDirBox.checked;
             settings.confirmClose = confirmCloseBox.checked;
+            settings.notifyCommands = notifyCommandsBox.checked;
+            settings.notifyCommandSeconds = notifySecondsBox.value;
+            settings.silenceSeconds = silenceSecondsBox.value;
             settings.copyOnSelect = copyOnSelectBox.checked;
             settings.warnMultilinePaste = warnPasteBox.checked;
             settings.hidePointerWhileTyping = hidePointerBox.checked;
@@ -3140,6 +3269,43 @@ ApplicationWindow {
                         CheckBox {
                             id: confirmCloseBox
                             text: "Ask before closing a tab, pane or the window while a program is running"
+                        }
+
+                        SectionHeader { text: "Notifications" }
+                        Item { implicitWidth: 1 }
+                        RowLayout {
+                            CheckBox {
+                                id: notifyCommandsBox
+                                text: "Notify when a command finishes in the background, if it ran at least"
+                            }
+                            SpinBox {
+                                id: notifySecondsBox
+                                from: 0
+                                to: 3600
+                                editable: true
+                                enabled: notifyCommandsBox.checked
+                            }
+                            Label { text: "seconds" }
+                        }
+                        Item { implicitWidth: 1 }
+                        FieldHint {
+                            text: "Needs shell integration (see the README). “In the background” means "
+                                  + "in another tab, or while the window isn't active."
+                        }
+                        FormLabel { text: "Silence after:" }
+                        RowLayout {
+                            SpinBox {
+                                id: silenceSecondsBox
+                                from: 1
+                                to: 3600
+                                editable: true
+                            }
+                            Label { text: "seconds without output" }
+                        }
+                        Item { implicitWidth: 1 }
+                        FieldHint {
+                            text: "Right-click a tab → Monitor for Activity / Silence to be told when it "
+                                  + "starts printing, or goes quiet, while you're elsewhere."
                         }
                     }
                 }
