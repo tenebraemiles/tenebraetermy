@@ -29,6 +29,7 @@ pub enum Action {
     SplitLeftRight,
     SplitTopBottom,
     ClosePane,
+    ZoomPane,
     FocusPaneLeft,
     FocusPaneRight,
     FocusPaneUp,
@@ -36,7 +37,7 @@ pub enum Action {
 }
 
 impl Action {
-    pub const ALL: [Action; 24] = [
+    pub const ALL: [Action; 25] = [
         Action::NewTab,
         Action::CloseTab,
         Action::NextTab,
@@ -57,6 +58,7 @@ impl Action {
         Action::SplitLeftRight,
         Action::SplitTopBottom,
         Action::ClosePane,
+        Action::ZoomPane,
         Action::FocusPaneLeft,
         Action::FocusPaneRight,
         Action::FocusPaneUp,
@@ -85,6 +87,7 @@ impl Action {
             Action::SplitLeftRight => "split-left-right",
             Action::SplitTopBottom => "split-top-bottom",
             Action::ClosePane => "close-pane",
+            Action::ZoomPane => "zoom-pane",
             Action::FocusPaneLeft => "focus-pane-left",
             Action::FocusPaneRight => "focus-pane-right",
             Action::FocusPaneUp => "focus-pane-up",
@@ -122,6 +125,7 @@ impl Action {
             Action::SplitLeftRight => &["Ctrl+Shift+E"],
             Action::SplitTopBottom => &["Ctrl+Shift+O"],
             Action::ClosePane => &["Ctrl+Shift+X"],
+            Action::ZoomPane => &["Ctrl+Shift+Z"],
             Action::FocusPaneLeft => &["Alt+Left"],
             Action::FocusPaneRight => &["Alt+Right"],
             Action::FocusPaneUp => &["Alt+Up"],

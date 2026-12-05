@@ -113,6 +113,7 @@ ApplicationWindow {
         { id: "split-left-right", name: "Split pane left / right" },
         { id: "split-top-bottom", name: "Split pane top / bottom" },
         { id: "close-pane", name: "Close pane" },
+        { id: "zoom-pane", name: "Zoom pane (toggle)" },
         { id: "focus-pane-left", name: "Focus pane to the left" },
         { id: "focus-pane-right", name: "Focus pane to the right" },
         { id: "focus-pane-up", name: "Focus pane above" },
@@ -287,8 +288,76 @@ ApplicationWindow {
     }
 
     // Split a pane: Qt.Horizontal puts the new pane on the right, Qt.Vertical below.
+    // --- Zoom pane: one pane of a split fills the tab for a while (toggle back) ---------------
+
+    function toggleZoom(pane) {
+        const page = pane.tabPage;
+        if (page.zoomedPane)
+            unzoom(page);
+        else if (page.paneCount > 1) {
+            page.zoomedPane = pane;
+            applyZoom(page);
+        }
+        pane.view.forceActiveFocus();
+    }
+
+    function unzoom(page) {
+        if (!page.zoomedPane)
+            return;
+        page.zoomedPane = null;
+        applyZoom(page);
+    }
+
+    // Hide every pane but the zoomed one, and the splits holding only hidden panes (split views
+    // leave hidden items out); with no zoomed pane, show everything again at its old size.
+    function applyZoom(page) {
+        const zoomed = page.zoomedPane;
+        const items = [];
+        const collect = item => {
+            if (!item)
+                return;
+            items.push(item);
+            if (!item.isTerminalPane)
+                for (let i = 0; i < item.count; ++i)
+                    collect(item.itemAt(i));
+        };
+        collect(page.root);
+        if (zoomed) {
+            // Remember every size, to put back when leaving zoom.
+            page.zoomSizes = items.map(item => ({ item: item, width: item.width, height: item.height }));
+        } else {
+            // Put the sizes back right away (the split views only lay out later), so code running
+            // next, e.g. splitting a pane right after leaving zoom, sees the real sizes.
+            for (const saved of page.zoomSizes) {
+                if (items.includes(saved.item)) {
+                    saved.item.width = saved.width;
+                    saved.item.height = saved.height;
+                }
+            }
+            page.zoomSizes = [];
+        }
+        const show = item => {
+            if (!item)
+                return false;
+            // Return what was set: `visible` reads false while a parent split is still hidden.
+            if (item.isTerminalPane) {
+                const shown = !zoomed || item === zoomed;
+                item.visible = shown;
+                return shown;
+            }
+            let any = false;
+            for (let i = 0; i < item.count; ++i)
+                any = show(item.itemAt(i)) || any;
+            item.visible = any;
+            return any;
+        };
+        show(page.root);
+        tabs.setProperty(page.index, "zoomed", zoomed !== null);
+    }
+
     function splitPane(pane, orientation) {
         const page = pane.tabPage;
+        unzoom(page);
         const directory = settings.newTabsInCurrentDirectory ? pane.view.session.currentDirectory() : "";
         const newPane = createPane(page, directory, false, pane.profileId);
         const owner = pane.ownerSplit;
@@ -339,6 +408,7 @@ ApplicationWindow {
 
     function closePane(pane) {
         const page = pane.tabPage;
+        unzoom(page);
         const owner = pane.ownerSplit;
         if (!owner) {
             // The tab's only pane: close the tab.
@@ -382,6 +452,8 @@ ApplicationWindow {
     // Move the focus to the nearest pane in a direction (dx, dy: -1, 0 or 1).
     function focusPane(pane, dx, dy) {
         const page = pane.tabPage;
+        // Moving to another pane leaves zoom (as in tmux).
+        unzoom(page);
         const rectOf = item => {
             const p = item.mapToItem(page, 0, 0);
             return { x: p.x, y: p.y, w: item.width, h: item.height };
@@ -421,6 +493,7 @@ ApplicationWindow {
         case "split-left-right": splitPane(pane, Qt.Horizontal); break;
         case "split-top-bottom": splitPane(pane, Qt.Vertical); break;
         case "close-pane": Qt.callLater(requestClosePane, pane); break;
+        case "zoom-pane": toggleZoom(pane); break;
         case "focus-pane-left": focusPane(pane, -1, 0); break;
         case "focus-pane-right": focusPane(pane, 1, 0); break;
         case "focus-pane-up": focusPane(pane, 0, -1); break;
@@ -768,7 +841,8 @@ ApplicationWindow {
         const directory = settings.newTabsInCurrentDirectory && currentView
                           ? currentView.session.currentDirectory() : "";
         tabs.append({ uid: nextUid++, title: "", titleShort: "", titleShortest: "", customTitle: "",
-                      directory: directory, profile: profileId || defaultProfileId, bell: false });
+                      directory: directory, profile: profileId || defaultProfileId, bell: false,
+                      zoomed: false });
         tabBar.currentIndex = tabs.count - 1;
     }
 
@@ -931,6 +1005,7 @@ ApplicationWindow {
                         required property string titleShort
                         required property string titleShortest
                         required property bool bell
+                        required property bool zoomed
 
                         // Tabs keep one size; titles that don't fit get a shorter folder path.
                         width: window.tabWidth
@@ -948,7 +1023,7 @@ ApplicationWindow {
                             anchors.rightMargin: 4
                             anchors.verticalCenter: parent.verticalCenter
                             // A bell rang in this tab while it was in the background.
-                            readonly property string prefix: tab.bell ? "🔔 " : ""
+                            readonly property string prefix: (tab.bell ? "🔔 " : "") + (tab.zoomed ? "⤢ " : "")
                             // The longest title that fits; the shortest one is elided if needed.
                             text: prefix + ([tab.title, tab.titleShort].find(t => tabFont.advanceWidth(prefix + t) <= width)
                                             ?? tab.titleShortest)
@@ -1396,6 +1471,10 @@ ApplicationWindow {
                 // The pane with keyboard focus in this tab (its title is the tab's title).
                 property Item activePane: null
                 property int paneCount: 1
+                // The pane filling the tab while zoomed (Ctrl+Shift+Z), or null.
+                property Item zoomedPane: null
+                // Sizes of the panes and splits before zooming in.
+                property var zoomSizes: []
 
                 function panes() {
                     const found = [];
@@ -1726,6 +1805,15 @@ ApplicationWindow {
             shortcut: window.shortcutFor("split-top-bottom")
             enabled: contextMenu.visible
             onTriggered: window.splitPane(contextMenu.target, Qt.Vertical)
+        }
+        Action {
+            text: "&Zoom Pane"
+            icon.name: "zoom-fit-best"
+            shortcut: window.shortcutFor("zoom-pane")
+            checkable: true
+            checked: contextMenu.target !== null && contextMenu.target.tabPage.zoomedPane === contextMenu.target
+            enabled: contextMenu.visible && contextMenu.target !== null && contextMenu.target.tabPage.paneCount > 1
+            onTriggered: window.toggleZoom(contextMenu.target)
         }
         Action {
             text: "Close P&ane"

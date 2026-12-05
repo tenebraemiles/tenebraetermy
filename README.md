@@ -76,6 +76,10 @@ keys** move the focus to the pane in that direction, and **Ctrl+Shift+X** closes
 (its neighbor takes the space; closing the last pane closes the tab). A pane also closes when its
 shell exits. New panes start in the focused pane's folder, like new tabs.
 
+**Ctrl+Shift+Z** (or **Zoom Pane** in the menu) zooms the focused pane: it fills the whole tab for
+a while (the tab shows ⤢), and the same key brings the other panes back at their sizes. Splitting,
+closing a pane or moving the focus to another pane leaves zoom too, as in tmux.
+
 ![A tab split into three panes: vim on the left, git log and a shell on the
 right](docs/screenshots/split-panes.png)
 
@@ -225,6 +229,7 @@ Defaults below; the application shortcuts can be changed in **Settings → Keybo
 | Select with mouse              | Copy to primary selection       |
 | Ctrl+Shift+E / Ctrl+Shift+O    | Split pane left/right / top/bottom |
 | Ctrl+Shift+X                   | Close pane                      |
+| Ctrl+Shift+Z                   | Zoom pane (toggle)              |
 | Alt+Left/Right/Up/Down         | Focus the pane in that direction |
 | Right click                    | Context menu (copy, paste, split, find, settings) |
 | Middle click                   | Paste clipboard                 |

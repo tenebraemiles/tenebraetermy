@@ -1366,6 +1366,7 @@ impl qobject::TerminalSession {
             | Action::SplitLeftRight
             | Action::SplitTopBottom
             | Action::ClosePane
+            | Action::ZoomPane
             | Action::FocusPaneLeft
             | Action::FocusPaneRight
             | Action::FocusPaneUp
