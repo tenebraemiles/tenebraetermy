@@ -95,7 +95,10 @@ foot, Ghostty):
 *Application*
 
 - **Startup** — remember the last window size (and maximized state), always start maximized, or
-  open at a size in columns × rows (e.g. 80 × 24)
+  open at a size in columns × rows (e.g. 80 × 24); **reopen the tabs and panes from last time**:
+  tabs, split panes with their sizes, folders, profiles and tab titles come back, each terminal
+  with a new shell in its folder (running programs aren't restarted; closing the last tab yourself
+  starts fresh next time)
 - **Interaction** — copy on select, ask before pasting several lines, word separators for
   double-click; swap the middle and right mouse buttons, hide the pointer while typing; ask before
   closing a tab, pane or the window while a program is running

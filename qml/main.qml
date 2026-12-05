@@ -33,6 +33,9 @@ ApplicationWindow {
         id: settings
         // The profile new tabs use (a file name in the "profiles" folder, see src/profiles.rs).
         property string defaultProfile: ""
+        // Reopen the last tabs and panes on startup (see saveSession), and what was open.
+        property bool restoreSession: false
+        property string lastSession: ""
         // Terminal settings (font, colors, cursor, scrollback, command, bell) live in profiles. The
         // keys below marked "(profile)" are from older versions: they become the first profile,
         // "Default", and aren't used after that.
@@ -357,11 +360,14 @@ ApplicationWindow {
         tabs.setProperty(page.index, "zoomed", zoomed !== null);
     }
 
-    function splitPane(pane, orientation) {
+    // `directory` and `profileId` are for restoring a session; by default the new pane follows
+    // the split one. Returns the new pane.
+    function splitPane(pane, orientation, directory, profileId) {
         const page = pane.tabPage;
         unzoom(page);
-        const directory = settings.newTabsInCurrentDirectory ? pane.view.session.currentDirectory() : "";
-        const newPane = createPane(page, directory, false, pane.profileId);
+        if (directory === undefined)
+            directory = settings.newTabsInCurrentDirectory ? pane.view.session.currentDirectory() : "";
+        const newPane = createPane(page, directory, false, profileId || pane.profileId);
         const owner = pane.ownerSplit;
         if (owner && owner.orientation === orientation) {
             // Same direction as the surrounding split: just add a neighbor.
@@ -394,6 +400,7 @@ ApplicationWindow {
         }
         page.paneCount = page.panes().length;
         Qt.callLater(() => newPane.view.forceActiveFocus());
+        return newPane;
     }
 
     // Close a pane on the user's request, asking first if a program is still running in it.
@@ -839,11 +846,12 @@ ApplicationWindow {
         views.itemAt(index).updateTitle();
     }
 
-    // A new tab with the given profile (the default one if none is given).
-    function newTab(profileId) {
+    // A new tab with the given profile (the default one if none is given), in `directory` if given.
+    function newTab(profileId, directory) {
         // New tabs can start in the current tab's folder.
-        const directory = settings.newTabsInCurrentDirectory && currentView
-                          ? currentView.session.currentDirectory() : "";
+        if (directory === undefined)
+            directory = settings.newTabsInCurrentDirectory && currentView
+                        ? currentView.session.currentDirectory() : "";
         tabs.append({ uid: nextUid++, title: "", titleShort: "", titleShortest: "", customTitle: "",
                       directory: directory, profile: profileId || defaultProfileId, bell: false,
                       zoomed: false });
@@ -858,6 +866,10 @@ ApplicationWindow {
             // sizes itself from its first tab and errors out when there is none.
             if (tabs.count === 1) {
                 saveGeometry();
+                // The last terminal was closed on purpose: start fresh next time (quitting still
+                // closes the window, which would save the session again).
+                settings.lastSession = "";
+                sessionEnded = true;
                 Qt.quit();
             }
             else
@@ -906,6 +918,141 @@ ApplicationWindow {
             }
         }
         saveGeometry();
+        saveSession();
+    }
+
+    // --- Restore session: the tabs, their split panes (sizes, folders, profiles) and custom
+    // titles are saved when the window closes (and every 30 s, in case of a crash), and reopened
+    // on the next start. Each pane starts a new shell in its folder; programs aren't restored.
+
+    // A tab's layout as plain data: { directory, profile } for a pane, or { orientation,
+    // children: [{ size (fraction), ...node }] } for a split.
+    function paneTree(item, page) {
+        if (item.isTerminalPane)
+            return { directory: item.view.session.currentDirectory(), profile: item.profileId };
+        const horizontal = item.orientation === Qt.Horizontal;
+        // A zoomed tab is saved with its sizes from before zooming.
+        const saved = page.zoomSizes;
+        const sizeOf = child => {
+            const before = saved.find(s => s.item === child);
+            const w = before ? before.width : child.width, h = before ? before.height : child.height;
+            return horizontal ? w : h;
+        };
+        const children = [];
+        for (let i = 0; i < item.count; ++i)
+            children.push(sizeOf(item.itemAt(i)));
+        const total = Math.max(1, children.reduce((a, b) => a + b, 0));
+        return {
+            orientation: horizontal ? "horizontal" : "vertical",
+            children: children.map((size, i) => Object.assign({ size: size / total }, paneTree(item.itemAt(i), page)))
+        };
+    }
+
+    // Set when the last tab was closed: nothing to save any more.
+    property bool sessionEnded: false
+
+    function saveSession() {
+        if (sessionEnded)
+            return;
+        if (!settings.restoreSession) {
+            settings.lastSession = "";
+            return;
+        }
+        const saved = [];
+        for (let i = 0; i < tabs.count; ++i) {
+            const page = views.itemAt(i);
+            if (page && page.root)
+                saved.push({ customTitle: tabs.get(i).customTitle, tree: paneTree(page.root, page) });
+        }
+        settings.lastSession = JSON.stringify({ current: tabBar.currentIndex, tabs: saved });
+    }
+
+    Timer {
+        interval: 30000
+        repeat: true
+        running: settings.restoreSession
+        onTriggered: window.saveSession()
+    }
+
+    function firstPaneOf(node) {
+        return node.children ? firstPaneOf(node.children[0]) : node;
+    }
+
+    // Tabs whose split panes are built once the window has its size (see restoreSession).
+    property var pendingLayouts: []
+
+    // Reopen the last session's tabs. Returns false if there is nothing to restore.
+    function restoreSession() {
+        if (!settings.restoreSession)
+            return false;
+        const data = parseJson(settings.lastSession, null);
+        if (!data || !Array.isArray(data.tabs) || data.tabs.length === 0)
+            return false;
+        const layouts = [];
+        for (const tab of data.tabs) {
+            const first = firstPaneOf(tab.tree);
+            newTab(first.profile || "", first.directory || "");
+            const index = tabs.count - 1;
+            if (tab.customTitle)
+                tabs.setProperty(index, "customTitle", String(tab.customTitle));
+            if (tab.tree.children)
+                layouts.push({ page: views.itemAt(index), tree: tab.tree });
+        }
+        tabBar.currentIndex = Math.max(0, Math.min(tabs.count - 1, data.current || 0));
+        pendingLayouts = layouts;
+        layoutTimer.start();
+        return true;
+    }
+
+    // Split the panes of the restored tabs, then size them, outermost split first.
+    Timer {
+        id: layoutTimer
+        interval: 50
+        onTriggered: {
+            for (const layout of window.pendingLayouts) {
+                window.buildTree(layout.page.root, layout.tree);
+                // Tabs not shown yet have no size; every tab gets the size of the tab area.
+                const area = layout.page.parent;
+                window.sizeTree(layout.page.root, layout.tree, area.width, area.height);
+                // The first pane is the active one (splitting focused the newest).
+                layout.page.activePane = layout.page.panes()[0];
+                layout.page.updateTitle();
+            }
+            window.pendingLayouts = [];
+            // Building the splits moved the focus; give it back to the current tab's first pane.
+            if (window.currentPage)
+                Qt.callLater(() => window.currentPage.panes()[0].view.forceActiveFocus());
+        }
+    }
+
+    // Turn `pane` into the split described by `node`: first its siblings, then their own splits.
+    function buildTree(pane, node) {
+        if (!node.children)
+            return;
+        const orientation = node.orientation === "vertical" ? Qt.Vertical : Qt.Horizontal;
+        const panes = [pane];
+        for (let i = 1; i < node.children.length; ++i) {
+            const first = firstPaneOf(node.children[i]);
+            panes.push(splitPane(panes[i - 1], orientation, first.directory || "", first.profile || ""));
+        }
+        for (let i = 0; i < panes.length; ++i)
+            buildTree(panes[i], node.children[i]);
+    }
+
+    // Give the items of a rebuilt split their saved shares of `width` x `height`.
+    function sizeTree(item, node, width, height) {
+        if (!node.children || item.isTerminalPane)
+            return;
+        const horizontal = node.orientation !== "vertical";
+        for (let i = 0; i < item.count && i < node.children.length; ++i) {
+            const child = item.itemAt(i), share = Math.max(0.05, Number(node.children[i].size) || 0);
+            const w = horizontal ? width * share : width, h = horizontal ? height : height * share;
+            if (horizontal)
+                child.SplitView.preferredWidth = w;
+            else
+                child.SplitView.preferredHeight = h;
+            sizeTree(child, node.children[i], w, h);
+        }
     }
 
     // Move a tab to another position (its terminals keep running); it stays the current tab.
@@ -948,7 +1095,8 @@ ApplicationWindow {
         else
             show();
         trackGeometry = true;
-        newTab();
+        if (!restoreSession())
+            newTab();
     }
 
     ListModel { id: tabs }
@@ -1988,7 +2136,7 @@ ApplicationWindow {
         // let the search field find a page by the settings on it.
         readonly property var categories: [
             { group: "Application", name: "Startup", icon: "system-run", page: 0,
-              keywords: "window size maximized remember columns rows launch" },
+              keywords: "window size maximized remember columns rows launch restore session reopen tabs last time" },
             { group: "Application", name: "Interaction", icon: "input-mouse", page: 1,
               keywords: "mouse clipboard copy paste selection select word separators double click "
                         + "swap middle right button pointer hide close confirm ask" },
@@ -2050,6 +2198,7 @@ ApplicationWindow {
             families = session ? session.monospaceFamilies() : [];
             swapBox.checked = settings.swapMouseButtons;
             rememberRadio.checked = settings.windowStartup === "remember";
+            restoreSessionBox.checked = settings.restoreSession;
             maximizedRadio.checked = settings.windowStartup === "maximized";
             fixedRadio.checked = settings.windowStartup === "fixed";
             columnsBox.value = settings.initialColumns;
@@ -2226,6 +2375,7 @@ ApplicationWindow {
         function loadDefaults() {
             stopRecording();
             rememberRadio.checked = true;
+            restoreSessionBox.checked = false;
             columnsBox.value = 80;
             rowsBox.value = 24;
             tabBarBox.currentIndex = 0;
@@ -2442,7 +2592,7 @@ ApplicationWindow {
 
         function state() {
             return JSON.stringify([
-                rememberRadio.checked, maximizedRadio.checked, fixedRadio.checked,
+                rememberRadio.checked, maximizedRadio.checked, fixedRadio.checked, restoreSessionBox.checked,
                 columnsBox.value, rowsBox.value, tabBarBox.currentIndex, tabTitleField.text,
                 newTabsDirBox.checked, confirmCloseBox.checked,
                 swapBox.checked, copyOnSelectBox.checked, warnPasteBox.checked,
@@ -2458,6 +2608,7 @@ ApplicationWindow {
         function apply() {
             storeProfileControls();
             settings.swapMouseButtons = swapBox.checked;
+            settings.restoreSession = restoreSessionBox.checked;
             settings.windowStartup = maximizedRadio.checked ? "maximized"
                                    : fixedRadio.checked ? "fixed" : "remember";
             settings.initialColumns = columnsBox.value;
@@ -2894,6 +3045,20 @@ ApplicationWindow {
                                       + "(80 × 24 is the classic terminal size). Takes effect the next time it starts."
                                     : "The window opens with the size it had when you last used it, maximized "
                                       + "if it was maximized."
+                        }
+
+                        SectionHeader { text: "Tabs" }
+                        Item { implicitWidth: 1 }
+                        CheckBox {
+                            id: restoreSessionBox
+                            text: "Reopen the tabs and panes from last time"
+                        }
+                        Item { implicitWidth: 1 }
+                        FieldHint {
+                            text: "Tabs, split panes (with their sizes), folders, profiles and tab titles "
+                                  + "come back; each terminal starts a new shell in its folder (programs "
+                                  + "that were running aren't restarted). Closing the last tab yourself "
+                                  + "starts fresh next time."
                         }
                     }
                 }
