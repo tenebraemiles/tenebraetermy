@@ -99,6 +99,8 @@ ApplicationWindow {
         { id: "previous-tab", name: "Previous tab" },
         { id: "rename-tab", name: "Rename tab" },
         { id: "find", name: "Find" },
+        { id: "clear-scrollback", name: "Clear scrollback" },
+        { id: "save-output", name: "Save output as…" },
         { id: "copy", name: "Copy" },
         { id: "paste", name: "Paste" },
         { id: "zoom-in", name: "Increase font size" },
@@ -414,6 +416,8 @@ ApplicationWindow {
         case "previous-tab": cycleTab(-1); break;
         case "rename-tab": renameTab(pane.tabPage.index); break;
         case "find": pane.openSearch(); break;
+        case "clear-scrollback": pane.view.session.clearScrollback(); break;
+        case "save-output": saveOutputDialog.saveFor(pane); break;
         case "split-left-right": splitPane(pane, Qt.Horizontal); break;
         case "split-top-bottom": splitPane(pane, Qt.Vertical); break;
         case "close-pane": Qt.callLater(requestClosePane, pane); break;
@@ -1619,6 +1623,32 @@ ApplicationWindow {
         }
     }
 
+    // "Save Output As…": all the text of a terminal (scrollback and screen) to a file.
+    FileDialog {
+        id: saveOutputDialog
+
+        property Item pane: null
+
+        function saveFor(target) {
+            pane = target;
+            const name = "terminal-output-" + Qt.formatDateTime(new Date(), "yyyy-MM-dd-HHmm") + ".txt";
+            selectedFile = currentFolder.toString().replace(/\/$/, "") + "/" + name;
+            open();
+        }
+
+        title: "Save Output As"
+        fileMode: FileDialog.SaveFile
+        nameFilters: ["Text files (*.txt)", "All files (*)"]
+        defaultSuffix: "txt"
+        currentFolder: StandardPaths.writableLocation(StandardPaths.DocumentsLocation)
+        onAccepted: {
+            const error = pane ? pane.view.session.saveOutput(window.urlToPath(selectedFile)) : "";
+            if (error !== "")
+                confirmDialog.ask("Couldn't Save the Output", error, "OK", "dialog-ok", null, null);
+        }
+        onRejected: if (pane) pane.view.forceActiveFocus()
+    }
+
     FolderDialog {
         id: folderDialog
         parentWindow: settingsDialog
@@ -1719,6 +1749,20 @@ ApplicationWindow {
             enabled: contextMenu.visible
             // Open after the menu has closed, so its focus handling doesn't take focus back.
             onTriggered: Qt.callLater(contextMenu.target.openSearch)
+        }
+        Action {
+            text: "Clear Scroll&back"
+            icon.name: "edit-clear-history"
+            shortcut: window.shortcutFor("clear-scrollback")
+            enabled: contextMenu.visible
+            onTriggered: contextMenu.target.view.session.clearScrollback()
+        }
+        Action {
+            text: "Sa&ve Output As…"
+            icon.name: "document-save-as"
+            shortcut: window.shortcutFor("save-output")
+            enabled: contextMenu.visible
+            onTriggered: Qt.callLater(saveOutputDialog.saveFor, contextMenu.target)
         }
         // Switch this terminal to another profile.
         Menu {

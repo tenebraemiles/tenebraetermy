@@ -115,6 +115,17 @@ pub mod qobject {
         #[qinvokable]
         fn paste(self: Pin<&mut TerminalSession>);
 
+        /// Forget the lines scrolled out of view (the screen stays).
+        #[qinvokable]
+        #[cxx_name = "clearScrollback"]
+        fn clear_scrollback(self: Pin<&mut TerminalSession>);
+
+        /// Write all the output (scrollback and screen) to a text file. Returns "" on success,
+        /// otherwise the error.
+        #[qinvokable]
+        #[cxx_name = "saveOutput"]
+        fn save_output(self: &TerminalSession, path: &QString) -> QString;
+
         /// Paste this text (as with the clipboard: bracketed paste, multi-line warning).
         #[qinvokable]
         #[cxx_name = "pasteText"]
@@ -892,6 +903,35 @@ impl qobject::TerminalSession {
         self.paste_checked(text);
     }
 
+    fn clear_scrollback(mut self: Pin<&mut Self>) {
+        if let Some(terminal) = &self.terminal {
+            let mut term = terminal.term.lock();
+            term.selection = None;
+            term.grid_mut().clear_history();
+        }
+        self.as_mut().rust_mut().search_focus = None;
+        self.as_mut().update_scroll_state();
+        self.redraw_requested();
+    }
+
+    fn save_output(&self, path: &QString) -> QString {
+        let Some(terminal) = &self.terminal else { return QString::from("no terminal") };
+        let text = {
+            let term = terminal.term.lock();
+            let start = Point::new(term.topmost_line(), Column(0));
+            let end = Point::new(term.bottommost_line(), term.last_column());
+            term.bounds_to_string(start, end)
+        };
+        // No trailing spaces on lines, and no empty lines at the end (the unused screen).
+        let mut text: String = text.lines().map(str::trim_end).collect::<Vec<_>>().join("\n");
+        text.truncate(text.trim_end().len());
+        text.push('\n');
+        match std::fs::write(path.to_string(), text) {
+            Ok(()) => QString::default(),
+            Err(e) => QString::from(&e.to_string()),
+        }
+    }
+
     fn paste_text_checked(self: Pin<&mut Self>, text: &QString) {
         self.paste_checked(text.to_string());
     }
@@ -1321,6 +1361,8 @@ impl qobject::TerminalSession {
             | Action::PreviousTab
             | Action::RenameTab
             | Action::Find
+            | Action::ClearScrollback
+            | Action::SaveOutput
             | Action::SplitLeftRight
             | Action::SplitTopBottom
             | Action::ClosePane

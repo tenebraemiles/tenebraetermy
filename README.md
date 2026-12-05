@@ -53,7 +53,8 @@ Rendering uses Vulkan when it works on the machine. To force a backend, set `QSG
 ## Mouse and settings
 
 Right click opens a menu with **Copy**, **Paste**, **Split** and **Close Pane**, **Rename Tab…**,
-**Find…**, **Profile** (switch this terminal's profile) and **Settings…** (hold Shift in apps that
+**Find…**, **Clear Scrollback**, **Save Output As…** (all the text, scrollback included, to a text
+file), **Profile** (switch this terminal's profile) and **Settings…** (hold Shift in apps that
 use the mouse, like vim or htop). Middle click pastes from the clipboard.
 
 **Links** are underlined when you point at them: web addresses (`https://`, `ftp://`, `mailto:`,
@@ -217,6 +218,8 @@ Defaults below; the application shortcuts can be changed in **Settings → Keybo
 | Middle click on a tab          | Close tab                       |
 | Arrows / mouse wheel on tabs   | Scroll the tabs (when they don't all fit) |
 | Ctrl+Shift+F                   | Find (regex search bar)         |
+| Ctrl+Shift+K                   | Clear scrollback                |
+| Ctrl+Shift+S                   | Save output as…                 |
 | Ctrl+Shift+C / Ctrl+Shift+V    | Copy / paste clipboard          |
 | Shift+Insert                   | Paste clipboard                 |
 | Select with mouse              | Copy to primary selection       |
