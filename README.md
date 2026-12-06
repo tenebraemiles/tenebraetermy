@@ -130,6 +130,10 @@ ssh-agent).
 | --- | --- |
 | [![The SSH Sessions panel on the left: servers grouped as Home and Stellar, three of them from ~/.ssh/config](docs/screenshots/ssh-sessions.png)](docs/screenshots/ssh-sessions.png) | [![Edit Server: name, host, user, port, key file, jump host, group, profile and description](docs/screenshots/ssh-server-editor.png)](docs/screenshots/ssh-server-editor.png) |
 
+![The SSH Sessions panel on the right side, with the right-click menu of a server: open in a new
+tab, a split or a new window, edit, duplicate, copy the ssh command or
+remove](docs/screenshots/ssh-sessions-right.png)
+
 ## Settings
 
 **Settings** (right-click menu) opens its own window. Like Konsole, GNOME Terminal and Windows
@@ -211,7 +215,7 @@ to use the defaults, Cancel to keep your settings).
 | **Appearance** | **Colors** |
 | [![Settings, Appearance page: live preview, font, spacing and cursor](docs/screenshots/settings-appearance.png)](docs/screenshots/settings-appearance.png) | [![Settings, Colors page: built-in themes and background opacity](docs/screenshots/settings-colors.png)](docs/screenshots/settings-colors.png) |
 | **Behavior** | **Tabs & Panes** |
-| [![Settings, Behavior page: scrollback, scrolling and bell](docs/screenshots/settings-behavior.png)](docs/screenshots/settings-behavior.png) | [![Settings, Tabs & Panes page: tab bar and tab title format](docs/screenshots/settings-tabs.png)](docs/screenshots/settings-tabs.png) |
+| [![Settings, Behavior page: scrollback, scrolling and bell](docs/screenshots/settings-behavior.png)](docs/screenshots/settings-behavior.png) | [![Settings, Tabs & Panes page: tab bar, tab title format and the SSH sessions panel](docs/screenshots/settings-tabs.png)](docs/screenshots/settings-tabs.png) |
 
 **Ligatures** (Appearance page) with a font that has them, here Fira Code: the same code without
 and with them.
