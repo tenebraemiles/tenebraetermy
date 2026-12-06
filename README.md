@@ -68,6 +68,9 @@ application (the pointer becomes a hand while Ctrl is held); right-clicking one 
 and **Copy Link Address** to the menu. Punctuation and brackets around a link aren't part of it,
 and only common link types are opened (others can still be copied).
 
+![Right-clicking a web address in a README shows Open Link and Copy Link Address at the top of the
+menu; above it, ls --hyperlink lists files as links](docs/screenshots/links.png)
+
 **Drag and drop** files from a file manager (or links from a browser) onto a terminal to paste
 their paths, quoted for the shell where needed (`'/tmp/My Photos/beach day.png' notes.txt`); text
 dropped from other applications is pasted as it is. Nothing runs until you press Enter.
@@ -162,11 +165,19 @@ it. Both are enabled once something was changed (otherwise close with Cancel or 
 settings and the profile being edited; your other profiles and themes are kept (press OK or Apply
 to use the defaults, Cancel to keep your settings).
 
-| Appearance | Colors |
+| Startup | Interaction |
 | --- | --- |
+| [![Settings, Startup page: window size, reopening the last tabs and panes, and the drop-down terminal](docs/screenshots/settings-startup.png)](docs/screenshots/settings-startup.png) | [![Settings, Interaction page: selection, clipboard, mouse, closing and notifications](docs/screenshots/settings-interaction.png)](docs/screenshots/settings-interaction.png) |
+| **Appearance** | **Colors** |
 | [![Settings, Appearance page: live preview, font, spacing and cursor](docs/screenshots/settings-appearance.png)](docs/screenshots/settings-appearance.png) | [![Settings, Colors page: built-in themes and background opacity](docs/screenshots/settings-colors.png)](docs/screenshots/settings-colors.png) |
 | **Behavior** | **Tabs & Panes** |
 | [![Settings, Behavior page: scrollback, scrolling and bell](docs/screenshots/settings-behavior.png)](docs/screenshots/settings-behavior.png) | [![Settings, Tabs & Panes page: tab bar and tab title format](docs/screenshots/settings-tabs.png)](docs/screenshots/settings-tabs.png) |
+
+**Ligatures** (Appearance page) with a font that has them, here Fira Code: the same code without
+and with them.
+
+![The same line of code twice in Fira Code: above, -> != >= <= are separate characters; below, with
+ligatures on, they're drawn as arrows and math symbols, each still one cell wide](docs/screenshots/ligatures.png)
 
 ## Profiles
 
@@ -223,6 +234,9 @@ work with prompt themes that rewrite the prompt (Starship, oh-my-zsh, …), and 
 keeps a `DEBUG` trap you already have (e.g. bash-preexec). Shells that already send these
 sequences (fish 4, or a remote shell set up for another terminal) work without a script.
 
+![After cat src/main.rs, Copy Last Command Output selected the file's three lines (not the prompt
+or the command) and copied them](docs/screenshots/shell-integration.png)
+
 ## Images
 
 Programs can show images in the terminal with **Sixel** (e.g. `img2sixel`, `chafa -f sixel`,
@@ -233,6 +247,9 @@ scroll out of the scrollback). PNG and raw RGB(A) data (also zlib-compressed), c
 files and temporary files, placing an image again, deleting and the support query are understood.
 Image memory is limited (the oldest images are dropped first).
 
+![A color gradient shown with Sixel and a checkerboard shown with the kitty graphics protocol, each
+followed by the shell's output below it](docs/screenshots/images.png)
+
 ## Drop-down terminal
 
 Like Yakuake or Guake, Tenebraetermy can drop down from the top of the screen with a global
@@ -241,6 +258,9 @@ The shortcut (default **F12**; it also appears in KDE's Shortcuts settings) show
 or hides it; it can also hide by itself when you switch to another application. The window spans
 the screen's width at the height you choose (default 50 %), below a panel at the top if there is
 one. It needs a Wayland desktop with layer-shell support, such as KDE Plasma.
+
+![The drop-down terminal: a full-width strip at the top of the screen, without a window
+frame](docs/screenshots/drop-down.png)
 
 ## Notifications
 
