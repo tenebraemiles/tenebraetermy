@@ -3502,17 +3502,18 @@ ApplicationWindow {
 
                         SectionHeader { text: "Notifications" }
                         Item { implicitWidth: 1 }
+                        CheckBox {
+                            id: notifyCommandsBox
+                            text: "Notify when a command finishes in the background"
+                        }
+                        FormLabel { text: "If it ran at least:" }
                         RowLayout {
-                            CheckBox {
-                                id: notifyCommandsBox
-                                text: "Notify when a command finishes in the background, if it ran at least"
-                            }
+                            enabled: notifyCommandsBox.checked
                             SpinBox {
                                 id: notifySecondsBox
                                 from: 0
                                 to: 3600
                                 editable: true
-                                enabled: notifyCommandsBox.checked
                             }
                             Label { text: "seconds" }
                         }
