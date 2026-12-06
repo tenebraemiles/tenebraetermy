@@ -26,7 +26,7 @@ use alacritty_terminal::index::{Column, Line};
 use alacritty_terminal::term::Term;
 use alacritty_terminal::term::cell::Flags;
 use alacritty_terminal::tty::{ChildEvent, EventedPty, EventedReadWrite, Pty};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 
 use crate::images::{Graphics, ImageStore};
 use polling::{Event, PollMode, Poller};
@@ -62,6 +62,8 @@ pub(crate) struct ShellState {
     pub cell: AtomicU64,
     /// Set once an image was shown: the session then looks for image markers.
     pub images: AtomicBool,
+    /// The most rows an image covers (the session looks that far above the screen for one).
+    pub image_rows: AtomicU32,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -101,7 +103,7 @@ pub(crate) struct Scanner {
     prompts: u64,
     hostname: String,
     /// Images (Sixel, kitty graphics), stored in `images`; without a store they're dropped.
-    graphics: Graphics,
+    pub(crate) graphics: Graphics,
     images: Option<Box<dyn ImageStore + Send>>,
     /// Cell size in device pixels.
     pub cell: (u32, u32),
@@ -112,6 +114,16 @@ pub(crate) struct Scanner {
 }
 
 impl Scanner {
+    /// Where the scanner would first need to look at `chunk`: the first ESC that starts an
+    /// OSC, DCS or APC (or ends the chunk, as one might follow), or 0 while in the middle of a
+    /// sequence. None if the whole chunk can pass through unchanged.
+    fn first_special(&self, chunk: &[u8]) -> Option<usize> {
+        if !matches!(self.state, State::Ground) {
+            return Some(0);
+        }
+        memchr::memchr_iter(ESC, chunk).find(|&at| matches!(chunk.get(at + 1), None | Some(b']' | b'P' | b'_')))
+    }
+
     pub(crate) fn new() -> Self {
         Self {
             state: State::Ground,
@@ -152,6 +164,15 @@ impl Scanner {
     pub(crate) fn process(&mut self, input: &[u8], out: &mut Vec<u8>, events: &mut Vec<ShellEvent>) {
         let mut i = 0;
         while i < input.len() {
+            // Plain text (the usual case) is copied in bulk, up to the next ESC.
+            if matches!(self.state, State::Ground) {
+                let next = memchr::memchr(ESC, &input[i..]).map_or(input.len(), |at| i + at);
+                out.extend_from_slice(&input[i..next]);
+                i = next;
+                if i == input.len() {
+                    break;
+                }
+            }
             let byte = input[i];
             match std::mem::replace(&mut self.state, State::Ground) {
                 State::Ground => {
@@ -419,11 +440,14 @@ pub(crate) struct ScanReader {
     scanner: Scanner,
     pending: VecDeque<u8>,
     state: Arc<ShellState>,
+    /// Reused buffer for the scanner's output.
+    scratch: Vec<u8>,
 }
 
 impl Read for ScanReader {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
         loop {
+            // Output held back from an earlier read (rewritten sequences can be longer).
             if !self.pending.is_empty() {
                 let n = buf.len().min(self.pending.len());
                 for (slot, byte) in buf.iter_mut().zip(self.pending.drain(..n)) {
@@ -431,18 +455,21 @@ impl Read for ScanReader {
                 }
                 return Ok(n);
             }
-            let mut raw = vec![0; buf.len().max(1)];
-            let n = self.file.read(&mut raw)?;
+            let n = self.file.read(buf)?;
             if n == 0 {
                 return Ok(0);
             }
-            let mut out = Vec::with_capacity(n + 64);
-            let mut events = Vec::new();
+            // Usually there's nothing to look at: the bytes are already where they belong.
+            let Some(start) = self.scanner.first_special(&buf[..n]) else { return Ok(n) };
+
             let cell = self.state.cell.load(Ordering::Relaxed);
             if cell != 0 {
                 self.scanner.cell = ((cell >> 32) as u32, cell as u32);
             }
-            self.scanner.process(&raw[..n], &mut out, &mut events);
+            let mut out = std::mem::take(&mut self.scratch);
+            out.clear();
+            let mut events = Vec::new();
+            self.scanner.process(&buf[start..n], &mut out, &mut events);
             self.report(events);
             if !self.scanner.replies.is_empty() {
                 use std::io::Write;
@@ -451,10 +478,18 @@ impl Read for ScanReader {
                 }
             }
             if std::mem::take(&mut self.scanner.placed_image) {
+                self.state.image_rows.fetch_max(self.scanner.graphics.tallest, Ordering::Relaxed);
                 self.state.images.store(true, Ordering::Relaxed);
             }
-            self.pending.extend(out);
-            // Everything read may have been held back (an unfinished OSC 7/133): read on.
+            // The scanned part replaces the rest of the chunk; what doesn't fit waits.
+            let fit = out.len().min(buf.len() - start);
+            buf[start..start + fit].copy_from_slice(&out[..fit]);
+            self.pending.extend(&out[fit..]);
+            self.scratch = out;
+            if start + fit > 0 {
+                return Ok(start + fit);
+            }
+            // Everything read was held back (an unfinished sequence): read on.
         }
     }
 }
@@ -480,7 +515,7 @@ impl IntegratedPty {
     pub(crate) fn new(pty: Pty, state: Arc<ShellState>) -> io::Result<Self> {
         let file = pty.file().try_clone()?;
         let scanner = Scanner::with_images(Box::new(QtImages));
-        Ok(Self { pty, reader: ScanReader { file, scanner, pending: VecDeque::new(), state } })
+        Ok(Self { pty, reader: ScanReader { file, scanner, pending: VecDeque::new(), state, scratch: Vec::new() } })
     }
 }
 
@@ -709,5 +744,99 @@ mod tests {
             assert!(is_image_mark(uri), "split at {split}: {text:?}");
             assert!(scanner.placed_image);
         }
+    }
+
+    /// The reader gives the same output as the scanner on the whole stream, whatever the read
+    /// size: sequences split across reads, rewritten sequences longer than the space left.
+    #[test]
+    fn reader_matches_scanner() {
+        use std::io::Write;
+        let stream: &[u8] = b"plain \x1b[1mbold\x1b[0m\r\n\x1b]7;file:///tmp\x07\x1b]133;A\x07$ \x1b]133;B\x07ls\r\n\
+                              \x1b]133;C\x07a b c\r\n\x1b]133;D;0\x07\x1b]0;title\x07\x1b]133;A\x1b\\$ \x1b]133;B\x1b\\end\x1b";
+        let mut expected = Vec::new();
+        Scanner::new().process(stream, &mut expected, &mut Vec::new());
+        let path = std::env::temp_dir().join(format!("tenebraetermy-reader-{}", std::process::id()));
+        std::fs::File::create(&path).unwrap().write_all(stream).unwrap();
+        for size in [1, 2, 3, 5, 8, 13, 64, 4096] {
+            let state: Arc<ShellState> = Arc::default();
+            let mut reader = ScanReader {
+                file: File::open(&path).unwrap(),
+                scanner: Scanner::new(),
+                pending: VecDeque::new(),
+                state: state.clone(),
+                scratch: Vec::new(),
+            };
+            let (mut out, mut buf) = (Vec::new(), vec![0u8; size]);
+            while let Ok(n @ 1..) = reader.read(&mut buf) {
+                out.extend_from_slice(&buf[..n]);
+            }
+            assert_eq!(String::from_utf8_lossy(&out), String::from_utf8_lossy(&expected), "read size {size}");
+            assert_eq!(*state.directory.lock().unwrap(), Some(PathBuf::from("/tmp")));
+        }
+        std::fs::remove_file(&path).ok();
+    }
+
+    /// Typical terminal output: colored lines, like `ls --color` or a build log.
+    fn sample_output(megabytes: usize) -> Vec<u8> {
+        let line = b"\x1b[32mINFO\x1b[0m  src/session.rs:1234  \x1b[1mcompiling\x1b[0m tenebraetermy v0.1.0 (some/path/here) ok\r\n";
+        line.iter().copied().cycle().take(megabytes << 20).collect()
+    }
+
+    /// Output throughput through the PTY reader (run with
+    /// `cargo test --release -- --ignored --nocapture bench_`).
+    #[test]
+    #[ignore]
+    fn bench_reader_throughput() {
+        use std::io::Write;
+        use std::time::Instant;
+        let path = std::env::temp_dir().join(format!("tenebraetermy-bench-{}", std::process::id()));
+        std::fs::File::create(&path).unwrap().write_all(&sample_output(64)).unwrap();
+        let mut buf = vec![0u8; 0x10_0000];
+
+        let mut file = File::open(&path).unwrap();
+        let start = Instant::now();
+        let mut total = 0;
+        while let Ok(n @ 1..) = file.read(&mut buf) {
+            total += n;
+        }
+        let plain = start.elapsed();
+
+        let mut reader = ScanReader {
+            file: File::open(&path).unwrap(),
+            scanner: Scanner::new(),
+            pending: VecDeque::new(),
+            state: Arc::default(),
+            scratch: Vec::new(),
+        };
+        let start = Instant::now();
+        let mut scanned = 0;
+        while let Ok(n @ 1..) = reader.read(&mut buf) {
+            scanned += n;
+        }
+        let through = start.elapsed();
+        std::fs::remove_file(&path).ok();
+        assert_eq!(total, scanned);
+        let mbps = |t: std::time::Duration| total as f64 / (1 << 20) as f64 / t.as_secs_f64();
+        println!("plain file read: {:.0} MB/s; through ScanReader: {:.0} MB/s", mbps(plain), mbps(through));
+    }
+
+    /// Output throughput into the terminal (parser and grid), for comparison.
+    #[test]
+    #[ignore]
+    fn bench_parser_throughput() {
+        use alacritty_terminal::event::VoidListener;
+        use alacritty_terminal::term::Config;
+        use alacritty_terminal::vte::ansi::Processor;
+        use std::time::Instant;
+        use crate::terminal::TermSize;
+        let data = sample_output(64);
+        let mut term = Term::new(Config::default(), &TermSize { columns: 200, lines: 60 }, VoidListener);
+        let mut parser: Processor = Processor::new();
+        let start = Instant::now();
+        for chunk in data.chunks(0x10_0000) {
+            parser.advance(&mut term, chunk);
+        }
+        let t = start.elapsed();
+        println!("parser into the grid: {:.0} MB/s", data.len() as f64 / (1 << 20) as f64 / t.as_secs_f64());
     }
 }

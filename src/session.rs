@@ -949,8 +949,6 @@ impl TerminalSession {
 
     /// Find the image markers on and just above the screen, and publish where to draw them.
     fn update_images(mut self: Pin<&mut Self>) {
-        // Images taller than this many rows above the view aren't looked for.
-        const MAX_ROWS_ABOVE: i32 = 500;
         let json = {
             let this = &*self;
             let (Some(terminal), Some(frame)) = (this.terminal.as_ref(), this.frame.as_ref()) else { return };
@@ -965,7 +963,9 @@ impl TerminalSession {
             let offset = grid.display_offset() as i32;
             let top = -offset;
             let bottom = top + grid.screen_lines() as i32 - 1;
-            let first = (top - MAX_ROWS_ABOVE).max(term.topmost_line().0);
+            // An image starting above the screen can reach into it: look as far up as the tallest.
+            let tallest = terminal.shell.image_rows.load(Ordering::Relaxed) as i32;
+            let first = (top - tallest).max(term.topmost_line().0);
             let mut placed = Vec::new();
             for line in first..=bottom {
                 let row = &grid[Line(line)];

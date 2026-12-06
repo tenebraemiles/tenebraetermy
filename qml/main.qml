@@ -1542,15 +1542,6 @@ ApplicationWindow {
                         const title = status > 0 ? "Command failed (exit status " + status + ")" : "Command finished";
                         window.notifyFrom(pane, title, "It ran for " + window.durationText(seconds) + ".");
                     }
-                    function onOutputReceived() {
-                        const page = pane.tabPage;
-                        page.lastOutput = Date.now();
-                        page.silenceArmed = true;
-                        if (page.monitorActivity && !page.activityNotified && window.paneHidden(pane)) {
-                            page.activityNotified = true;
-                            window.notifyFrom(pane, "Activity", "New output.");
-                        }
-                    }
                     function onScreenLinesChanged() { window.applyFixedSize(pane) }
                     function onPasteConfirmationRequested(lines) {
                         confirmDialog.ask("Paste " + lines + " Lines?",
@@ -1559,6 +1550,22 @@ ApplicationWindow {
                                           "Paste", "edit-paste",
                                           () => view.session.confirmPaste(true),
                                           () => view.session.confirmPaste(false));
+                    }
+                }
+
+                // Output, for activity and silence monitoring: only listened to while the tab
+                // monitors one of them (no script runs per update otherwise).
+                Connections {
+                    target: view.session
+                    enabled: pane.tabPage.monitorActivity || pane.tabPage.monitorSilence
+                    function onOutputReceived() {
+                        const page = pane.tabPage;
+                        page.lastOutput = Date.now();
+                        page.silenceArmed = true;
+                        if (page.monitorActivity && !page.activityNotified && window.paneHidden(pane)) {
+                            page.activityNotified = true;
+                            window.notifyFrom(pane, "Activity", "New output.");
+                        }
                     }
                 }
 

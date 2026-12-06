@@ -104,6 +104,8 @@ pub(crate) struct Graphics {
     /// Store ids of this terminal's images.
     owned: Vec<u32>,
     placements: u32,
+    /// The most rows any image placed here covers (how far above the screen to look for one).
+    pub(crate) tallest: u32,
 }
 
 impl Graphics {
@@ -125,6 +127,7 @@ impl Graphics {
             fit: false,
         };
         self.placements += 1;
+        self.tallest = self.tallest.max(mark.rows);
         place(out, mark, After::NextLine, self.placements);
     }
 
@@ -274,6 +277,7 @@ impl Graphics {
         };
         self.placements += 1;
         let after = if number('C') == 1 { After::Stay } else { After::Right };
+        self.tallest = self.tallest.max(mark.rows);
         place(out, mark, after, self.placements);
     }
 }

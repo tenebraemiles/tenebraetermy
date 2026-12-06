@@ -3,7 +3,8 @@
 //! Everything here runs on the CPU; the Qt RHI renderer (`terminalview.cpp`) uploads the
 //! resulting instance buffer and glyph pixels and draws them in a single instanced draw call.
 
-use std::collections::HashMap;
+// The caches' keys are our own (not attacker-controlled), so a fast hasher is safe.
+use rustc_hash::FxHashMap as HashMap;
 
 use alacritty_terminal::Term;
 use alacritty_terminal::event::EventListener;
@@ -16,6 +17,8 @@ use alacritty_terminal::vte::ansi::{CursorShape, NamedColor, Rgb};
 use crate::atlas::{Atlas, AtlasFull};
 use crate::boxdraw;
 use crate::colors::{self, Palette};
+use cosmic_text::CacheKey;
+
 use crate::font::{CellMetrics, FontStyle, Fonts, ShapedGlyph};
 
 const KIND_RECT: f32 = 0.0;
@@ -78,7 +81,8 @@ pub(crate) struct FrameBuilder {
     backgrounds: Vec<Instance>,
     glyphs: Vec<Instance>,
     overlays: Vec<Instance>,
-    shaped: Vec<(ShapedGlyph, f32)>,
+    /// The current cell's glyphs, placed: atlas key and whole-pixel position (reused buffer).
+    placed: Vec<(CacheKey, i32, i32)>,
     /// Search matches in and around the viewport, in grid order.
     matches: Vec<Match>,
     /// Draw ligatures (for fonts that have them, e.g. Fira Code): runs of symbols are shaped
@@ -98,10 +102,10 @@ impl FrameBuilder {
             backgrounds: Vec::new(),
             glyphs: Vec::new(),
             overlays: Vec::new(),
-            shaped: Vec::new(),
+            placed: Vec::new(),
             matches: Vec::new(),
             ligatures: false,
-            ligature_cells: HashMap::new(),
+            ligature_cells: HashMap::default(),
         }
     }
 
@@ -241,7 +245,7 @@ impl FrameBuilder {
         self.clear_color = default_bg;
 
         self.find_ligatures(term, offset);
-        let mut shaped = std::mem::take(&mut self.shaped);
+        let mut placed = std::mem::take(&mut self.placed);
         let mut cursor_width = m.width;
         let matches = std::mem::take(&mut self.matches);
         let mut next_match = 0;
@@ -333,19 +337,19 @@ impl FrameBuilder {
                 }
             }
 
-            shaped.clear();
+            // Exact (fractional) pen positions: each glyph is rasterized for its sub-pixel offset
+            // and lands on whole pixels, so it stays sharp. Placed straight from the caches.
+            placed.clear();
+            let baseline = y + m.baseline;
             match self.ligature_cells.get(&(row, col)) {
                 // Part of a ligature: this cell's share of the run's glyphs (maybe none).
-                Some(glyphs) => shaped.extend_from_slice(glyphs),
-                None => shaped.extend(
-                    self.fonts.shape(cell.c, cell.zerowidth(), FontStyle::new(bold, italic)).iter().map(|g| (g.clone(), 0.0)),
+                Some(glyphs) => placed.extend(glyphs.iter().map(|(g, dx)| g.place(x + dx, baseline))),
+                None => placed.extend(
+                    self.fonts.shape(cell.c, cell.zerowidth(), FontStyle::new(bold, italic)).iter().map(|g| g.place(x, baseline)),
                 ),
             }
 
-            for (sg, dx) in &shaped {
-                // Exact (fractional) pen position: the glyph is rasterized for that sub-pixel
-                // offset and lands on whole pixels, so it stays sharp.
-                let (key, gx, gy) = sg.place(x + dx, y + m.baseline);
+            for &(key, gx, gy) in &placed {
                 let Some(ag) = self.atlas.get(key, &mut self.fonts)? else {
                     continue;
                 };
@@ -369,7 +373,7 @@ impl FrameBuilder {
                 });
             }
         }
-        self.shaped = shaped;
+        self.placed = placed;
         self.matches = matches;
 
         // Non-block cursors are drawn on top.
@@ -401,5 +405,58 @@ impl FrameBuilder {
         }
 
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use alacritty_terminal::event::VoidListener;
+    use alacritty_terminal::term::Config;
+    use alacritty_terminal::vte::ansi::Processor;
+    use std::time::Instant;
+
+    use crate::terminal::TermSize;
+
+    /// A full 200x60 screen of colored text.
+    fn full_screen() -> Term<VoidListener> {
+        let mut term = Term::new(Config::default(), &TermSize { columns: 200, lines: 60 }, VoidListener);
+        let mut parser: Processor = Processor::new();
+        let line = "\x1b[32mfn\x1b[0m \x1b[1mmain\x1b[0m() -> Result<(), Error> { let x = a != b && c >= d; println!(\"{x}\"); } // \x1b[3mcomment\x1b[0m ";
+        for _ in 0..60 {
+            let text: String = line.chars().cycle().take(260).collect();
+            parser.advance(&mut term, text.as_bytes());
+            parser.advance(&mut term, b"\r\n");
+        }
+        term
+    }
+
+    /// Time to build one frame (run with `cargo test --release -- --ignored --nocapture bench_`).
+    #[test]
+    #[ignore]
+    fn bench_frame_build() {
+        let term = full_screen();
+        let palette = Palette::default();
+        for ligatures in [false, true] {
+            let mut frame = FrameBuilder::new("", 16.0);
+            frame.ligatures = ligatures;
+            let options = || FrameOptions {
+                focused: true,
+                padding: 4.0,
+                cursor_visible: true,
+                search: None,
+                search_focus: None,
+                link: None,
+            };
+            // Warm up the glyph caches and atlas.
+            frame.build(&term, &palette, options());
+            let frames = 300;
+            let start = Instant::now();
+            for _ in 0..frames {
+                frame.build(&term, &palette, options());
+            }
+            let per_frame = start.elapsed().as_secs_f64() * 1000.0 / frames as f64;
+            println!("frame build (200x60, ligatures {ligatures}): {per_frame:.3} ms, {} instances", frame.instances.len());
+        }
     }
 }

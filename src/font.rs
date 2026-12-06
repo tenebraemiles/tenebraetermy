@@ -3,7 +3,8 @@
 //! Built on cosmic-text, which provides system font discovery (fontdb),
 //! automatic font fallback, HarfBuzz-compatible shaping and swash rasterization.
 
-use std::collections::HashMap;
+// The caches' keys are our own (not attacker-controlled), so a fast hasher is safe.
+use rustc_hash::FxHashMap as HashMap;
 use std::sync::{LazyLock, Mutex};
 
 use cosmic_text::{
@@ -174,6 +175,8 @@ pub(crate) struct Fonts {
     size: f32,
     pub metrics: CellMetrics,
     char_cache: HashMap<(char, FontStyle), Vec<ShapedGlyph>>,
+    /// ASCII characters (most of what terminals show) by style and code, without hashing.
+    ascii_cache: Vec<Option<Vec<ShapedGlyph>>>,
     shape_cache: HashMap<(String, FontStyle), Vec<ShapedGlyph>>,
     /// Ligatures of symbol runs (see `ligatures`); None when the font has none for the run.
     run_cache: HashMap<(String, FontStyle), Option<Vec<CellGlyphs>>>,
@@ -197,9 +200,10 @@ impl Fonts {
                 stroke: 1.0,
                 strikeout_offset: 1.0,
             },
-            char_cache: HashMap::new(),
-            shape_cache: HashMap::new(),
-            run_cache: HashMap::new(),
+            char_cache: HashMap::default(),
+            ascii_cache: vec![None; 4 * 128],
+            shape_cache: HashMap::default(),
+            run_cache: HashMap::default(),
         };
         fonts.set_font(family, size);
         fonts
@@ -225,6 +229,7 @@ impl Fonts {
     pub(crate) fn set_size(&mut self, size: f32) {
         self.size = size.clamp(4.0, 200.0);
         self.char_cache.clear();
+        self.ascii_cache.fill(None);
         self.shape_cache.clear();
         self.run_cache.clear();
         self.swash.image_cache.clear();
@@ -310,6 +315,14 @@ impl Fonts {
     /// Shape the text of a single cell (a base char plus any combining characters).
     pub(crate) fn shape(&mut self, c: char, zerowidth: Option<&[char]>, style: FontStyle) -> &[ShapedGlyph] {
         match zerowidth {
+            None | Some([]) if c.is_ascii() => {
+                let slot = style as usize * 128 + c as usize;
+                if self.ascii_cache[slot].is_none() {
+                    let glyphs = self.shape_uncached(c.encode_utf8(&mut [0; 4]), style, false);
+                    self.ascii_cache[slot] = Some(glyphs);
+                }
+                self.ascii_cache[slot].as_deref().unwrap_or_default()
+            },
             None | Some([]) => {
                 if !self.char_cache.contains_key(&(c, style)) {
                     let glyphs =

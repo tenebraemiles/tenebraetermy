@@ -3,7 +3,8 @@
 //! The texture itself lives in the Qt RHI renderer (`terminalview.cpp`). This module decides where
 //! each glyph goes and queues pixel uploads, which the renderer copies to the GPU every frame.
 
-use std::collections::HashMap;
+// The caches' keys are our own (not attacker-controlled), so a fast hasher is safe.
+use rustc_hash::FxHashMap as HashMap;
 
 use cosmic_text::CacheKey;
 
