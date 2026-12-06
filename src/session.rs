@@ -381,6 +381,21 @@ pub mod qobject {
         #[cxx_name = "saveProfiles"]
         fn save_profiles(self: &TerminalSession, profiles: &QString) -> QString;
 
+        /// The SSH session manager's servers, as JSON `{hosts: [...]}` (see src/ssh_hosts.rs).
+        #[qinvokable]
+        #[cxx_name = "loadSshHosts"]
+        fn load_ssh_hosts(self: &TerminalSession) -> QString;
+
+        /// Save the SSH session manager's servers (JSON `{hosts: [...]}`). Returns "" or the error.
+        #[qinvokable]
+        #[cxx_name = "saveSshHosts"]
+        fn save_ssh_hosts(self: &TerminalSession, hosts: &QString) -> QString;
+
+        /// The shell command that connects to a server (JSON of one host), "" if it can't.
+        #[qinvokable]
+        #[cxx_name = "sshCommand"]
+        fn ssh_command(self: &TerminalSession, host: &QString) -> QString;
+
         /// Read a theme made for another terminal (iTerm2, Alacritty, Base16, Konsole, Windows
         /// Terminal) or exported from this one. Returns JSON `{name, colors}` or `{error}`.
         #[qinvokable]
@@ -1465,6 +1480,31 @@ impl TerminalSession {
         }
     }
 
+    fn load_ssh_hosts(&self) -> QString {
+        QString::from(&crate::ssh_hosts::load(&ssh_hosts_path()).to_string())
+    }
+
+    fn save_ssh_hosts(&self, hosts: &QString) -> QString {
+        let result = serde_json::from_str::<serde_json::Value>(&hosts.to_string())
+            .map_err(|e| e.to_string())
+            .and_then(|list| crate::ssh_hosts::save(&ssh_hosts_path(), &list).map_err(|e| e.to_string()));
+        match result {
+            Ok(()) => QString::default(),
+            Err(error) => {
+                log::error!("saving SSH hosts failed: {error}");
+                QString::from(&error)
+            },
+        }
+    }
+
+    fn ssh_command(&self, host: &QString) -> QString {
+        serde_json::from_str::<serde_json::Value>(&host.to_string())
+            .ok()
+            .and_then(|h| crate::ssh_hosts::command(&h))
+            .map(|c| QString::from(&c))
+            .unwrap_or_default()
+    }
+
     fn load_profiles(&self) -> QString {
         let profiles = crate::profiles::load(&profiles_dir());
         QString::from(&serde_json::to_string(&profiles).unwrap_or_else(|_| "[]".to_owned()))
@@ -1585,6 +1625,7 @@ impl TerminalSession {
             | Action::FocusPaneLeft
             | Action::FocusPaneRight
             | Action::FocusPaneUp
+            | Action::SshPanel
             | Action::FocusPaneDown => self.action_requested(&QString::from(action.id())),
             Action::Copy => self.as_mut().copy(),
             Action::Paste => self.as_mut().paste(),
@@ -1976,6 +2017,10 @@ impl FocusedMatch {
 /// Folder of the user's theme files, next to the settings file.
 fn user_themes_dir() -> std::path::PathBuf {
     crate::themes::directory(std::path::Path::new(&qobject::config_file_path().to_string()))
+}
+
+fn ssh_hosts_path() -> std::path::PathBuf {
+    crate::ssh_hosts::store_path(std::path::Path::new(&qobject::config_file_path().to_string()))
 }
 
 fn profiles_dir() -> std::path::PathBuf {

@@ -19,6 +19,7 @@ mod profiles;
 mod session;
 mod shell_integration;
 mod shortcuts;
+mod ssh_hosts;
 mod terminal;
 mod theme_import;
 mod themes;

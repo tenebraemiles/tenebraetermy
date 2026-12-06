@@ -106,6 +106,30 @@ start; closing one of several windows leaves its tabs out, as it's already gone.
 | --- | --- |
 | [![Right-clicking a tab: Move Tab to New Window and New Window in the tab menu](docs/screenshots/move-tab-menu.png)](docs/screenshots/move-tab-menu.png) | [![The moved tab, still split, in a new window: the log and git status output are still there](docs/screenshots/move-tab-window.png)](docs/screenshots/move-tab-window.png) |
 
+## SSH sessions
+
+**Ctrl+Shift+H** (or the server button on the tab bar) opens the **SSH Sessions** panel beside the
+terminals: on the left by default, or on the right (Settings → Tabs & Panes). It slides in from its
+side; the length of the animation can be set, or the animation turned off. Drag its edge to make it
+wider.
+
+It lists the servers from your `~/.ssh/config` (each `Host` alias, opened with `ssh <alias>`, so
+all its options apply) and the ones you add with **+**: name, host, user, port, key file, jump
+host, group, description and the profile to open it with (e.g. a red theme for production).
+Servers are grouped, searchable (type, then Enter connects to the first match), and the description
+shows as a tooltip. Double-click or Enter opens a server in a new tab; right-click to open it in a
+split or a new window, edit, duplicate, copy its `ssh` command or remove it. Restored sessions
+reconnect.
+
+Your `~/.ssh/config` is only read: for its servers, Tenebraetermy keeps just the group,
+description and profile. The rest is stored in `~/.config/tenebraetermy/ssh-hosts.json`, and only
+the path to a key: never passwords, passphrases or keys (ssh asks for them, or uses your
+ssh-agent).
+
+| The panel | Adding or editing a server |
+| --- | --- |
+| [![The SSH Sessions panel on the left: servers grouped as Home and Stellar, three of them from ~/.ssh/config](docs/screenshots/ssh-sessions.png)](docs/screenshots/ssh-sessions.png) | [![Edit Server: name, host, user, port, key file, jump host, group, profile and description](docs/screenshots/ssh-server-editor.png)](docs/screenshots/ssh-server-editor.png) |
+
 ## Settings
 
 **Settings** (right-click menu) opens its own window. Like Konsole, GNOME Terminal and Windows
@@ -315,6 +339,7 @@ previous / next match, wrapping around; **Esc** closes the search.
 | `src/font.rs`, `atlas.rs`, `boxdraw.rs` | Fonts, glyph atlas packing, procedural box drawing |
 | `src/colors.rs`         | Color themes and color resolution                              |
 | `src/shortcuts.rs`      | Configurable shortcut actions and their defaults               |
+| `src/ssh_hosts.rs`      | SSH sessions: `~/.ssh/config` hosts, saved servers, ssh command |
 | `shaders/`              | GLSL shaders, compiled by `qsb` at build time                  |
 | `assets/`               | App icon (detailed + small-size SVG), `.desktop` entry          |
 | `scripts/install-user.sh` | Per-user install of binary, icons and launcher entry         |
@@ -330,6 +355,7 @@ Defaults below; the application shortcuts can be changed in **Settings → Keybo
 | ------------------------------ | ------------------------------- |
 | Ctrl+Shift+T                   | New tab                         |
 | Ctrl+Shift+N                   | New window                      |
+| Ctrl+Shift+H                   | SSH sessions panel              |
 | Ctrl+Shift+W                   | Close tab                       |
 | Ctrl+PageDown / Ctrl+Tab       | Next tab                        |
 | Ctrl+PageUp / Ctrl+Shift+Tab   | Previous tab                    |

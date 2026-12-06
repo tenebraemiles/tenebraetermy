@@ -41,10 +41,11 @@ pub(crate) enum Action {
     FocusPaneRight,
     FocusPaneUp,
     FocusPaneDown,
+    SshPanel,
 }
 
 impl Action {
-    pub(crate) const ALL: [Action; 32] = [
+    pub(crate) const ALL: [Action; 33] = [
         Action::NewTab,
         Action::NewWindow,
         Action::CloseTab,
@@ -77,6 +78,7 @@ impl Action {
         Action::FocusPaneRight,
         Action::FocusPaneUp,
         Action::FocusPaneDown,
+        Action::SshPanel,
     ];
 
     pub(crate) fn id(self) -> &'static str {
@@ -113,6 +115,7 @@ impl Action {
             Action::FocusPaneRight => "focus-pane-right",
             Action::FocusPaneUp => "focus-pane-up",
             Action::FocusPaneDown => "focus-pane-down",
+            Action::SshPanel => "ssh-panel",
         }
     }
 
@@ -163,6 +166,8 @@ impl Action {
             Action::FocusPaneRight => &["Alt+Right"],
             Action::FocusPaneUp => &["Alt+Up"],
             Action::FocusPaneDown => &["Alt+Down"],
+            // H for hosts.
+            Action::SshPanel => &["Ctrl+Shift+H"],
         }
     }
 }

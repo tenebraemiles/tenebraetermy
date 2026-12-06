@@ -39,7 +39,8 @@ pub(crate) fn url_regex() -> RegexSearch {
 
 /// The link at a cell: an OSC 8 hyperlink if the program set one there, otherwise a URL in the text.
 pub(crate) fn link_at<T>(term: &Term<T>, regex: &mut RegexSearch, point: Point) -> Option<Link> {
-    if point.line < term.topmost_line() || point.line > term.bottommost_line() {
+    // The point may be from before a resize (the pointer resting on a terminal that got smaller).
+    if point.line < term.topmost_line() || point.line > term.bottommost_line() || point.column >= term.columns() {
         return None;
     }
     hyperlink_at(term, point).or_else(|| url_at(term, regex, point))
@@ -141,6 +142,14 @@ mod tests {
         let link = link_at(&term, &mut regex, at(1, 3)).unwrap();
         assert_eq!(link.uri, "https://example.com/a/very/long/path");
         assert_eq!((link.start, link.end), (at(0, 0), at(1, 15)));
+    }
+
+    #[test]
+    fn points_outside_the_grid_have_no_link() {
+        let mut regex = url_regex();
+        let term = term("https://example.com", 20);
+        assert!(link_at(&term, &mut regex, at(0, 20)).is_none());
+        assert!(link_at(&term, &mut regex, at(9, 0)).is_none());
     }
 
     #[test]
