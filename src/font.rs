@@ -26,10 +26,10 @@ const PREFERRED_FAMILIES: &[&str] = &[
 ];
 
 /// Default font size in points (KDE's standard monospace size).
-pub const DEFAULT_FONT_SIZE: f32 = 10.0;
+pub(crate) const DEFAULT_FONT_SIZE: f32 = 10.0;
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
-pub enum FontStyle {
+pub(crate) enum FontStyle {
     Regular,
     Bold,
     Italic,
@@ -37,7 +37,7 @@ pub enum FontStyle {
 }
 
 impl FontStyle {
-    pub fn new(bold: bool, italic: bool) -> Self {
+    pub(crate) fn new(bold: bool, italic: bool) -> Self {
         match (bold, italic) {
             (false, false) => Self::Regular,
             (true, false) => Self::Bold,
@@ -49,7 +49,7 @@ impl FontStyle {
 
 /// A shaped glyph, positioned relative to the cell origin's baseline.
 #[derive(Clone)]
-pub struct ShapedGlyph {
+pub(crate) struct ShapedGlyph {
     /// The glyph as laid out relative to the cell's origin on the baseline. Its exact on-screen
     /// position (and so the sub-pixel variant to rasterize) is resolved when drawing.
     pub glyph: cosmic_text::LayoutGlyph,
@@ -58,17 +58,17 @@ pub struct ShapedGlyph {
 impl ShapedGlyph {
     /// Rasterization key and whole-pixel position for this glyph with the cell's baseline origin
     /// at (`x`, `y`): the fractional part of `x` selects a sub-pixel-shifted rasterization.
-    pub fn place(&self, x: f32, y: f32) -> (CacheKey, i32, i32) {
+    pub(crate) fn place(&self, x: f32, y: f32) -> (CacheKey, i32, i32) {
         let physical = self.glyph.physical((x, y), 1.0);
         (physical.cache_key, physical.x, physical.y)
     }
 }
 
 /// The glyphs drawn in one cell, each with the x offset to draw it with.
-pub type CellGlyphs = Vec<(ShapedGlyph, f32)>;
+pub(crate) type CellGlyphs = Vec<(ShapedGlyph, f32)>;
 
 /// A rasterized glyph bitmap in RGBA8 (premultiplied).
-pub struct RasterGlyph {
+pub(crate) struct RasterGlyph {
     pub width: u32,
     pub height: u32,
     pub left: i32,
@@ -78,7 +78,7 @@ pub struct RasterGlyph {
 }
 
 #[derive(Clone, Copy, Debug)]
-pub struct CellMetrics {
+pub(crate) struct CellMetrics {
     pub width: f32,
     pub height: f32,
     /// Distance from the top of the cell to the baseline.
@@ -108,7 +108,7 @@ static SHARED: LazyLock<SharedFonts> = LazyLock::new(|| {
 
 /// Font metrics from the GUI toolkit for a font at a pixel size.
 #[derive(Clone, Copy, Debug)]
-pub struct ReferenceMetrics {
+pub(crate) struct ReferenceMetrics {
     pub advance: f32,
     pub ascent: f32,
     pub descent: f32,
@@ -120,12 +120,12 @@ static REFERENCE_METRICS: std::sync::OnceLock<ReferenceMetricsFn> = std::sync::O
 
 /// Use the GUI toolkit's metrics (when available) for cell width, baseline and line height, so the
 /// terminal's text is sized and spaced exactly like the same font elsewhere on the desktop.
-pub fn set_reference_metrics(provider: ReferenceMetricsFn) {
+pub(crate) fn set_reference_metrics(provider: ReferenceMetricsFn) {
     let _ = REFERENCE_METRICS.set(provider);
 }
 
 /// Load the system font database ahead of time (e.g. on a background thread at startup).
-pub fn preload() {
+pub(crate) fn preload() {
     LazyLock::force(&SHARED);
 }
 
@@ -134,12 +134,12 @@ fn system() -> std::sync::MutexGuard<'static, FontSystem> {
 }
 
 /// The family used when none is configured (or the configured one isn't installed).
-pub fn default_family() -> String {
+pub(crate) fn default_family() -> String {
     SHARED.family.clone()
 }
 
 /// Installed monospaced font families that can display text, sorted and deduplicated.
-pub fn monospace_families() -> Vec<String> {
+pub(crate) fn monospace_families() -> Vec<String> {
     let mut system = system();
     let candidates: Vec<(cosmic_text::fontdb::ID, String)> = system
         .db()
@@ -163,7 +163,7 @@ pub fn monospace_families() -> Vec<String> {
     families
 }
 
-pub struct Fonts {
+pub(crate) struct Fonts {
     swash: SwashCache,
     family: String,
     /// Extra space between lines, in device pixels (setting "line spacing").
@@ -181,7 +181,7 @@ pub struct Fonts {
 
 impl Fonts {
     /// `family` may be empty or uninstalled, in which case the default family is used.
-    pub fn new(family: &str, size: f32) -> Self {
+    pub(crate) fn new(family: &str, size: f32) -> Self {
         let mut fonts = Self {
             swash: SwashCache::new(),
             family: String::new(),
@@ -206,14 +206,14 @@ impl Fonts {
     }
 
     /// Change the font family and pixel size.
-    pub fn set_font(&mut self, family: &str, size: f32) {
+    pub(crate) fn set_font(&mut self, family: &str, size: f32) {
         self.family = resolve_family(family);
         (self.regular_weight, self.bold_weight) = family_weights(&self.family);
         self.set_size(size);
     }
 
     /// Extra space between lines in device pixels; the text stays vertically centered.
-    pub fn set_line_spacing(&mut self, px: f32) {
+    pub(crate) fn set_line_spacing(&mut self, px: f32) {
         let px = px.clamp(0.0, 200.0).round();
         if px != self.line_spacing {
             self.line_spacing = px;
@@ -222,7 +222,7 @@ impl Fonts {
     }
 
     /// Change the pixel size and recompute cell metrics. Invalidates shaping caches.
-    pub fn set_size(&mut self, size: f32) {
+    pub(crate) fn set_size(&mut self, size: f32) {
         self.size = size.clamp(4.0, 200.0);
         self.char_cache.clear();
         self.shape_cache.clear();
@@ -308,7 +308,7 @@ impl Fonts {
     }
 
     /// Shape the text of a single cell (a base char plus any combining characters).
-    pub fn shape(&mut self, c: char, zerowidth: Option<&[char]>, style: FontStyle) -> &[ShapedGlyph] {
+    pub(crate) fn shape(&mut self, c: char, zerowidth: Option<&[char]>, style: FontStyle) -> &[ShapedGlyph] {
         match zerowidth {
             None | Some([]) => {
                 if !self.char_cache.contains_key(&(c, style)) {
@@ -336,7 +336,7 @@ impl Fonts {
     /// cell, the glyphs to draw there and the x offset to draw them with (so each glyph lands on
     /// its own cell, whatever the font's advances). None if shaping the run as a whole gives the
     /// same glyphs as shaping each cell, i.e. the font has no ligature here.
-    pub fn ligatures(&mut self, run: &str, style: FontStyle) -> Option<&[CellGlyphs]> {
+    pub(crate) fn ligatures(&mut self, run: &str, style: FontStyle) -> Option<&[CellGlyphs]> {
         let key = (run.to_owned(), style);
         if !self.run_cache.contains_key(&key) {
             let shaped = self.ligatures_uncached(run, style);
@@ -409,7 +409,7 @@ impl Fonts {
     }
 
     /// Rasterize a glyph to premultiplied RGBA8. Returns `None` for empty glyphs.
-    pub fn rasterize(&mut self, key: CacheKey) -> Option<RasterGlyph> {
+    pub(crate) fn rasterize(&mut self, key: CacheKey) -> Option<RasterGlyph> {
         let image = self.swash.get_image_uncached(&mut system(), key)?;
         let width = image.placement.width;
         let height = image.placement.height;

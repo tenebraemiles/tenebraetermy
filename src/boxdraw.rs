@@ -39,7 +39,7 @@ fn arms(c: char) -> Option<[u8; 4]> {
 }
 
 /// Emits rectangles `(x, y, width, height, alpha)` for the character, if it is handled.
-pub fn draw(
+pub(crate) fn draw(
     c: char,
     x: f32,
     y: f32,

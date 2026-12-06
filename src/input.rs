@@ -3,49 +3,49 @@
 use alacritty_terminal::term::TermMode;
 
 /// Qt key codes (`Qt::Key`) and modifier flags (`Qt::KeyboardModifier`) used here.
-pub mod qt {
-    pub const KEY_ESCAPE: i32 = 0x0100_0000;
-    pub const KEY_TAB: i32 = 0x0100_0001;
-    pub const KEY_BACKTAB: i32 = 0x0100_0002;
-    pub const KEY_BACKSPACE: i32 = 0x0100_0003;
-    pub const KEY_RETURN: i32 = 0x0100_0004;
-    pub const KEY_ENTER: i32 = 0x0100_0005;
-    pub const KEY_INSERT: i32 = 0x0100_0006;
-    pub const KEY_DELETE: i32 = 0x0100_0007;
-    pub const KEY_HOME: i32 = 0x0100_0010;
-    pub const KEY_END: i32 = 0x0100_0011;
-    pub const KEY_LEFT: i32 = 0x0100_0012;
-    pub const KEY_UP: i32 = 0x0100_0013;
-    pub const KEY_RIGHT: i32 = 0x0100_0014;
-    pub const KEY_DOWN: i32 = 0x0100_0015;
-    pub const KEY_PAGE_UP: i32 = 0x0100_0016;
-    pub const KEY_PAGE_DOWN: i32 = 0x0100_0017;
-    pub const KEY_F1: i32 = 0x0100_0030;
-    pub const KEY_F12: i32 = 0x0100_003b;
-    pub const KEY_SPACE: i32 = 0x20;
+pub(crate) mod qt {
+    pub(crate) const KEY_ESCAPE: i32 = 0x0100_0000;
+    pub(crate) const KEY_TAB: i32 = 0x0100_0001;
+    pub(crate) const KEY_BACKTAB: i32 = 0x0100_0002;
+    pub(crate) const KEY_BACKSPACE: i32 = 0x0100_0003;
+    pub(crate) const KEY_RETURN: i32 = 0x0100_0004;
+    pub(crate) const KEY_ENTER: i32 = 0x0100_0005;
+    pub(crate) const KEY_INSERT: i32 = 0x0100_0006;
+    pub(crate) const KEY_DELETE: i32 = 0x0100_0007;
+    pub(crate) const KEY_HOME: i32 = 0x0100_0010;
+    pub(crate) const KEY_END: i32 = 0x0100_0011;
+    pub(crate) const KEY_LEFT: i32 = 0x0100_0012;
+    pub(crate) const KEY_UP: i32 = 0x0100_0013;
+    pub(crate) const KEY_RIGHT: i32 = 0x0100_0014;
+    pub(crate) const KEY_DOWN: i32 = 0x0100_0015;
+    pub(crate) const KEY_PAGE_UP: i32 = 0x0100_0016;
+    pub(crate) const KEY_PAGE_DOWN: i32 = 0x0100_0017;
+    pub(crate) const KEY_F1: i32 = 0x0100_0030;
+    pub(crate) const KEY_F12: i32 = 0x0100_003b;
+    pub(crate) const KEY_SPACE: i32 = 0x20;
 
-    pub const SHIFT: u32 = 0x0200_0000;
-    pub const CONTROL: u32 = 0x0400_0000;
-    pub const ALT: u32 = 0x0800_0000;
+    pub(crate) const SHIFT: u32 = 0x0200_0000;
+    pub(crate) const CONTROL: u32 = 0x0400_0000;
+    pub(crate) const ALT: u32 = 0x0800_0000;
 
-    pub const LEFT_BUTTON: i32 = 0x1;
-    pub const RIGHT_BUTTON: i32 = 0x2;
-    pub const MIDDLE_BUTTON: i32 = 0x4;
+    pub(crate) const LEFT_BUTTON: i32 = 0x1;
+    pub(crate) const RIGHT_BUTTON: i32 = 0x2;
+    pub(crate) const MIDDLE_BUTTON: i32 = 0x4;
 }
 
 #[derive(Clone, Copy, Default)]
-pub struct Mods(pub u32);
+pub(crate) struct Mods(pub u32);
 
 impl Mods {
-    pub fn shift(self) -> bool {
+    pub(crate) fn shift(self) -> bool {
         self.0 & qt::SHIFT != 0
     }
 
-    pub fn ctrl(self) -> bool {
+    pub(crate) fn ctrl(self) -> bool {
         self.0 & qt::CONTROL != 0
     }
 
-    pub fn alt(self) -> bool {
+    pub(crate) fn alt(self) -> bool {
         self.0 & qt::ALT != 0
     }
 
@@ -56,7 +56,7 @@ impl Mods {
 }
 
 /// Encode a key press for the PTY. Returns `None` when the key produces no input.
-pub fn encode_key(key: i32, mods: Mods, text: &str, mode: TermMode) -> Option<Vec<u8>> {
+pub(crate) fn encode_key(key: i32, mods: Mods, text: &str, mode: TermMode) -> Option<Vec<u8>> {
     let m = mods.param();
     let app_cursor = mode.contains(TermMode::APP_CURSOR);
 
@@ -141,7 +141,7 @@ fn control_code(c: char) -> Option<u8> {
 }
 
 /// Prepare clipboard text for pasting, honoring bracketed paste mode.
-pub fn encode_paste(text: &str, mode: TermMode) -> Vec<u8> {
+pub(crate) fn encode_paste(text: &str, mode: TermMode) -> Vec<u8> {
     if mode.contains(TermMode::BRACKETED_PASTE) {
         // Strip escape characters so pasted text can't terminate the bracket early.
         let clean: String = text.chars().filter(|&c| c != '\x1b').collect();
@@ -152,7 +152,7 @@ pub fn encode_paste(text: &str, mode: TermMode) -> Vec<u8> {
 }
 
 #[derive(Clone, Copy)]
-pub enum MouseAction {
+pub(crate) enum MouseAction {
     /// Qt button flag.
     Press(i32),
     Release(i32),
@@ -163,7 +163,7 @@ pub enum MouseAction {
 }
 
 /// Encode a mouse event for applications that requested mouse reporting.
-pub fn encode_mouse(
+pub(crate) fn encode_mouse(
     action: MouseAction,
     col: usize,
     line: usize,
@@ -221,7 +221,7 @@ pub fn encode_mouse(
 
 /// Quote a path (or any word) for a POSIX shell, only when needed: `my file` → `'my file'`,
 /// `it's` → `'it'\''s'`. Plain names stay as they are.
-pub fn shell_quote(word: &str) -> String {
+pub(crate) fn shell_quote(word: &str) -> String {
     let plain = |c: char| c.is_alphanumeric() || "_-./:@%+=,~".contains(c);
     if !word.is_empty() && word.chars().all(plain) {
         word.to_owned()

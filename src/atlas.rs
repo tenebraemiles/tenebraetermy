@@ -9,11 +9,11 @@ use cosmic_text::CacheKey;
 
 use crate::font::Fonts;
 
-pub const ATLAS_SIZE: u32 = 2048;
+pub(crate) const ATLAS_SIZE: u32 = 2048;
 const PADDING: u32 = 1;
 
 #[derive(Clone, Copy)]
-pub struct AtlasGlyph {
+pub(crate) struct AtlasGlyph {
     pub uv: [f32; 2],
     pub size: [f32; 2],
     pub left: f32,
@@ -28,7 +28,7 @@ struct Shelf {
 }
 
 #[derive(Default)]
-pub struct Atlas {
+pub(crate) struct Atlas {
     shelves: Vec<Shelf>,
     next_y: u32,
     glyphs: HashMap<CacheKey, Option<AtlasGlyph>>,
@@ -38,23 +38,23 @@ pub struct Atlas {
 }
 
 /// Returned when the atlas has no room left; the caller should clear and rebuild.
-pub struct AtlasFull;
+pub(crate) struct AtlasFull;
 
 impl Atlas {
     /// Forget every glyph, e.g. because the GPU texture was recreated or the atlas filled up.
-    pub fn clear(&mut self) {
+    pub(crate) fn clear(&mut self) {
         self.shelves.clear();
         self.next_y = 0;
         self.glyphs.clear();
         self.clear_uploads();
     }
 
-    pub fn clear_uploads(&mut self) {
+    pub(crate) fn clear_uploads(&mut self) {
         self.uploads.clear();
         self.upload_data.clear();
     }
 
-    pub fn get(&mut self, key: CacheKey, fonts: &mut Fonts) -> Result<Option<AtlasGlyph>, AtlasFull> {
+    pub(crate) fn get(&mut self, key: CacheKey, fonts: &mut Fonts) -> Result<Option<AtlasGlyph>, AtlasFull> {
         if let Some(glyph) = self.glyphs.get(&key) {
             return Ok(*glyph);
         }

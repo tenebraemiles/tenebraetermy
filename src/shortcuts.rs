@@ -8,7 +8,7 @@ use std::collections::HashMap;
 
 /// Something a shortcut can do. The string ids are stored in the user's settings.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Action {
+pub(crate) enum Action {
     NewTab,
     CloseTab,
     NextTab,
@@ -42,7 +42,7 @@ pub enum Action {
 }
 
 impl Action {
-    pub const ALL: [Action; 30] = [
+    pub(crate) const ALL: [Action; 30] = [
         Action::NewTab,
         Action::CloseTab,
         Action::NextTab,
@@ -75,7 +75,7 @@ impl Action {
         Action::FocusPaneDown,
     ];
 
-    pub fn id(self) -> &'static str {
+    pub(crate) fn id(self) -> &'static str {
         match self {
             Action::NewTab => "new-tab",
             Action::CloseTab => "close-tab",
@@ -110,12 +110,12 @@ impl Action {
         }
     }
 
-    pub fn from_id(id: &str) -> Option<Action> {
+    pub(crate) fn from_id(id: &str) -> Option<Action> {
         Action::ALL.into_iter().find(|a| a.id() == id)
     }
 
     /// Default shortcuts: the primary first, then an optional alternate.
-    pub fn defaults(self) -> &'static [&'static str] {
+    pub(crate) fn defaults(self) -> &'static [&'static str] {
         match self {
             Action::NewTab => &["Ctrl+Shift+T"],
             Action::CloseTab => &["Ctrl+Shift+W"],
@@ -158,7 +158,7 @@ impl Action {
 }
 
 /// Key sequence (portable text) → action.
-pub struct Shortcuts(HashMap<String, Action>);
+pub(crate) struct Shortcuts(HashMap<String, Action>);
 
 impl Default for Shortcuts {
     fn default() -> Self {
@@ -171,7 +171,7 @@ impl Default for Shortcuts {
 impl Shortcuts {
     /// Build from `(action id, key sequence)` pairs. Unknown ids and empty sequences are ignored;
     /// if a sequence is bound twice, the first binding wins.
-    pub fn from_bindings<'a>(bindings: impl IntoIterator<Item = (&'a str, &'a str)>) -> Self {
+    pub(crate) fn from_bindings<'a>(bindings: impl IntoIterator<Item = (&'a str, &'a str)>) -> Self {
         let mut map = HashMap::new();
         for (id, sequence) in bindings {
             if let (Some(action), false) = (Action::from_id(id), sequence.is_empty()) {
@@ -181,12 +181,12 @@ impl Shortcuts {
         Self(map)
     }
 
-    pub fn lookup(&self, sequence: &str) -> Option<Action> {
+    pub(crate) fn lookup(&self, sequence: &str) -> Option<Action> {
         self.0.get(sequence).copied()
     }
 
     /// The default bindings as `"id\tsequence"` entries (primary before alternate), for the UI.
-    pub fn default_entries() -> Vec<String> {
+    pub(crate) fn default_entries() -> Vec<String> {
         Action::ALL
             .iter()
             .flat_map(|a| a.defaults().iter().map(move |seq| format!("{}\t{seq}", a.id())))

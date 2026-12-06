@@ -29,7 +29,7 @@ use crate::colors::{self, THEME_COLOR_COUNT, ThemeColors};
 
 /// A user theme as exchanged with the interface: colors in `ThemeColors::to_list` order.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct UserTheme {
+pub(crate) struct UserTheme {
     pub id: String,
     pub name: String,
     pub colors: Vec<String>,
@@ -93,14 +93,14 @@ fn default_colors() -> ThemeColors {
 }
 
 /// Write one theme to a file in the readable format of the themes folder (for sharing).
-pub fn export(path: &Path, name: &str, colors: &[String]) -> io::Result<()> {
+pub(crate) fn export(path: &Path, name: &str, colors: &[String]) -> io::Result<()> {
     let parsed: Vec<Option<u32>> = colors.iter().map(|c| colors::parse_hex(c)).collect();
     let file = ThemeFile::from_colors(name.trim(), &ThemeColors::from_list(&parsed, &default_colors()));
     fs::write(path, serde_json::to_string_pretty(&file).map_err(io::Error::other)? + "\n")
 }
 
 /// The themes folder for a configuration file path.
-pub fn directory(config_file: &Path) -> PathBuf {
+pub(crate) fn directory(config_file: &Path) -> PathBuf {
     config_file.parent().unwrap_or(Path::new(".")).join("themes")
 }
 
@@ -130,7 +130,7 @@ fn read_theme(path: &Path) -> Option<UserTheme> {
 }
 
 /// All readable themes in the folder, sorted by name.
-pub fn load(dir: &Path) -> Vec<UserTheme> {
+pub(crate) fn load(dir: &Path) -> Vec<UserTheme> {
     let mut themes: Vec<UserTheme> = theme_files(dir).iter().filter_map(|p| read_theme(p)).collect();
     themes.sort_by_key(|t| t.name.to_lowercase());
     themes
@@ -153,7 +153,7 @@ pub(crate) fn slug(name: &str) -> String {
 /// Make the folder contain exactly these themes, one file each, named after the theme. Returns
 /// the themes with their (possibly new) ids, in the same order. Theme files that are not in the
 /// list are deleted; files that aren't valid themes are left alone.
-pub fn save(dir: &Path, themes: &[UserTheme]) -> io::Result<Vec<UserTheme>> {
+pub(crate) fn save(dir: &Path, themes: &[UserTheme]) -> io::Result<Vec<UserTheme>> {
     fs::create_dir_all(dir)?;
     let previous: HashSet<String> = load(dir).into_iter().map(|t| t.id).collect();
     // Built-in theme ids are reserved, so a user theme never shadows one.
@@ -208,7 +208,8 @@ mod tests {
 
     fn temp_dir(tag: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!("tenebraetermy-themes-{tag}-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&dir);
+        // Leftovers from an earlier run, if any.
+        fs::remove_dir_all(&dir).ok();
         dir
     }
 

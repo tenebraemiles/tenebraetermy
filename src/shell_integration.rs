@@ -32,7 +32,7 @@ use crate::images::{Graphics, ImageStore};
 use polling::{Event, PollMode, Poller};
 
 /// Address of the hyperlink that marks prompts (never shown or opened).
-pub const PROMPT_URI: &str = "tenebraetermy-prompt:";
+pub(crate) const PROMPT_URI: &str = "tenebraetermy-prompt:";
 
 const ESC: u8 = 0x1b;
 const BEL: u8 = 0x07;
@@ -43,7 +43,7 @@ const MAX_GRAPHIC: usize = 256 * 1024 * 1024;
 
 /// Something the shell reported.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub enum ShellEvent {
+pub(crate) enum ShellEvent {
     /// The current folder (OSC 7), if it's on this machine.
     Directory(PathBuf),
     /// A command started (OSC 133 C).
@@ -54,7 +54,7 @@ pub enum ShellEvent {
 
 /// What the shell reported, shared between the PTY reader and the session.
 #[derive(Default)]
-pub struct ShellState {
+pub(crate) struct ShellState {
     pub directory: Mutex<Option<PathBuf>>,
     /// Events not handled yet (the session takes them on its next update).
     pub events: Mutex<Vec<ShellEvent>>,
@@ -94,7 +94,7 @@ enum State {
 }
 
 /// Finds and rewrites the shell-integration sequences in the output (see the module docs).
-pub struct Scanner {
+pub(crate) struct Scanner {
     state: State,
     /// Whether the prompt mark (an OSC 8 hyperlink) is open.
     prompt_open: bool,
@@ -112,7 +112,7 @@ pub struct Scanner {
 }
 
 impl Scanner {
-    pub fn new() -> Self {
+    pub(crate) fn new() -> Self {
         Self {
             state: State::Ground,
             prompt_open: false,
@@ -126,7 +126,7 @@ impl Scanner {
         }
     }
 
-    pub fn with_images(images: Box<dyn ImageStore + Send>) -> Self {
+    pub(crate) fn with_images(images: Box<dyn ImageStore + Send>) -> Self {
         Self { images: Some(images), ..Self::new() }
     }
 
@@ -149,7 +149,7 @@ impl Scanner {
     }
 
     /// Process a chunk of output: what to pass to the terminal goes to `out`.
-    pub fn process(&mut self, input: &[u8], out: &mut Vec<u8>, events: &mut Vec<ShellEvent>) {
+    pub(crate) fn process(&mut self, input: &[u8], out: &mut Vec<u8>, events: &mut Vec<ShellEvent>) {
         let mut i = 0;
         while i < input.len() {
             let byte = input[i];
@@ -414,7 +414,7 @@ fn hostname() -> String {
 }
 
 /// Reads the shell's output and passes it on through the `Scanner`.
-pub struct ScanReader {
+pub(crate) struct ScanReader {
     file: File,
     scanner: Scanner,
     pending: VecDeque<u8>,
@@ -446,7 +446,9 @@ impl Read for ScanReader {
             self.report(events);
             if !self.scanner.replies.is_empty() {
                 use std::io::Write;
-                let _ = self.file.write_all(&std::mem::take(&mut self.scanner.replies));
+                if let Err(e) = self.file.write_all(&std::mem::take(&mut self.scanner.replies)) {
+                    log::warn!("couldn't answer a graphics command: {e}");
+                }
             }
             if std::mem::take(&mut self.scanner.placed_image) {
                 self.state.images.store(true, Ordering::Relaxed);
@@ -469,13 +471,13 @@ impl ScanReader {
 }
 
 /// The shell's PTY, with its output read through a `ScanReader`.
-pub struct IntegratedPty {
+pub(crate) struct IntegratedPty {
     pty: Pty,
     reader: ScanReader,
 }
 
 impl IntegratedPty {
-    pub fn new(pty: Pty, state: Arc<ShellState>) -> io::Result<Self> {
+    pub(crate) fn new(pty: Pty, state: Arc<ShellState>) -> io::Result<Self> {
         let file = pty.file().try_clone()?;
         let scanner = Scanner::with_images(Box::new(QtImages));
         Ok(Self { pty, reader: ScanReader { file, scanner, pending: VecDeque::new(), state } })
@@ -540,13 +542,13 @@ impl ImageStore for QtImages {
 }
 
 /// Whether a cell's hyperlink is a prompt mark.
-pub fn is_prompt_mark(uri: &str) -> bool {
+pub(crate) fn is_prompt_mark(uri: &str) -> bool {
     uri.starts_with(PROMPT_URI)
 }
 
 /// The prompts in the terminal (scrollback included), top to bottom: the line each starts on and
 /// the line it ends on.
-pub fn prompt_lines<T>(term: &Term<T>) -> Vec<(Line, Line)> {
+pub(crate) fn prompt_lines<T>(term: &Term<T>) -> Vec<(Line, Line)> {
     let grid = term.grid();
     let mut prompts: Vec<(Line, Line)> = Vec::new();
     let mut current: Option<String> = None;
@@ -576,7 +578,7 @@ pub fn prompt_lines<T>(term: &Term<T>) -> Vec<(Line, Line)> {
 
 /// The lines of the last finished command's output: after the previous prompt's command line
 /// (which may have wrapped) up to the line before the last prompt.
-pub fn last_output_lines<T>(term: &Term<T>) -> Option<(Line, Line)> {
+pub(crate) fn last_output_lines<T>(term: &Term<T>) -> Option<(Line, Line)> {
     let prompts = prompt_lines(term);
     let [.., (_, previous_end), (last_start, _)] = prompts[..] else { return None };
     let last_column = term.last_column();

@@ -3,6 +3,11 @@
 //! Each tab owns one session. The C++ `TerminalView` (a `QQuickRhiItem`) forwards input to it and
 //! pulls per-frame GPU geometry from it.
 
+// The cxx-qt bridge below generates `pub` items and fully qualified paths for the C++ side (and
+// needs `SessionRust` to be `pub`); in this program they're only used inside the crate. The bridge
+// doesn't accept attributes of its own, so these lints are allowed for this file.
+#![allow(unreachable_pub, unused_qualifications)]
+
 use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -541,7 +546,7 @@ fn fragment_shader() -> &'static [u8] {
 
 /// Forwards terminal events from the PTY thread to the session's Qt thread.
 #[derive(Clone)]
-pub struct EventProxy {
+pub(crate) struct EventProxy {
     thread: cxx_qt::CxxQtThread<TerminalSession>,
     wakeup_pending: Arc<AtomicBool>,
 }
@@ -571,6 +576,7 @@ struct Mouse {
     pending_link: Option<(Link, (usize, usize))>,
 }
 
+// `pub` because the bridge's generated code exposes it.
 pub struct SessionRust {
     title: QString,
     history_size: i32,
@@ -812,7 +818,7 @@ impl SessionRust {
     }
 }
 
-impl qobject::TerminalSession {
+impl TerminalSession {
     fn handle_term_event(mut self: Pin<&mut Self>, event: Event) {
         match event {
             Event::Wakeup => {
@@ -1932,7 +1938,7 @@ impl qobject::TerminalSession {
     }
 
     fn frame_clear_color(&self) -> u32 {
-        let c = self.frame.as_ref().map_or(crate::colors::BACKGROUND, |f| f.clear_color);
+        let c = self.frame.as_ref().map_or(colors::BACKGROUND, |f| f.clear_color);
         let alpha = (self.background_opacity * 255.0).round() as u32;
         alpha << 24 | (c.r as u32) << 16 | (c.g as u32) << 8 | c.b as u32
     }

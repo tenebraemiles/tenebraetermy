@@ -26,7 +26,7 @@ type Slots = [Option<u32>; THEME_COLOR_COUNT];
 
 /// A theme read from a file: its name and its colors (in `ThemeColors::to_list` order, as
 /// `#rrggbb`).
-pub fn import(path: &Path) -> Result<(String, Vec<String>), String> {
+pub(crate) fn import(path: &Path) -> Result<(String, Vec<String>), String> {
     let text = std::fs::read_to_string(path).map_err(|e| e.to_string())?;
     let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or("Imported theme");
     let extension = path.extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase();

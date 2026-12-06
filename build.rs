@@ -33,6 +33,49 @@ fn compile_shaders(out_dir: &Path) {
     }
 }
 
+/// Editors (qmlls) and qmllint read this QML module from target/cxxqt/qml_modules (exported by
+/// cxx-qt-build). TerminalView's base, Qt's QQuickRhiItem, has no QML type information there, so
+/// tools couldn't tell TerminalView is an Item (warnings about `width`, `Layout`, children...).
+/// Describe it in the exported type file. Only tools read that copy; the build doesn't.
+fn describe_rhi_item_for_tools() {
+    let out_dir = PathBuf::from(std::env::var("OUT_DIR").unwrap());
+    let target = std::env::var("CARGO_TARGET_DIR").map(PathBuf::from).ok().or_else(|| {
+        out_dir.ancestors().find(|dir| dir.join("CACHEDIR.TAG").exists() || dir.join(".rustc_info.json").exists())
+            .map(Path::to_path_buf)
+    });
+    let Some(target) = target else { return };
+    let types = target.join("cxxqt/qml_modules").join(QML_URI.replace('.', "/")).join("plugin.qmltypes");
+    let Ok(text) = std::fs::read_to_string(&types) else { return };
+    if text.contains("name: \"QQuickRhiItem\"") {
+        return;
+    }
+    let Some(end) = text.rfind('}') else { return };
+    let rhi_item = r#"    Component {
+        file: "qquickrhiitem.h"
+        name: "QQuickRhiItem"
+        accessSemantics: "reference"
+        prototype: "QQuickItem"
+        Property { name: "sampleCount"; type: "int"; read: "sampleCount"; write: "setSampleCount"; index: 0 }
+        Property { name: "alphaBlending"; type: "bool"; read: "alphaBlending"; write: "setAlphaBlending"; index: 1 }
+        Property { name: "mirrorVertically"; type: "bool"; read: "isMirrorVerticallyEnabled"; write: "setMirrorVertically"; index: 2 }
+        Property { name: "fixedColorBufferWidth"; type: "int"; read: "fixedColorBufferWidth"; write: "setFixedColorBufferWidth"; index: 3 }
+        Property { name: "fixedColorBufferHeight"; type: "int"; read: "fixedColorBufferHeight"; write: "setFixedColorBufferHeight"; index: 4 }
+    }
+"#;
+    if let Err(e) = std::fs::write(&types, format!("{}{}{}", &text[..end], rhi_item, &text[end..])) {
+        println!("cargo::warning=couldn't update {} for QML tools: {e}", types.display());
+    }
+
+    // QQuickItem comes from QtQuick: tools look for C++ base types in the module's dependencies.
+    let qmldir = types.with_file_name("qmldir");
+    if let Ok(text) = std::fs::read_to_string(&qmldir)
+        && !text.contains("depends QtQuick")
+        && let Err(e) = std::fs::write(&qmldir, format!("{text}depends QtQuick\n"))
+    {
+        println!("cargo::warning=couldn't update {} for QML tools: {e}", qmldir.display());
+    }
+}
+
 fn main() {
     let out_dir = PathBuf::from(std::env::var("OUT_DIR").unwrap());
     compile_shaders(&out_dir);
@@ -82,6 +125,7 @@ fn main() {
         })
     };
     builder.build();
+    describe_rhi_item_for_tools();
 
     println!("cargo::rerun-if-changed=cpp");
     println!("cargo::rerun-if-changed=assets");

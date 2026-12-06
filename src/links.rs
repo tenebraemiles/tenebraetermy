@@ -8,7 +8,7 @@ use alacritty_terminal::term::search::{RegexIter, RegexSearch};
 
 /// URLs in the text: a known scheme, then anything up to whitespace, quotes, brackets used as
 /// delimiters or control characters (the same rule as Alacritty's URL hints).
-pub const URL_PATTERN: &str = "(ipfs:|ipns:|magnet:|mailto:|gemini://|gopher://|https://|http://|news:|file:|git://|ssh:|ftp://)\
+pub(crate) const URL_PATTERN: &str = "(ipfs:|ipns:|magnet:|mailto:|gemini://|gopher://|https://|http://|news:|file:|git://|ssh:|ftp://)\
                                [^\u{0000}-\u{001F}\u{007F}-\u{009F}<>\"\\s{-}\\^⟨⟩`\\\\]+";
 
 /// Schemes that may be opened (with Ctrl+click or "Open Link"). Others, which programs could put
@@ -20,25 +20,25 @@ const OPENABLE_SCHEMES: &[&str] = &[
 
 /// A link and the cells it covers (inclusive, grid coordinates).
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Link {
+pub(crate) struct Link {
     pub uri: String,
     pub start: Point,
     pub end: Point,
 }
 
 impl Link {
-    pub fn openable(&self) -> bool {
+    pub(crate) fn openable(&self) -> bool {
         let uri = self.uri.to_ascii_lowercase();
         OPENABLE_SCHEMES.iter().any(|scheme| uri.starts_with(scheme))
     }
 }
 
-pub fn url_regex() -> RegexSearch {
+pub(crate) fn url_regex() -> RegexSearch {
     RegexSearch::new(URL_PATTERN).expect("valid URL pattern")
 }
 
 /// The link at a cell: an OSC 8 hyperlink if the program set one there, otherwise a URL in the text.
-pub fn link_at<T>(term: &Term<T>, regex: &mut RegexSearch, point: Point) -> Option<Link> {
+pub(crate) fn link_at<T>(term: &Term<T>, regex: &mut RegexSearch, point: Point) -> Option<Link> {
     if point.line < term.topmost_line() || point.line > term.bottommost_line() {
         return None;
     }

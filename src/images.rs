@@ -13,7 +13,7 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use base64::Engine;
 
 /// Address of the hyperlink that marks an image's top-left cell.
-pub const IMAGE_URI: &str = "tenebraetermy-image:";
+pub(crate) const IMAGE_URI: &str = "tenebraetermy-image:";
 
 /// Image ids, shared by all terminals (the store is shared).
 static NEXT_ID: AtomicU32 = AtomicU32::new(1);
@@ -23,7 +23,7 @@ fn next_id() -> u32 {
 }
 
 /// Where decoded images go.
-pub trait ImageStore {
+pub(crate) trait ImageStore {
     /// Store an image (`format`: 32 RGBA, 24 RGB, 100 PNG or another format the store reads),
     /// returning its size in pixels.
     fn store(&mut self, id: u32, format: u32, width: u32, height: u32, zlib: bool, data: &[u8]) -> Option<(u32, u32)>;
@@ -34,7 +34,7 @@ pub trait ImageStore {
 
 /// An image placed in the terminal, as recorded in its marker.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct ImageMark {
+pub(crate) struct ImageMark {
     pub id: u32,
     /// Size in cells.
     pub columns: u32,
@@ -54,7 +54,7 @@ impl ImageMark {
         )
     }
 
-    pub fn parse(uri: &str) -> Option<Self> {
+    pub(crate) fn parse(uri: &str) -> Option<Self> {
         let mut fields = uri.strip_prefix(IMAGE_URI)?.split(':').map(|f| f.parse::<u32>().ok());
         let mut next = || fields.next().flatten();
         Some(Self { id: next()?, columns: next()?, rows: next()?, width: next()?, height: next()?, fit: next()? != 0 })
@@ -62,7 +62,7 @@ impl ImageMark {
 }
 
 /// Whether a cell's hyperlink is an image marker.
-pub fn is_image_mark(uri: &str) -> bool {
+pub(crate) fn is_image_mark(uri: &str) -> bool {
     uri.starts_with(IMAGE_URI)
 }
 
@@ -96,7 +96,7 @@ fn place(out: &mut Vec<u8>, mark: ImageMark, after: After, sequence: u32) {
 
 /// Images for one terminal: kitty's pending chunks and image numbers.
 #[derive(Default)]
-pub struct Graphics {
+pub(crate) struct Graphics {
     /// A chunked kitty transmission (`m=1`): the first chunk's keys and the data so far.
     pending: Option<(HashMap<char, String>, Vec<u8>)>,
     /// kitty image numbers (`i=`) chosen by the program → store ids.
@@ -108,7 +108,7 @@ pub struct Graphics {
 
 impl Graphics {
     /// A Sixel image (`params`: the DCS parameters, `data`: what follows `q`).
-    pub fn sixel(&mut self, params: &[u8], data: &[u8], cell: (u32, u32), store: &mut dyn ImageStore, out: &mut Vec<u8>) {
+    pub(crate) fn sixel(&mut self, params: &[u8], data: &[u8], cell: (u32, u32), store: &mut dyn ImageStore, out: &mut Vec<u8>) {
         let transparent = params.split(|&b| b == b';').nth(1).is_some_and(|p| p == b"1");
         let Some((width, height, rgba)) = decode_sixel(data, transparent) else { return };
         let id = next_id();
@@ -129,7 +129,7 @@ impl Graphics {
     }
 
     /// A kitty graphics command (`body`: after `ESC _ G`). Replies to the program go to `reply`.
-    pub fn kitty(
+    pub(crate) fn kitty(
         &mut self,
         body: &[u8],
         cell: (u32, u32),
@@ -290,8 +290,11 @@ fn read_file(data: &[u8], temporary: bool) -> Option<Vec<u8>> {
     // Only files the protocol says may be deleted: in a temporary folder, with its marker name.
     let deletable = path.to_string_lossy().contains("tty-graphics-protocol")
         && (path.starts_with(std::env::temp_dir()) || path.starts_with("/dev/shm"));
-    if temporary && deletable {
-        let _ = std::fs::remove_file(&path);
+    if temporary
+        && deletable
+        && let Err(e) = std::fs::remove_file(&path)
+    {
+        log::debug!("couldn't delete {}: {e}", path.display());
     }
     Some(bytes)
 }
@@ -339,7 +342,7 @@ fn hls(h: u32, l: u32, s: u32) -> [u8; 3] {
 
 /// Decode Sixel data (after `q`) to RGBA. Pixels the image doesn't paint are transparent if
 /// `transparent` (P2 = 1), otherwise color register 0.
-pub fn decode_sixel(data: &[u8], transparent: bool) -> Option<(u32, u32, Vec<u8>)> {
+pub(crate) fn decode_sixel(data: &[u8], transparent: bool) -> Option<(u32, u32, Vec<u8>)> {
     const MAX_SIDE: usize = 16384;
     const MAX_PIXELS: usize = 50_000_000;
 

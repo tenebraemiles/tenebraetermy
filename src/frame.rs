@@ -31,7 +31,7 @@ const MAX_VISIBLE_MATCHES: usize = 10_000;
 /// One quad. Must match the vertex layout in `terminalview.cpp` and `shaders/terminal.vert`.
 #[repr(C)]
 #[derive(Clone, Copy)]
-pub struct Instance {
+pub(crate) struct Instance {
     pos: [f32; 2],
     size: [f32; 2],
     uv_pos: [f32; 2],
@@ -54,7 +54,7 @@ impl Instance {
 }
 
 /// How to draw a frame, beyond the terminal contents.
-pub struct FrameOptions<'a> {
+pub(crate) struct FrameOptions<'a> {
     /// Whether the view has keyboard focus (unfocused views show a hollow cursor).
     pub focused: bool,
     /// Space around the grid, in device pixels.
@@ -69,7 +69,7 @@ pub struct FrameOptions<'a> {
     pub link: Option<(Point, Point)>,
 }
 
-pub struct FrameBuilder {
+pub(crate) struct FrameBuilder {
     pub fonts: Fonts,
     pub atlas: Atlas,
     pub clear_color: Rgb,
@@ -89,7 +89,7 @@ pub struct FrameBuilder {
 }
 
 impl FrameBuilder {
-    pub fn new(family: &str, font_px: f32) -> Self {
+    pub(crate) fn new(family: &str, font_px: f32) -> Self {
         Self {
             fonts: Fonts::new(family, font_px),
             atlas: Atlas::default(),
@@ -105,37 +105,37 @@ impl FrameBuilder {
         }
     }
 
-    pub fn cell(&self) -> CellMetrics {
+    pub(crate) fn cell(&self) -> CellMetrics {
         self.fonts.metrics
     }
 
-    pub fn set_font_size(&mut self, px: f32) {
+    pub(crate) fn set_font_size(&mut self, px: f32) {
         self.fonts.set_size(px);
         self.atlas.clear();
     }
 
-    pub fn set_line_spacing(&mut self, px: f32) {
+    pub(crate) fn set_line_spacing(&mut self, px: f32) {
         self.fonts.set_line_spacing(px);
     }
 
-    pub fn set_font(&mut self, family: &str, px: f32) {
+    pub(crate) fn set_font(&mut self, family: &str, px: f32) {
         self.fonts.set_font(family, px);
         self.atlas.clear();
     }
 
     /// Raw bytes of the instance list, for upload to a GPU vertex buffer.
-    pub fn instance_bytes(&self) -> &[u8] {
+    pub(crate) fn instance_bytes(&self) -> &[u8] {
         // SAFETY: Instance is repr(C) and made only of f32s, so it has no padding.
         unsafe {
             std::slice::from_raw_parts(
                 self.instances.as_ptr().cast(),
-                std::mem::size_of_val(self.instances.as_slice()),
+                size_of_val(self.instances.as_slice()),
             )
         }
     }
 
     /// Build the frame from the terminal state. Call while holding the term lock.
-    pub fn build<T: EventListener>(&mut self, term: &Term<T>, palette: &Palette, options: FrameOptions) {
+    pub(crate) fn build<T: EventListener>(&mut self, term: &Term<T>, palette: &Palette, options: FrameOptions<'_>) {
         let FrameOptions { focused, padding, cursor_visible, search, search_focus, link } = options;
         self.atlas.clear_uploads();
         self.find_visible_matches(term, search);

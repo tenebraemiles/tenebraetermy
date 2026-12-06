@@ -8,7 +8,7 @@ const fn rgb(hex: u32) -> Rgb {
 }
 
 /// A terminal color theme. Colors are 0xRRGGBB.
-pub struct Theme {
+pub(crate) struct Theme {
     /// Stable id stored in the settings.
     pub id: &'static str,
     pub name: &'static str,
@@ -22,10 +22,10 @@ pub struct Theme {
     pub ansi: [u32; 16],
 }
 
-pub const DEFAULT_THEME: &str = "tenebrae";
+pub(crate) const DEFAULT_THEME: &str = "tenebrae";
 
 /// Built-in themes (all original). The first one is the default.
-pub const THEMES: &[Theme] = &[
+pub(crate) const THEMES: &[Theme] = &[
     // Deep night blue-black with periwinkle, cyan and magenta accents.
     Theme {
         id: "tenebrae",
@@ -114,7 +114,7 @@ pub const THEMES: &[Theme] = &[
 
 /// The colors of a theme, built-in or user-made. Colors are 0xRRGGBB.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct ThemeColors {
+pub(crate) struct ThemeColors {
     pub background: u32,
     pub foreground: u32,
     pub bright_foreground: u32,
@@ -124,7 +124,7 @@ pub struct ThemeColors {
 }
 
 /// Number of colors in a theme's color list (see `ThemeColors::to_list`).
-pub const THEME_COLOR_COUNT: usize = 21;
+pub(crate) const THEME_COLOR_COUNT: usize = 21;
 
 impl From<&Theme> for ThemeColors {
     fn from(theme: &Theme) -> Self {
@@ -143,7 +143,7 @@ impl ThemeColors {
     /// The colors as a list: background, foreground, cursor, selection, the 16 ANSI colors
     /// (normal then bright), and the bold-text foreground. This order is shared with the QML
     /// interface (theme cards and the theme editor).
-    pub fn to_list(self) -> [u32; THEME_COLOR_COUNT] {
+    pub(crate) fn to_list(self) -> [u32; THEME_COLOR_COUNT] {
         let mut list = [0; THEME_COLOR_COUNT];
         list[0] = self.background;
         list[1] = self.foreground;
@@ -155,7 +155,7 @@ impl ThemeColors {
     }
 
     /// The reverse of `to_list`. Missing or invalid entries keep the colors of `fallback`.
-    pub fn from_list(list: &[Option<u32>], fallback: &ThemeColors) -> Self {
+    pub(crate) fn from_list(list: &[Option<u32>], fallback: &ThemeColors) -> Self {
         let mut colors = fallback.to_list();
         for (slot, value) in colors.iter_mut().zip(list) {
             if let Some(value) = value {
@@ -176,30 +176,30 @@ impl ThemeColors {
 }
 
 /// Parse "#rrggbb" (or "rrggbb").
-pub fn parse_hex(text: &str) -> Option<u32> {
+pub(crate) fn parse_hex(text: &str) -> Option<u32> {
     let hex = text.trim().trim_start_matches('#');
     (hex.len() == 6).then(|| u32::from_str_radix(hex, 16).ok()).flatten()
 }
 
-pub fn to_hex(color: u32) -> String {
+pub(crate) fn to_hex(color: u32) -> String {
     format!("#{:06x}", color & 0xff_ffff)
 }
 
 /// The theme with this id, or the default one.
-pub fn theme(id: &str) -> &'static Theme {
+pub(crate) fn theme(id: &str) -> &'static Theme {
     THEMES.iter().find(|t| t.id == id).unwrap_or(&THEMES[0])
 }
 
 /// Background before any theme is applied (the default theme's).
-pub const BACKGROUND: Rgb = rgb(THEMES[0].background);
+pub(crate) const BACKGROUND: Rgb = rgb(THEMES[0].background);
 /// Search results: every match, and the focused one (the one the arrows move between).
 /// Bright enough with dark text to stand out on light and dark themes alike.
-pub const SEARCH_MATCH_BG: Rgb = rgb(0xe5c07b);
-pub const SEARCH_FOCUS_BG: Rgb = rgb(0xff8037);
-pub const SEARCH_FG: Rgb = rgb(0x111218);
+pub(crate) const SEARCH_MATCH_BG: Rgb = rgb(0xe5c07b);
+pub(crate) const SEARCH_FOCUS_BG: Rgb = rgb(0xff8037);
+pub(crate) const SEARCH_FG: Rgb = rgb(0x111218);
 
 /// All 269 terminal colors for one theme.
-pub struct Palette {
+pub(crate) struct Palette {
     colors: [Rgb; COUNT],
     selection: Rgb,
     /// Show bold text in the bright variant of its color (otherwise only the font is bold).
@@ -213,7 +213,7 @@ impl Default for Palette {
 }
 
 impl Palette {
-    pub fn new(theme: &ThemeColors) -> Self {
+    pub(crate) fn new(theme: &ThemeColors) -> Self {
         let mut colors = [Rgb::default(); COUNT];
         for (slot, &hex) in colors.iter_mut().zip(theme.ansi.iter()) {
             *slot = rgb(hex);
@@ -249,23 +249,23 @@ impl Palette {
         Self { colors, selection: rgb(theme.selection), bold_is_bright: true }
     }
 
-    pub fn selection(&self) -> Rgb {
+    pub(crate) fn selection(&self) -> Rgb {
         self.selection
     }
 }
 
-pub fn dim(c: Rgb) -> Rgb {
+pub(crate) fn dim(c: Rgb) -> Rgb {
     let f = |v: u8| (v as f32 * 0.66) as u8;
     Rgb { r: f(c.r), g: f(c.g), b: f(c.b) }
 }
 
 impl Palette {
     /// Look up an indexed color, honoring runtime overrides set via OSC sequences.
-    pub fn indexed(&self, overrides: &Colors, index: usize) -> Rgb {
+    pub(crate) fn indexed(&self, overrides: &Colors, index: usize) -> Rgb {
         overrides[index].unwrap_or(self.colors[index])
     }
 
-    pub fn resolve(&self, overrides: &Colors, color: Color) -> Rgb {
+    pub(crate) fn resolve(&self, overrides: &Colors, color: Color) -> Rgb {
         match color {
             Color::Spec(rgb) => rgb,
             Color::Indexed(i) => self.indexed(overrides, i as usize),
@@ -274,7 +274,7 @@ impl Palette {
     }
 
     /// Resolve a foreground color, applying bold-as-bright and dim attributes.
-    pub fn resolve_fg(&self, overrides: &Colors, color: Color, bold: bool, dimmed: bool) -> Rgb {
+    pub(crate) fn resolve_fg(&self, overrides: &Colors, color: Color, bold: bool, dimmed: bool) -> Rgb {
         let bold = bold && self.bold_is_bright;
         let color = match color {
             Color::Named(n) if bold && (n as usize) < 8 => Color::Indexed(n as u8 + 8),
@@ -289,7 +289,7 @@ impl Palette {
     }
 }
 
-pub fn to_f32(c: Rgb) -> [f32; 4] {
+pub(crate) fn to_f32(c: Rgb) -> [f32; 4] {
     [c.r as f32 / 255.0, c.g as f32 / 255.0, c.b as f32 / 255.0, 1.0]
 }
 
@@ -305,7 +305,7 @@ mod tests {
             assert_eq!(super::theme(theme.id).id, theme.id);
             assert_ne!(theme.foreground, theme.background, "{}: unreadable text", theme.id);
         }
-        assert_eq!(super::theme("no-such-theme").id, DEFAULT_THEME);
+        assert_eq!(theme("no-such-theme").id, DEFAULT_THEME);
     }
 
     #[test]

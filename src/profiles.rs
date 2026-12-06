@@ -21,10 +21,10 @@ use serde_json::{Map, Value};
 use crate::themes::slug;
 
 /// A profile as exchanged with the interface: `{"id": ..., "name": ..., <settings>}`.
-pub type Profile = Map<String, Value>;
+pub(crate) type Profile = Map<String, Value>;
 
 /// The profiles folder for a configuration file path.
-pub fn directory(config_file: &Path) -> PathBuf {
+pub(crate) fn directory(config_file: &Path) -> PathBuf {
     config_file.parent().unwrap_or(Path::new(".")).join("profiles")
 }
 
@@ -64,7 +64,7 @@ fn name_of(profile: &Profile) -> &str {
 }
 
 /// All readable profiles in the folder, sorted by name.
-pub fn load(dir: &Path) -> Vec<Profile> {
+pub(crate) fn load(dir: &Path) -> Vec<Profile> {
     let mut profiles: Vec<Profile> = profile_files(dir).iter().filter_map(|p| read_profile(p)).collect();
     profiles.sort_by_key(|p| name_of(p).to_lowercase());
     profiles
@@ -73,7 +73,7 @@ pub fn load(dir: &Path) -> Vec<Profile> {
 /// Make the folder contain exactly these profiles, one file each, named after the profile. Returns
 /// the profiles with their (possibly new) ids, in the same order. Profile files that are not in
 /// the list are deleted; files that aren't valid profiles are left alone.
-pub fn save(dir: &Path, profiles: &[Profile]) -> io::Result<Vec<Profile>> {
+pub(crate) fn save(dir: &Path, profiles: &[Profile]) -> io::Result<Vec<Profile>> {
     fs::create_dir_all(dir)?;
     let previous: HashSet<String> =
         load(dir).iter().filter_map(|p| p.get("id")?.as_str().map(str::to_owned)).collect();
@@ -127,7 +127,8 @@ mod tests {
 
     fn temp_dir(tag: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!("tenebraetermy-profiles-{tag}-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&dir);
+        // Leftovers from an earlier run, if any.
+        fs::remove_dir_all(&dir).ok();
         dir
     }
 

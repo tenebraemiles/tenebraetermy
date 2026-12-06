@@ -11,10 +11,8 @@ ApplicationWindow {
     id: window
 
     property int nextUid: 1
-    property Item currentPage: {
-        views.count; // re-evaluate when tabs are added or removed
-        return views.itemAt(tabBar.currentIndex);
-    }
+    // Uses the tab count, so it's re-evaluated when tabs are added or removed.
+    property Item currentPage: views.count > 0 ? views.itemAt(tabBar.currentIndex) : null
     // The focused pane of the current tab, and its terminal.
     property Item currentPane: currentPage ? currentPage.activePane : null
     property Item currentView: currentPane ? currentPane.view : null
@@ -1850,7 +1848,8 @@ ApplicationWindow {
                 property string displayTitle: ""
 
                 function updateTitle() {
-                    if (!activePane)
+                    // A tab being closed (its index is then -1) needs no title.
+                    if (!activePane || index < 0 || index >= tabs.count)
                         return;
                     const custom = tabs.get(index).customTitle;
                     const template = custom !== "" ? custom : settings.tabTitleFormat;

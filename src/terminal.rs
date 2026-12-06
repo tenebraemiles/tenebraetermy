@@ -21,13 +21,13 @@ use crate::shell_integration::{IntegratedPty, ShellState};
 /// Scrollback limit used for "unlimited" history. History storage grows lazily, so this costs
 /// nothing up front; it's below `usize::MAX` because alacritty_terminal adds the screen height to
 /// the limit, which must not overflow.
-pub const UNLIMITED_HISTORY: usize = 1 << 40;
+pub(crate) const UNLIMITED_HISTORY: usize = 1 << 40;
 
 /// Characters that end a word when double-click selecting (alacritty_terminal's default).
-pub const DEFAULT_WORD_SEPARATORS: &str = ",│`|:\"' ()[]{}<>\t";
+pub(crate) const DEFAULT_WORD_SEPARATORS: &str = ",│`|:\"' ()[]{}<>\t";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct TermSize {
+pub(crate) struct TermSize {
     pub columns: usize,
     pub lines: usize,
 }
@@ -48,7 +48,7 @@ impl Dimensions for TermSize {
 
 /// User settings that live in the terminal emulation itself.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct TermOptions {
+pub(crate) struct TermOptions {
     pub history_lines: usize,
     /// Cursor style used unless the running program asks for another one.
     pub cursor_style: CursorStyle,
@@ -78,13 +78,13 @@ impl TermOptions {
 
 /// What to run in a new terminal, and where.
 #[derive(Clone, Debug, Default)]
-pub struct Startup {
+pub(crate) struct Startup {
     /// Command line to run instead of the login shell (run through `/bin/sh -c`), if any.
     pub command: Option<String>,
     pub working_directory: Option<PathBuf>,
 }
 
-pub struct Terminal {
+pub(crate) struct Terminal {
     pub term: Arc<FairMutex<Term<EventProxy>>>,
     /// The PTY event loop; None for a display-only terminal (see `new_display`).
     notifier: Option<Notifier>,
@@ -99,7 +99,7 @@ pub struct Terminal {
 }
 
 impl Terminal {
-    pub fn new(
+    pub(crate) fn new(
         proxy: EventProxy,
         size: TermSize,
         cell_width: u16,
@@ -154,7 +154,7 @@ impl Terminal {
 
     /// A terminal without a shell that just shows `text` (with escape sequences, e.g. colors),
     /// rendered exactly like a real session. Used for the font preview in Settings.
-    pub fn new_display(
+    pub(crate) fn new_display(
         proxy: EventProxy,
         size: TermSize,
         cell_width: u16,
@@ -186,18 +186,18 @@ impl Terminal {
         }
     }
 
-    pub fn window_size_info(&self) -> WindowSize {
+    pub(crate) fn window_size_info(&self) -> WindowSize {
         Self::window_size(self.size, self.cell)
     }
 
     /// Send raw bytes to the shell.
-    pub fn write<B: Into<Cow<'static, [u8]>>>(&self, bytes: B) {
+    pub(crate) fn write<B: Into<Cow<'static, [u8]>>>(&self, bytes: B) {
         if let Some(notifier) = &self.notifier {
             notifier.notify(bytes);
         }
     }
 
-    pub fn resize(&mut self, size: TermSize, cell_width: u16, cell_height: u16) {
+    pub(crate) fn resize(&mut self, size: TermSize, cell_width: u16, cell_height: u16) {
         if size == self.size && self.cell == (cell_width, cell_height) {
             return;
         }
@@ -214,7 +214,7 @@ impl Terminal {
 
     /// Apply changed options (scrollback length, cursor style, word separators).
     /// Shrinking the scrollback drops the oldest lines.
-    pub fn set_options(&mut self, options: TermOptions) {
+    pub(crate) fn set_options(&mut self, options: TermOptions) {
         if options != self.options {
             self.term.lock().set_options(options.config());
             self.options = options;
@@ -223,7 +223,7 @@ impl Terminal {
 
     /// Name of the program running in the foreground, if it isn't the shell itself
     /// (e.g. "vim" while vim is open), read from the PTY's foreground process group.
-    pub fn foreground_program(&self) -> Option<String> {
+    pub(crate) fn foreground_program(&self) -> Option<String> {
         let pgid = self.foreground_group()?;
         if pgid == self.shell_pid {
             return None;
@@ -232,7 +232,7 @@ impl Terminal {
     }
 
     /// Name of the foreground process, including the shell itself at its prompt.
-    pub fn foreground_process_name(&self) -> Option<String> {
+    pub(crate) fn foreground_process_name(&self) -> Option<String> {
         process_name(self.foreground_group()?)
     }
 
@@ -244,7 +244,7 @@ impl Terminal {
     }
 
     /// The shell's current working directory (Linux: /proc/<pid>/cwd).
-    pub fn current_directory(&self) -> Option<PathBuf> {
+    pub(crate) fn current_directory(&self) -> Option<PathBuf> {
         if self.shell_pid == 0 {
             return None;
         }
@@ -254,9 +254,10 @@ impl Terminal {
         reported.or_else(|| std::fs::read_link(format!("/proc/{}/cwd", self.shell_pid)).ok())
     }
 
-    pub fn shutdown(&self) {
+    pub(crate) fn shutdown(&self) {
         if let Some(notifier) = &self.notifier {
-            let _ = notifier.0.send(Msg::Shutdown);
+            // Fails only if the event loop has already ended (the shell exited): nothing to stop.
+            notifier.0.send(Msg::Shutdown).ok();
         }
     }
 }
