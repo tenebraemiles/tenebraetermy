@@ -1,0 +1,82 @@
+#include "windowhub.h"
+
+#include <QtCore/QCoreApplication>
+#include <QtCore/QTimer>
+#include <QtCore/QDebug>
+#include <QtQml/QQmlComponent>
+#include <QtQml/QQmlContext>
+#include <QtQml/QQmlEngine>
+
+WindowHub::WindowHub(QObject *parent)
+    : QObject(parent)
+{
+}
+
+QObject *WindowHub::openWindow(const QVariantMap &properties)
+{
+    QQmlEngine *engine = qmlEngine(this);
+    if (!engine)
+        return nullptr;
+    QQmlComponent component(engine, QUrl(QStringLiteral("qrc:/qt/qml/com/tenebrae/term/qml/main.qml")));
+    // Listed before it completes: a window can open others while it starts (restoring a
+    // session), and the list keeps them in order.
+    QObject *window = component.beginCreate(engine->rootContext());
+    if (!window) {
+        qWarning().noquote() << "Couldn't open a window:" << component.errorString();
+        return nullptr;
+    }
+    QQmlEngine::setObjectOwnership(window, QQmlEngine::CppOwnership);
+    component.setInitialProperties(window, properties);
+    m_windows.append(window);
+    component.completeCreate();
+    if (component.isError()) {
+        qWarning().noquote() << "Couldn't open a window:" << component.errorString();
+        m_windows.removeAll(window);
+        window->deleteLater();
+        return nullptr;
+    }
+    return window;
+}
+
+void WindowHub::closeWindow(QObject *window)
+{
+    m_windows.removeAll(window);
+    m_windows.removeAll(nullptr);
+    if (window)
+        window->deleteLater();
+    if (m_windows.isEmpty())
+        QTimer::singleShot(0, QCoreApplication::instance(), &QCoreApplication::quit);
+}
+
+QList<QObject *> WindowHub::windows() const
+{
+    QList<QObject *> open;
+    for (const QPointer<QObject> &window : m_windows)
+        if (window)
+            open.append(window);
+    return open;
+}
+
+QObject *WindowHub::park(QObject *object)
+{
+    if (object) {
+        object->setParent(this);
+        QQmlEngine::setObjectOwnership(object, QQmlEngine::CppOwnership);
+    }
+    return object;
+}
+
+TerminalSession *WindowHub::helperSession()
+{
+    if (!m_helper) {
+        m_helper = new TerminalSession;
+        m_helper->setParent(this);
+        QQmlEngine::setObjectOwnership(m_helper, QQmlEngine::CppOwnership);
+    }
+    return m_helper;
+}
+
+void WindowHub::announceSettingsChanged(QObject *source)
+{
+    Q_EMIT settingsChanged(source);
+}

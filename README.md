@@ -90,6 +90,22 @@ closing a pane or moving the focus to another pane leaves zoom too, as in tmux.
 ![A tab split into three panes: vim on the left, git log and a shell on the
 right](docs/screenshots/split-panes.png)
 
+## Windows
+
+Open another window with **Ctrl+Shift+N** (or **New Window** in the tab menu). **Move Tab to New
+Window** in a tab's right-click menu (**Ctrl+Shift+L**, Konsole's shortcut for it), or dragging a
+tab well above or below the tab bar (it fades while you're there; let go to drop it), moves the tab
+to a window of its own, splits included. The programs keep running: the terminals themselves move,
+with their history, so a build or an SSH session carries on where it was.
+
+Every window has its own tabs and shares the settings: saving them in one window applies them to
+all. With **reopen the tabs and panes from last time** on, every open window comes back on the next
+start; closing one of several windows leaves its tabs out, as it's already gone.
+
+| Tab menu | The moved tab in its own window |
+| --- | --- |
+| [![Right-clicking a tab: Move Tab to New Window and New Window in the tab menu](docs/screenshots/move-tab-menu.png)](docs/screenshots/move-tab-menu.png) | [![The moved tab, still split, in a new window: the log and git status output are still there](docs/screenshots/move-tab-window.png)](docs/screenshots/move-tab-window.png) |
+
 ## Settings
 
 **Settings** (right-click menu) opens its own window. Like Konsole, GNOME Terminal and Windows
@@ -103,7 +119,7 @@ foot, Ghostty):
 
 - **Startup** — remember the last window size (and maximized state), always start maximized, or
   open at a size in columns × rows (e.g. 80 × 24); **reopen the tabs and panes from last time**:
-  tabs, split panes with their sizes, folders, profiles and tab titles come back, each terminal
+  windows, tabs, split panes with their sizes, folders, profiles and tab titles come back, each terminal
   with a new shell in its folder (running programs aren't restarted; closing the last tab yourself
   starts fresh next time)
 - **Interaction** — copy on select, ask before pasting several lines, word separators for
@@ -289,7 +305,9 @@ previous / next match, wrapping around; **Esc** closes the search.
 
 | Path                    | Purpose                                                        |
 | ----------------------- | -------------------------------------------------------------- |
+| `qml/app.qml`           | Entry point: opens the first window                            |
 | `qml/main.qml`          | Window and tab bar                                             |
+| `cpp/windowhub.*`       | `WindowHub`: opens windows, moves terminals between them       |
 | `cpp/terminalview.*`    | `TerminalView` QML item: Qt input events, RHI rendering        |
 | `cpp/app.h`             | Startup: desktop style, Vulkan selection, QML engine           |
 | `src/session.rs`        | `TerminalSession` QObject: one shell + terminal state per tab  |
@@ -311,11 +329,13 @@ Defaults below; the application shortcuts can be changed in **Settings → Keybo
 | Keys                           | Action                          |
 | ------------------------------ | ------------------------------- |
 | Ctrl+Shift+T                   | New tab                         |
+| Ctrl+Shift+N                   | New window                      |
 | Ctrl+Shift+W                   | Close tab                       |
 | Ctrl+PageDown / Ctrl+Tab       | Next tab                        |
 | Ctrl+PageUp / Ctrl+Shift+Tab   | Previous tab                    |
 | Ctrl+Shift+PageUp / PageDown   | Move tab left / right           |
 | Drag a tab along the bar       | Move it                         |
+| Ctrl+Shift+L / drag a tab off the bar | Move tab to a new window |
 | Ctrl+Alt+S / double-click tab  | Rename tab                      |
 | Middle click on a tab          | Close tab                       |
 | Arrows / mouse wheel on tabs   | Scroll the tabs (when they don't all fit) |

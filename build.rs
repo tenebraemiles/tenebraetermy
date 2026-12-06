@@ -84,7 +84,7 @@ fn main() {
     let headers = PathBuf::from(qmake_query("QT_INSTALL_HEADERS"));
     let rhi_include = headers.join("QtGui").join(qmake_query("QT_VERSION")).join("QtGui");
 
-    let builder = CxxQtBuilder::new_qml_module(QmlModule::new(QML_URI).qml_file("qml/main.qml"))
+    let builder = CxxQtBuilder::new_qml_module(QmlModule::new(QML_URI).qml_file("qml/app.qml").qml_file("qml/main.qml"))
         .qt_module("Gui")
         .qt_module("Quick")
         .qt_module("QuickControls2")
@@ -97,7 +97,9 @@ fn main() {
         .cpp_file(CppFile::from("cpp/notifications.h").moc_arguments(MocArguments::default().uri(QML_URI)))
         .cpp_file("cpp/notifications.cpp")
         .cpp_file(CppFile::from("cpp/dropdown.h").moc_arguments(MocArguments::default().uri(QML_URI)))
-        .cpp_file("cpp/dropdown.cpp");
+        .cpp_file("cpp/dropdown.cpp")
+        .cpp_file(CppFile::from("cpp/windowhub.h").moc_arguments(MocArguments::default().uri(QML_URI)))
+        .cpp_file("cpp/windowhub.cpp");
     // Drop-down mode needs KDE's layer-shell-qt and KGlobalAccel; without them it's left out
     // (TENEBRAETERMY_NO_KDE=1 leaves it out too).
     let kglobalaccel = headers.parent().unwrap_or(&headers).join("KF6").join("KGlobalAccel");

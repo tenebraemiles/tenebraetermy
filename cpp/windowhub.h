@@ -1,0 +1,43 @@
+// The application's windows. Every window is an instance of main.qml; WindowHub opens them, keeps
+// terminals alive while they move from one window to another, tells windows when another one
+// changed the settings, and quits when the last window closes.
+#pragma once
+
+#include <QtCore/QList>
+#include <QtCore/QObject>
+#include <QtCore/QPointer>
+#include <QtCore/QVariantMap>
+#include <QtQml/qqmlregistration.h>
+
+#include "tenebraetermy/src/session.cxxqt.h"
+
+class WindowHub : public QObject
+{
+    Q_OBJECT
+    QML_ELEMENT
+    QML_SINGLETON
+
+public:
+    explicit WindowHub(QObject *parent = nullptr);
+
+    // Open a window (main.qml) with these initial properties.
+    Q_INVOKABLE QObject *openWindow(const QVariantMap &properties);
+    // A window was closed: delete it (and quit after the last one).
+    Q_INVOKABLE void closeWindow(QObject *window);
+    // The open windows, oldest first.
+    Q_INVOKABLE QList<QObject *> windows() const;
+    // Keep an object (a terminal being moved) alive until a new owner takes it.
+    Q_INVOKABLE QObject *park(QObject *object);
+    // A session that never runs a shell, for the helpers every window uses (key sequences,
+    // themes, profiles). Shared, so it outlives any window's terminals.
+    Q_INVOKABLE TerminalSession *helperSession();
+    // A window saved new settings: the others reload them.
+    Q_INVOKABLE void announceSettingsChanged(QObject *source);
+
+Q_SIGNALS:
+    void settingsChanged(QObject *source);
+
+private:
+    QList<QPointer<QObject>> m_windows;
+    TerminalSession *m_helper = nullptr;
+};

@@ -1567,11 +1567,13 @@ impl TerminalSession {
         match action {
             // Things the interface does (tabs, panes, search): handled in QML.
             Action::NewTab
+            | Action::NewWindow
             | Action::CloseTab
             | Action::NextTab
             | Action::PreviousTab
             | Action::MoveTabLeft
             | Action::MoveTabRight
+            | Action::MoveTabToNewWindow
             | Action::RenameTab
             | Action::Find
             | Action::ClearScrollback

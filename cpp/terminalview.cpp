@@ -7,6 +7,7 @@
 #include <QtGui/QGuiApplication>
 #include <QtGui/QScreen>
 #include <QtGui/QStyleHints>
+#include <QtQml/QQmlEngine>
 #include <QtQuick/QQuickWindow>
 #include <rhi/qrhi.h>
 
@@ -219,18 +220,54 @@ private:
 
 TerminalView::TerminalView(QQuickItem *parent)
     : QQuickRhiItem(parent)
-    , m_session(new TerminalSession)
+    , m_session(nullptr)
 {
-    m_session->setParent(this);
+    attach(new TerminalSession);
     setFlag(ItemAcceptsInputMethod, true);
     setAcceptedMouseButtons(Qt::AllButtons);
     setAcceptHoverEvents(true);
     // Blend the rendered texture (premultiplied alpha) so a translucent background shows through.
     setAlphaBlending(true);
     setCursor(Qt::IBeamCursor);
-    connect(m_session, &TerminalSession::redrawRequested, this, &QQuickItem::update);
+}
+
+void TerminalView::attach(TerminalSession *session)
+{
+    m_session = session;
+    session->setParent(this);
+    QQmlEngine::setObjectOwnership(session, QQmlEngine::CppOwnership);
+    connect(session, &TerminalSession::redrawRequested, this, &QQuickItem::update);
     // Count double/triple clicks with the desktop's double-click speed, like the rest of Qt.
-    m_session->setDoubleClickInterval(QGuiApplication::styleHints()->mouseDoubleClickInterval());
+    session->setDoubleClickInterval(QGuiApplication::styleHints()->mouseDoubleClickInterval());
+}
+
+TerminalSession *TerminalView::releaseSession()
+{
+    TerminalSession *session = m_session;
+    disconnect(session, nullptr, this, nullptr);
+    session->setFocused(false);
+    session->setParent(nullptr);
+    // An idle session (no shell starts without setStartup) until this view goes away.
+    attach(new TerminalSession);
+    Q_EMIT sessionChanged();
+    update();
+    return session;
+}
+
+void TerminalView::adoptSession(TerminalSession *session)
+{
+    if (!session || session == m_session)
+        return;
+    TerminalSession *idle = m_session;
+    disconnect(idle, nullptr, this, nullptr);
+    idle->deleteLater();
+    attach(session);
+    // This view's renderer starts with an empty glyph atlas; the session re-sends its glyphs
+    // (TerminalRenderer::synchronize), and gets this view's size.
+    updateSessionSize();
+    session->setFocused(hasActiveFocus());
+    Q_EMIT sessionChanged();
+    update();
 }
 
 QQuickRhiItemRenderer *TerminalView::createRenderer()

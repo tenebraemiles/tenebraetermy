@@ -131,8 +131,18 @@ inline int runApplication()
     QQmlApplicationEngine engine;
     // Images shown in terminals (Sixel, kitty graphics): "image://terminal/<id>".
     engine.addImageProvider(QStringLiteral("terminal"), new TerminalImageProvider);
-    engine.load(QUrl(QStringLiteral("qrc:/qt/qml/com/tenebrae/term/qml/main.qml")));
+    // app.qml opens the windows (each one a main.qml, see WindowHub).
+    engine.load(QUrl(QStringLiteral("qrc:/qt/qml/com/tenebrae/term/qml/app.qml")));
     if (engine.rootObjects().isEmpty())
         return 1;
+    // No window could be opened (see WindowHub::openWindow): nothing would ever quit.
+    QObject *hub = engine.singletonInstance<QObject *>(QStringLiteral("com.tenebrae.term"),
+                                                       QStringLiteral("WindowHub"));
+    QList<QObject *> windows;
+    if (!hub || !QMetaObject::invokeMethod(hub, "windows", Q_RETURN_ARG(QList<QObject *>, windows))
+            || windows.isEmpty())
+        return 1;
+    // WindowHub quits after the last window: a hidden drop-down window still counts.
+    QApplication::setQuitOnLastWindowClosed(false);
     return app.exec();
 }

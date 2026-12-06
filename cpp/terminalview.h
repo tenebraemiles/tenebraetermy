@@ -13,7 +13,9 @@ class TerminalView : public QQuickRhiItem
 {
     Q_OBJECT
     QML_ELEMENT
-    Q_PROPERTY(TerminalSession *session READ session CONSTANT)
+    // The terminal shown. It can move to another view (another window): releaseSession() hands it
+    // over, still running, and adoptSession() takes it.
+    Q_PROPERTY(TerminalSession *session READ session NOTIFY sessionChanged)
     // Hide the mouse pointer while typing; it comes back when the mouse moves.
     Q_PROPERTY(bool hidePointerWhileTyping MEMBER m_hidePointerWhileTyping NOTIFY hidePointerWhileTypingChanged)
 
@@ -22,7 +24,14 @@ public:
 
     TerminalSession *session() const { return m_session; }
 
+    // Hand the session over (its shell keeps running); this view gets a new, idle one. The
+    // caller must give the session a new owner (WindowHub.park, then adoptSession).
+    Q_INVOKABLE TerminalSession *releaseSession();
+    // Show this (running) session instead of the view's own idle one.
+    Q_INVOKABLE void adoptSession(TerminalSession *session);
+
 Q_SIGNALS:
+    void sessionChanged();
     void hidePointerWhileTypingChanged();
     // Open the context menu at this position (item coordinates).
     void contextMenuRequested(QPointF position);
@@ -48,6 +57,8 @@ protected:
     void itemChange(ItemChange change, const ItemChangeData &value) override;
 
 private:
+    // Take `session` as this view's own: owned, connected, sized to the view.
+    void attach(TerminalSession *session);
     qreal devicePixelRatio() const;
     void updateSessionSize();
     void showPointer();

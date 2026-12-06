@@ -10,11 +10,13 @@ use std::collections::HashMap;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Action {
     NewTab,
+    NewWindow,
     CloseTab,
     NextTab,
     PreviousTab,
     MoveTabLeft,
     MoveTabRight,
+    MoveTabToNewWindow,
     RenameTab,
     Find,
     ClearScrollback,
@@ -42,13 +44,15 @@ pub(crate) enum Action {
 }
 
 impl Action {
-    pub(crate) const ALL: [Action; 30] = [
+    pub(crate) const ALL: [Action; 32] = [
         Action::NewTab,
+        Action::NewWindow,
         Action::CloseTab,
         Action::NextTab,
         Action::PreviousTab,
         Action::MoveTabLeft,
         Action::MoveTabRight,
+        Action::MoveTabToNewWindow,
         Action::RenameTab,
         Action::Find,
         Action::ClearScrollback,
@@ -78,11 +82,13 @@ impl Action {
     pub(crate) fn id(self) -> &'static str {
         match self {
             Action::NewTab => "new-tab",
+            Action::NewWindow => "new-window",
             Action::CloseTab => "close-tab",
             Action::NextTab => "next-tab",
             Action::PreviousTab => "previous-tab",
             Action::MoveTabLeft => "move-tab-left",
             Action::MoveTabRight => "move-tab-right",
+            Action::MoveTabToNewWindow => "move-tab-to-new-window",
             Action::RenameTab => "rename-tab",
             Action::Find => "find",
             Action::ClearScrollback => "clear-scrollback",
@@ -118,12 +124,16 @@ impl Action {
     pub(crate) fn defaults(self) -> &'static [&'static str] {
         match self {
             Action::NewTab => &["Ctrl+Shift+T"],
+            // As in Konsole.
+            Action::NewWindow => &["Ctrl+Shift+N"],
             Action::CloseTab => &["Ctrl+Shift+W"],
             Action::NextTab => &["Ctrl+PgDown", "Ctrl+Tab"],
             Action::PreviousTab => &["Ctrl+PgUp", "Ctrl+Shift+Backtab"],
             // As in Konsole.
             Action::MoveTabLeft => &["Ctrl+Shift+PgUp"],
             Action::MoveTabRight => &["Ctrl+Shift+PgDown"],
+            // Konsole's "Detach Current Tab".
+            Action::MoveTabToNewWindow => &["Ctrl+Shift+L"],
             // As in Konsole.
             Action::RenameTab => &["Ctrl+Alt+S"],
             Action::Find => &["Ctrl+Shift+F"],

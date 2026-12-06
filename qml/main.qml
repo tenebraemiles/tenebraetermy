@@ -11,6 +11,15 @@ ApplicationWindow {
     id: window
 
     property int nextUid: 1
+    // Set by WindowHub.openWindow (see cpp/windowhub.h). The primary window is the one opened on
+    // startup: it restores the session, remembers its size and can be the drop-down terminal.
+    // Other windows start with the tabs given in `startTabs` (moved from another window, as
+    // { customTitle, tree } with live sessions in the tree, see paneTree) or a new tab.
+    property bool primary: false
+    property var startTabs: null
+    property int startCurrent: 0
+    property int startWidth: 0
+    property int startHeight: 0
     // Uses the tab count, so it's re-evaluated when tabs are added or removed.
     property Item currentPage: views.count > 0 ? views.itemAt(tabBar.currentIndex) : null
     // The focused pane of the current tab, and its terminal.
@@ -39,7 +48,9 @@ ApplicationWindow {
         property int dropDownHeight: 50
         property bool dropDownAutoHide: true
         property string dropDownShortcut: "F12"
-        property string lastSession: ""
+        // "lastSession" (what was open) isn't a property here: every window has its own Settings
+        // object (with its own copy of the values), so it's read and written with value() and
+        // setValue(), which go straight to the shared settings file.
         // Terminal settings (font, colors, cursor, scrollback, command, bell) live in profiles. The
         // keys below marked "(profile)" are from older versions: they become the first profile,
         // "Default", and aren't used after that.
@@ -106,11 +117,13 @@ ApplicationWindow {
     // Shortcut actions shown in Settings. The ids and default keys live in src/shortcuts.rs.
     readonly property var shortcutActions: [
         { id: "new-tab", name: "New tab" },
+        { id: "new-window", name: "New window" },
         { id: "close-tab", name: "Close tab" },
         { id: "next-tab", name: "Next tab" },
         { id: "previous-tab", name: "Previous tab" },
         { id: "move-tab-left", name: "Move tab left" },
         { id: "move-tab-right", name: "Move tab right" },
+        { id: "move-tab-to-new-window", name: "Move tab to new window" },
         { id: "rename-tab", name: "Rename tab" },
         { id: "find", name: "Find" },
         { id: "clear-scrollback", name: "Clear scrollback" },
@@ -138,7 +151,10 @@ ApplicationWindow {
     ]
     // Effective shortcuts: {"action-id": ["primary", "alternate"]} in Qt portable text.
     property var shortcutMap: ({})
-    property var helperSession: null   // any session, for the key-sequence and theme helpers
+    // A session for the key-sequence, theme and profile helpers, shared by all windows (a pane's
+    // session could move to another window and close there).
+    readonly property TerminalSession helperSession: WindowHub.helperSession()
+    property bool initialized: false
 
     function defaultShortcutMap(session) {
         const map = {};
@@ -150,7 +166,6 @@ ApplicationWindow {
     }
 
     function loadShortcuts(session) {
-        helperSession = session;
         const defaults = defaultShortcutMap(session);
         let saved = {};
         try { saved = settings.shortcuts ? JSON.parse(settings.shortcuts) : {}; } catch (e) { saved = {}; }
@@ -185,8 +200,9 @@ ApplicationWindow {
 
     // The first terminal loads shortcuts, themes and profiles (the helpers need a session).
     function initialize(session) {
-        if (helperSession)
+        if (initialized)
             return;
+        initialized = true;
         loadShortcuts(session);
         loadUserThemes();
         loadProfiles();
@@ -264,10 +280,13 @@ ApplicationWindow {
 
     // --- Panes ---------------------------------------------------------------------------------
 
-    function createPane(page, directory, isRoot, profileId) {
+    // `session`: a running terminal session moved from another window (see moveTabToNewWindow),
+    // which the pane shows instead of starting a new shell.
+    function createPane(page, directory, isRoot, profileId, session) {
         // Parented to the tab page (also as QObject parent), so the pane lives as long as the tab
         // even while it moves between split views.
-        const properties = { tabPage: page, directory: directory, profileId: profileId || "" };
+        const properties = { tabPage: page, directory: directory, profileId: profileId || "",
+                             movedSession: session || null };
         if (isRoot)
             properties["anchors.fill"] = page;
         return paneComponent.createObject(page, properties);
@@ -375,12 +394,12 @@ ApplicationWindow {
 
     // `directory` and `profileId` are for restoring a session; by default the new pane follows
     // the split one. Returns the new pane.
-    function splitPane(pane, orientation, directory, profileId) {
+    function splitPane(pane, orientation, directory, profileId, session) {
         const page = pane.tabPage;
         unzoom(page);
         if (directory === undefined)
             directory = settings.newTabsInCurrentDirectory ? pane.view.session.currentDirectory() : "";
-        const newPane = createPane(page, directory, false, profileId || pane.profileId);
+        const newPane = createPane(page, directory, false, profileId || pane.profileId, session);
         const owner = pane.ownerSplit;
         if (owner && owner.orientation === orientation) {
             // Same direction as the surrounding split: just add a neighbor.
@@ -505,11 +524,14 @@ ApplicationWindow {
     function runAction(action, pane) {
         switch (action) {
         case "new-tab": newTab(); break;
+        case "new-window": openNewWindow(); break;
         case "close-tab": Qt.callLater(requestCloseTab, pane.tabPage.uid); break;
         case "next-tab": cycleTab(1); break;
         case "previous-tab": cycleTab(-1); break;
         case "move-tab-left": moveTab(tabBar.currentIndex, tabBar.currentIndex - 1); break;
         case "move-tab-right": moveTab(tabBar.currentIndex, tabBar.currentIndex + 1); break;
+        // Later: the key press is still being handled by the session that moves.
+        case "move-tab-to-new-window": Qt.callLater(moveTabToNewWindow, pane.tabPage.index); break;
         case "rename-tab": renameTab(pane.tabPage.index); break;
         case "find": pane.openSearch(); break;
         case "clear-scrollback": pane.view.session.clearScrollback(); break;
@@ -559,6 +581,37 @@ ApplicationWindow {
         // Everything around the terminal (tab bar, scroll bar...) keeps its size.
         width = Math.ceil(grid.width + width - pane.view.width);
         height = Math.ceil(grid.height + height - pane.view.height);
+    }
+
+    // Another window saved new settings (see the Settings dialog's apply()): read them again.
+    Connections {
+        target: WindowHub
+        function onSettingsChanged(source) {
+            if (source !== window)
+                window.reloadSettings(source.appSettings);
+        }
+    }
+
+    // The settings object, for the other windows (see reloadSettings).
+    readonly property Settings appSettings: settings
+
+    // Take the settings another window saved (from its Settings object: they reach the settings
+    // file only a moment later), and the profiles, themes and shortcuts.
+    function reloadSettings(from) {
+        for (const key of Object.keys(settings)) {
+            const value = from[key];
+            if (key !== "objectName" && key !== "category" && key !== "location"
+                    && ["boolean", "number", "string"].includes(typeof value) && settings[key] !== value)
+                settings[key] = value;
+        }
+        loadShortcuts(helperSession);
+        loadUserThemes();
+        loadProfiles();
+        for (const pane of allPanes())
+            if (!profiles.some(p => p.id === pane.profileId))
+                pane.profileId = defaultProfileId;
+        applySettingsToAll();
+        updateTabTitles();
     }
 
     function applySettingsToAll() {
@@ -859,12 +912,18 @@ ApplicationWindow {
         views.itemAt(index).updateTitle();
     }
 
+    // Sessions for the first panes of tabs being created, by tab uid (the tab page takes it).
+    property var pendingSessions: ({})
+
     // A new tab with the given profile (the default one if none is given), in `directory` if given.
-    function newTab(profileId, directory) {
+    // `session`: a running session for the tab's first pane (see createPane).
+    function newTab(profileId, directory, session) {
         // New tabs can start in the current tab's folder.
         if (directory === undefined)
             directory = settings.newTabsInCurrentDirectory && currentView
                         ? currentView.session.currentDirectory() : "";
+        if (session)
+            pendingSessions[nextUid] = session;
         tabs.append({ uid: nextUid++, title: "", titleShort: "", titleShortest: "", customTitle: "",
                       directory: directory, profile: profileId || defaultProfileId, bell: false,
                       zoomed: false, attention: false });
@@ -875,15 +934,18 @@ ApplicationWindow {
         for (let i = 0; i < tabs.count; ++i) {
             if (tabs.get(i).uid !== uid)
                 continue;
-            // Closing the last tab quits without emptying the tab bar first: KDE's TabBar style
-            // sizes itself from its first tab and errors out when there is none.
+            // Closing the last tab closes the window without emptying the tab bar first: KDE's
+            // TabBar style sizes itself from its first tab and errors out when there is none.
             if (tabs.count === 1) {
                 saveGeometry();
-                // The last terminal was closed on purpose: start fresh next time (quitting still
-                // closes the window, which would save the session again).
-                settings.lastSession = "";
                 sessionEnded = true;
-                Qt.quit();
+                // The last terminal was closed on purpose: start fresh next time, or with the
+                // other windows' tabs.
+                if (otherWindows().length === 0)
+                    settings.setValue("lastSession", "");
+                else
+                    saveSession();
+                finishClosing();
             }
             else
                 tabs.remove(i);
@@ -923,7 +985,7 @@ ApplicationWindow {
             const running = runningPrograms();
             if (running.length > 0) {
                 close.accepted = false;
-                confirmDialog.ask("Close Tenebraetermy?",
+                confirmDialog.ask(otherWindows().length > 0 ? "Close Window?" : "Close Tenebraetermy?",
                                   "Still running: " + running.join(", ") + ". Close all tabs anyway?",
                                   "Close Window", "window-close",
                                   () => { window.closeConfirmed = true; window.close(); }, null);
@@ -931,7 +993,29 @@ ApplicationWindow {
             }
         }
         saveGeometry();
+        // Closing one of several windows leaves its tabs out of the next session (the others
+        // are still open); the last window saves itself.
+        if (otherWindows().length > 0)
+            sessionEnded = true;
         saveSession();
+        finishClosing();
+    }
+
+    // The other open windows.
+    function otherWindows() {
+        return WindowHub.windows().filter(w => w !== window);
+    }
+
+    property bool finished: false
+
+    // Close the window for good (WindowHub deletes it, and quits after the last one).
+    function finishClosing() {
+        if (finished)
+            return;
+        finished = true;
+        hide();
+        settings.sync();
+        Qt.callLater(() => WindowHub.closeWindow(window));
     }
 
     // --- Restore session: the tabs, their split panes (sizes, folders, profiles) and custom
@@ -940,9 +1024,15 @@ ApplicationWindow {
 
     // A tab's layout as plain data: { directory, profile } for a pane, or { orientation,
     // children: [{ size (fraction), ...node }] } for a split.
-    function paneTree(item, page) {
-        if (item.isTerminalPane)
-            return { directory: item.view.session.currentDirectory(), profile: item.profileId };
+    // With `release`, every pane also hands over its running session (`session`, kept alive by
+    // WindowHub) and is left with an idle one: for moving the tab to another window.
+    function paneTree(item, page, release) {
+        if (item.isTerminalPane) {
+            const node = { directory: item.view.session.currentDirectory(), profile: item.profileId };
+            if (release)
+                node.session = WindowHub.park(item.view.releaseSession());
+            return node;
+        }
         const horizontal = item.orientation === Qt.Horizontal;
         // A zoomed tab is saved with its sizes from before zooming.
         const saved = page.zoomSizes;
@@ -957,27 +1047,35 @@ ApplicationWindow {
         const total = Math.max(1, children.reduce((a, b) => a + b, 0));
         return {
             orientation: horizontal ? "horizontal" : "vertical",
-            children: children.map((size, i) => Object.assign({ size: size / total }, paneTree(item.itemAt(i), page)))
+            children: children.map((size, i) => Object.assign({ size: size / total },
+                                                             paneTree(item.itemAt(i), page, release)))
         };
     }
 
     // Set when the last tab was closed: nothing to save any more.
     property bool sessionEnded: false
 
-    function saveSession() {
-        if (sessionEnded)
-            return;
-        if (!settings.restoreSession) {
-            settings.lastSession = "";
-            return;
-        }
+    // This window's tabs, for saving the session.
+    function sessionData() {
         const saved = [];
         for (let i = 0; i < tabs.count; ++i) {
             const page = views.itemAt(i);
             if (page && page.root)
                 saved.push({ customTitle: tabs.get(i).customTitle, tree: paneTree(page.root, page) });
         }
-        settings.lastSession = JSON.stringify({ current: tabBar.currentIndex, tabs: saved });
+        return { current: tabBar.currentIndex, tabs: saved };
+    }
+
+    // Save the tabs of all open windows (but not those of closed ones, see onClosing).
+    function saveSession() {
+        if (!settings.restoreSession) {
+            settings.setValue("lastSession", "");
+            return;
+        }
+        const windows = WindowHub.windows().filter(w => !w.sessionEnded).map(w => w.sessionData())
+                                           .filter(w => w.tabs.length > 0);
+        if (windows.length > 0)
+            settings.setValue("lastSession", JSON.stringify({ windows: windows }));
     }
 
     Timer {
@@ -995,26 +1093,38 @@ ApplicationWindow {
     property var pendingLayouts: []
 
     // Reopen the last session's tabs. Returns false if there is nothing to restore.
+    // The session is { windows: [{ current, tabs }] } (older versions: one { current, tabs }).
+    // This window gets the first one, and opens a window for each of the others.
     function restoreSession() {
         if (!settings.restoreSession)
             return false;
-        const data = parseJson(settings.lastSession, null);
-        if (!data || !Array.isArray(data.tabs) || data.tabs.length === 0)
+        const data = parseJson(settings.value("lastSession", ""), null);
+        const windows = !data ? [] : Array.isArray(data.windows) ? data.windows : [data];
+        const valid = windows.filter(w => w && Array.isArray(w.tabs) && w.tabs.length > 0);
+        if (valid.length === 0)
             return false;
+        openTabs(valid[0].tabs, valid[0].current || 0);
+        for (const other of valid.slice(1))
+            WindowHub.openWindow({ startTabs: other.tabs, startCurrent: other.current || 0 });
+        return true;
+    }
+
+    // Open tabs described as { customTitle, tree } (see paneTree), and select `current`. Panes in
+    // the trees may carry a running session (moved from another window).
+    function openTabs(list, current) {
         const layouts = [];
-        for (const tab of data.tabs) {
+        for (const tab of list) {
             const first = firstPaneOf(tab.tree);
-            newTab(first.profile || "", first.directory || "");
+            newTab(first.profile || "", first.directory || "", first.session || null);
             const index = tabs.count - 1;
             if (tab.customTitle)
                 tabs.setProperty(index, "customTitle", String(tab.customTitle));
             if (tab.tree.children)
                 layouts.push({ page: views.itemAt(index), tree: tab.tree });
         }
-        tabBar.currentIndex = Math.max(0, Math.min(tabs.count - 1, data.current || 0));
+        tabBar.currentIndex = Math.max(0, Math.min(tabs.count - 1, current || 0));
         pendingLayouts = layouts;
         layoutTimer.start();
-        return true;
     }
 
     // Split the panes of the restored tabs, then size them, outermost split first.
@@ -1046,7 +1156,8 @@ ApplicationWindow {
         const panes = [pane];
         for (let i = 1; i < node.children.length; ++i) {
             const first = firstPaneOf(node.children[i]);
-            panes.push(splitPane(panes[i - 1], orientation, first.directory || "", first.profile || ""));
+            panes.push(splitPane(panes[i - 1], orientation, first.directory || "", first.profile || "",
+                                 first.session || null));
         }
         for (let i = 0; i < panes.length; ++i)
             buildTree(panes[i], node.children[i]);
@@ -1077,6 +1188,26 @@ ApplicationWindow {
         tabBar.currentIndex = to;
         // Titles with the tab number (%n) follow the new order.
         updateTabTitles();
+    }
+
+    // --- Windows (see cpp/windowhub.h) --------------------------------------------------------
+
+    function openNewWindow() {
+        WindowHub.openWindow({ startWidth: width, startHeight: height });
+    }
+
+    // Move a tab, with its splits and running programs, to a new window of the same size. The
+    // terminal sessions move; the new window builds new panes around them.
+    function moveTabToNewWindow(index) {
+        if (index < 0 || index >= tabs.count || tabs.count < 2)
+            return;
+        const page = views.itemAt(index);
+        const tab = { customTitle: tabs.get(index).customTitle, tree: paneTree(page.root, page, true) };
+        // The window size, not its maximized state: a moved tab gets a window of its own.
+        const size = visibility === Window.Windowed ? { w: width, h: height }
+                                                    : { w: settings.windowWidth, h: settings.windowHeight };
+        tabs.remove(index);
+        WindowHub.openWindow({ startTabs: [tab], startCurrent: 0, startWidth: size.w, startHeight: size.h });
     }
 
     function cycleTab(step) {
@@ -1157,7 +1288,12 @@ ApplicationWindow {
             settings.windowStartup = "maximized";
             settings.startMaximized = false;
         }
-        if (settings.dropDown && dropDown.setUp(window, settings.dropDownHeight)) {
+        if (!primary) {
+            // Another window: the size of the window its first tab came from, or the usual one.
+            width = Math.max(400, startWidth > 0 ? startWidth : settings.windowWidth);
+            height = Math.max(250, startHeight > 0 ? startHeight : settings.windowHeight);
+            show();
+        } else if (settings.dropDown && dropDown.setUp(window, settings.dropDownHeight)) {
             // Drop-down mode: the window's place and size come from the screen.
             dropDownMode = true;
             if (!dropDown.setShortcut(settings.dropDownShortcut))
@@ -1174,8 +1310,12 @@ ApplicationWindow {
                 show();
             trackGeometry = true;
         }
-        if (!restoreSession())
+        if (startTabs && startTabs.length > 0) {
+            openTabs(startTabs, startCurrent);
+            startTabs = null;
+        } else if (!(primary && restoreSession())) {
             newTab();
+        }
     }
 
     // --- Drop-down mode (like Yakuake) ----------------------------------------------------------
@@ -1289,6 +1429,8 @@ ApplicationWindow {
                         focusPolicy: Qt.NoFocus
                         hoverEnabled: true
                         Accessible.name: title
+                        // Faded while dragged out of the bar: dropping it opens a new window.
+                        opacity: tabDrag.detaching ? 0.5 : 1
 
                         // The title is drawn as a plain label rather than the button text: the KDE
                         // style would add keyboard-accelerator underlines to shell-provided titles.
@@ -1340,19 +1482,31 @@ ApplicationWindow {
                             onTapped: window.requestCloseTab(tab.uid)
                         }
                         // Drag a tab along the bar to move it; it changes place when the pointer
-                        // passes the middle of a neighbor.
+                        // passes the middle of a neighbor. Dropped well above or below the bar,
+                        // it moves to a new window.
                         DragHandler {
+                            id: tabDrag
                             target: null
-                            yAxis.enabled: false
                             acceptedButtons: Qt.LeftButton
                             property int startIndex: -1
+                            property bool detaching: false
                             onActiveChanged: {
-                                startIndex = active ? tab.index : -1;
-                                if (active)
+                                if (active) {
+                                    startIndex = tab.index;
+                                    detaching = false;
                                     tabBar.currentIndex = tab.index;
+                                } else {
+                                    if (detaching && startIndex >= 0)
+                                        Qt.callLater(window.moveTabToNewWindow, tab.index);
+                                    startIndex = -1;
+                                    detaching = false;
+                                }
                             }
                             onTranslationChanged: {
                                 if (startIndex < 0)
+                                    return;
+                                detaching = tabs.count > 1 && Math.abs(translation.y) > tab.height * 2.5;
+                                if (detaching)
                                     return;
                                 const target = Math.floor(startIndex + 0.5 + translation.x / window.tabWidth);
                                 window.moveTab(tab.index, target);
@@ -1450,6 +1604,8 @@ ApplicationWindow {
         property string directory: ""
         // The profile this terminal uses (see window.profiles).
         property string profileId: ""
+        // A running session moved from another window, shown instead of starting a new shell.
+        property var movedSession: null
         readonly property bool isTerminalPane: true
         readonly property alias view: view
 
@@ -1521,6 +1677,17 @@ ApplicationWindow {
                 onActiveFocusChanged: if (activeFocus) pane.tabPage.activePane = pane
 
                 Component.onCompleted: {
+                    if (pane.movedSession) {
+                        // Already running: take it over (its settings are applied again, as
+                        // the other window may have older ones).
+                        view.adoptSession(pane.movedSession);
+                        pane.movedSession = null;
+                        window.initialize(session);
+                        const profile = window.profileById(pane.profileId);
+                        pane.profileId = profile.id;
+                        window.applySettingsTo(view, profile);
+                        return;
+                    }
                     window.initialize(session);
                     const profile = window.profileById(pane.profileId);
                     pane.profileId = profile.id;
@@ -1907,7 +2074,9 @@ ApplicationWindow {
                 onActivePaneChanged: updateTitle()
 
                 Component.onCompleted: {
-                    root = window.createPane(page, page.directory, true, page.profile);
+                    const session = window.pendingSessions[uid] || null;
+                    delete window.pendingSessions[uid];
+                    root = window.createPane(page, page.directory, true, page.profile, session);
                     activePane = root;
                 }
             }
@@ -2056,6 +2225,18 @@ ApplicationWindow {
             icon.name: "go-next"
             enabled: tabMenu.index >= 0 && tabMenu.index < tabs.count - 1
             onTriggered: window.moveTab(tabMenu.index, tabMenu.index + 1)
+        }
+        MenuItem {
+            text: "Move Tab to New &Window"
+            icon.name: "window-new"
+            enabled: tabs.count > 1
+            onTriggered: Qt.callLater(window.moveTabToNewWindow, tabMenu.index)
+        }
+        MenuSeparator {}
+        MenuItem {
+            text: "New Wi&ndow"
+            icon.name: "window-new"
+            onTriggered: window.openNewWindow()
         }
         MenuSeparator {}
         MenuItem {
@@ -2966,6 +3147,9 @@ ApplicationWindow {
                                  ? "" : shortcutsJson;
             window.loadShortcuts(session);
             window.applySettingsToAll();
+            window.updateTabTitles();
+            // The other windows take the new settings too.
+            WindowHub.announceSettingsChanged(window);
         }
         // Cancel: undo the live previews (themes, opacity).
         onRejected: window.applySettingsToAll()
