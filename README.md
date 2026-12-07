@@ -159,13 +159,20 @@ foot, Ghostty):
 - **Tabs & Panes** — tab bar always shown or only with several tabs; the tab title format, with
   placeholders `%p` (program running), `%D` (folder path, `~` for home), `%d` (folder name), `%t`
   (title set by the shell), `%n` (tab number), and presets. The default is `%p:%D`, e.g.
-  `bash:~/src` or `vim:/etc`. Tabs have a fixed width: when a title doesn't fit, its path is
+  `bash:~/src` or `vim:/etc`. All tabs have the same size: five widths from **Extra narrow**
+  to **Extra wide** and five heights from **Extra short** to **Extra tall** (**Normal** by
+  default, the desktop style's height; the tab bar's buttons follow). When a title doesn't fit, its path is
   shortened as in fish's prompt (`~/P/r/tenebraetermy`), then to the last folder
   (`…/tenebraetermy`); hover a tab for the full title. New tabs and panes open
   in the current terminal's folder. To give one tab its own title, double-click it, right-click it
   → **Rename Tab…**, or press Ctrl+Alt+S (placeholders work there too; empty or **Reset** goes
   back to the automatic title). Reorder tabs by dragging them along the bar, with
   Ctrl+Shift+PageUp / PageDown, or with **Move Tab Left / Right** in a tab's right-click menu
+
+  | Widths: Extra narrow, Normal, Extra wide | Heights: Extra short to Extra tall |
+  | --- | --- |
+  | ![The tab bar with Extra narrow, Normal and Extra wide tabs: the same three tabs, with the folder path shortened less as the tabs get wider](docs/screenshots/tab-widths.png) | ![The tab bar at the five heights, from Extra short to Extra tall](docs/screenshots/tab-heights.png) |
+
 - **Keyboard Shortcuts** — every application shortcut, with a primary and an alternate key; click
   one and press the new combination. Shortcuts need Ctrl, Alt or Meta (or a function key) so normal
   typing keeps reaching the terminal; a combination assigned to a new action is removed from the old
@@ -215,7 +222,7 @@ to use the defaults, Cancel to keep your settings).
 | **Appearance** | **Colors** |
 | [![Settings, Appearance page: live preview, font, spacing and cursor](docs/screenshots/settings-appearance.png)](docs/screenshots/settings-appearance.png) | [![Settings, Colors page: built-in themes and background opacity](docs/screenshots/settings-colors.png)](docs/screenshots/settings-colors.png) |
 | **Behavior** | **Tabs & Panes** |
-| [![Settings, Behavior page: scrollback, scrolling and bell](docs/screenshots/settings-behavior.png)](docs/screenshots/settings-behavior.png) | [![Settings, Tabs & Panes page: tab bar, tab title format and the SSH sessions panel](docs/screenshots/settings-tabs.png)](docs/screenshots/settings-tabs.png) |
+| [![Settings, Behavior page: scrollback, scrolling and bell](docs/screenshots/settings-behavior.png)](docs/screenshots/settings-behavior.png) | [![Settings, Tabs & Panes page: tab bar, tab size, tab title format and the SSH sessions panel](docs/screenshots/settings-tabs.png)](docs/screenshots/settings-tabs.png) |
 
 **Ligatures** (Appearance page) with a font that has them, here Fira Code: the same code without
 and with them.

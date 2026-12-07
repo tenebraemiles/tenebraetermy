@@ -102,6 +102,8 @@ ApplicationWindow {
         property int initialColumns: 80
         property int initialRows: 24
         property string tabBar: "always"            // "always" or "multiple"
+        property string tabSize: "normal"           // tab width, one of window.tabSizes
+        property string tabHeight: "normal"         // tab height, one of window.tabHeights
         // Mouse & clipboard
         property bool copyOnSelect: false
         property bool warnMultilinePaste: true
@@ -1367,10 +1369,47 @@ ApplicationWindow {
     }
 
     ListModel { id: tabs }
-    // Every tab has this width (logical pixels).
-    readonly property int tabWidth: 220
+    // Every tab has the same width (logical pixels), chosen from these in Settings.
+    readonly property var tabSizes: [
+        { id: "extra-narrow", name: "Extra narrow", width: 140 },
+        { id: "narrow", name: "Narrow", width: 180 },
+        { id: "normal", name: "Normal", width: 220 },
+        { id: "wide", name: "Wide", width: 280 },
+        { id: "extra-wide", name: "Extra wide", width: 340 }
+    ]
+    readonly property int tabWidth: (tabSizes.find(size => size.id === settings.tabSize) || tabSizes[2]).width
+    // Tab heights: added to the height the desktop style gives tabs (Normal keeps it).
+    readonly property var tabHeights: [
+        { id: "extra-short", name: "Extra short", change: -10 },
+        { id: "short", name: "Short", change: -5 },
+        { id: "normal", name: "Normal", change: 0 },
+        { id: "tall", name: "Tall", change: 6 },
+        { id: "extra-tall", name: "Extra tall", change: 12 }
+    ]
+    readonly property int tabHeightChange: (tabHeights.find(size => size.id === settings.tabHeight) || tabHeights[2]).change
+    readonly property int tabHeight: Math.max(18, tabHeightProbe.implicitHeight + tabHeightChange)
+    // The tab bar's height: what the style gives it, changed as much as the tabs.
+    readonly property int tabBarHeight: Math.max(24, toolBarProbe.implicitHeight + tabHeightChange)
+    // The style's tab and tab bar heights, for tabHeight and tabBarHeight.
+    TabButton {
+        id: tabHeightProbe
+        visible: false
+        text: "Tab"
+    }
+    ToolBar {
+        id: toolBarProbe
+        visible: false
+        ToolButton {
+            icon.name: "tab-new"
+            display: AbstractButton.IconOnly
+        }
+    }
 
     header: ToolBar {
+        // The bar follows the tab height: it changes by as much as the tabs do, also below the
+        // style's own height for tool bars (Normal keeps the usual size).
+        implicitHeight: window.tabBarHeight
+        contentHeight: window.tabBarHeight - topPadding - bottomPadding
         visible: settings.tabBar === "always" || tabs.count > 1
 
         RowLayout {
@@ -1380,6 +1419,7 @@ ApplicationWindow {
             // When the tabs don't fit, arrows scroll through them (hold to keep scrolling; the
             // mouse wheel over the tabs works too).
             ToolButton {
+                Layout.maximumHeight: window.header.contentHeight
                 icon.name: "go-previous"
                 text: "Scroll Tabs Left"
                 display: AbstractButton.IconOnly
@@ -1397,6 +1437,8 @@ ApplicationWindow {
                 Layout.minimumWidth: 0
                 Layout.preferredWidth: 0
                 Layout.alignment: Qt.AlignBottom
+                // The tab height from Settings (the bar sizes its tabs to this).
+                contentHeight: window.tabHeight
                 // Tabs scrolled out of view must not draw over the arrows.
                 clip: true
 
@@ -1440,6 +1482,7 @@ ApplicationWindow {
 
                         // Tabs keep one size; titles that don't fit get a shorter folder path.
                         width: window.tabWidth
+                        implicitHeight: window.tabHeight
                         focusPolicy: Qt.NoFocus
                         hoverEnabled: true
                         Accessible.name: title
@@ -1540,6 +1583,7 @@ ApplicationWindow {
             }
 
             ToolButton {
+                Layout.maximumHeight: window.header.contentHeight
                 icon.name: "go-next"
                 text: "Scroll Tabs Right"
                 display: AbstractButton.IconOnly
@@ -1551,6 +1595,7 @@ ApplicationWindow {
             }
 
             ToolButton {
+                Layout.maximumHeight: window.header.contentHeight
                 icon.name: "edit-find"
                 text: "Find"
                 display: AbstractButton.IconOnly
@@ -1564,6 +1609,7 @@ ApplicationWindow {
             }
 
             ToolButton {
+                Layout.maximumHeight: window.header.contentHeight
                 icon.name: "network-server"
                 text: "SSH Sessions"
                 display: AbstractButton.IconOnly
@@ -1577,6 +1623,7 @@ ApplicationWindow {
             }
 
             ToolButton {
+                Layout.maximumHeight: window.header.contentHeight
                 icon.name: "tab-new"
                 text: "New Tab"
                 display: AbstractButton.IconOnly
@@ -1589,6 +1636,7 @@ ApplicationWindow {
 
             // With several profiles: a menu to open a tab with any of them.
             ToolButton {
+                Layout.maximumHeight: window.header.contentHeight
                 id: newTabMenuButton
                 icon.name: "arrow-down"
                 text: "New Tab with Profile"
@@ -3030,7 +3078,7 @@ ApplicationWindow {
                         + "swap middle right button pointer hide close confirm ask notify notification "
                         + "finished command activity silence monitor" },
             { group: "Application", name: "Tabs & Panes", icon: "view-split-left-right", page: 2,
-              keywords: "tab bar title name rename format split pane new folder directory current "
+              keywords: "tab bar title name rename format width height size narrow wide short tall split pane new folder directory current "
                         + "ssh session manager servers hosts panel side left right animation slide speed" },
             { group: "Application", name: "Keyboard Shortcuts", icon: "preferences-desktop-keyboard-shortcut",
               page: 3, keywords: "keys keyboard hotkeys bindings accelerators" },
@@ -3098,6 +3146,8 @@ ApplicationWindow {
             columnsBox.value = settings.initialColumns;
             rowsBox.value = settings.initialRows;
             tabBarBox.currentIndex = settings.tabBar === "multiple" ? 1 : 0;
+            tabSizeBox.currentIndex = Math.max(0, window.tabSizes.findIndex(size => size.id === settings.tabSize));
+            tabHeightBox.currentIndex = Math.max(0, window.tabHeights.findIndex(size => size.id === settings.tabHeight));
             tabTitleField.text = settings.tabTitleFormat;
             newTabsDirBox.checked = settings.newTabsInCurrentDirectory;
             sshSideBox.currentIndex = settings.sshPanelSide === "right" ? 1 : 0;
@@ -3285,6 +3335,8 @@ ApplicationWindow {
             columnsBox.value = 80;
             rowsBox.value = 24;
             tabBarBox.currentIndex = 0;
+            tabSizeBox.currentIndex = 2;
+            tabHeightBox.currentIndex = 2;
             tabTitleField.text = "%p:%D";
             newTabsDirBox.checked = true;
             sshSideBox.currentIndex = 0;
@@ -3555,7 +3607,7 @@ ApplicationWindow {
             return JSON.stringify([
                 rememberRadio.checked, maximizedRadio.checked, fixedRadio.checked, restoreSessionBox.checked,
                 dropDownBox.checked, dropDownShortcutField.text, dropDownHeightBox.value, dropDownAutoHideBox.checked,
-                columnsBox.value, rowsBox.value, tabBarBox.currentIndex, tabTitleField.text,
+                columnsBox.value, rowsBox.value, tabBarBox.currentIndex, tabSizeBox.currentIndex, tabHeightBox.currentIndex, tabTitleField.text,
                 newTabsDirBox.checked, confirmCloseBox.checked,
                 sshSideBox.currentIndex, sshAnimateBox.checked, sshDurationBox.value,
                 notifyCommandsBox.checked, notifySecondsBox.value, silenceSecondsBox.value,
@@ -3582,6 +3634,8 @@ ApplicationWindow {
             settings.initialColumns = columnsBox.value;
             settings.initialRows = rowsBox.value;
             settings.tabBar = tabBarBox.currentIndex === 1 ? "multiple" : "always";
+            settings.tabSize = window.tabSizes[tabSizeBox.currentIndex].id;
+            settings.tabHeight = window.tabHeights[tabHeightBox.currentIndex].id;
             settings.tabTitleFormat = tabTitleField.text.trim() !== "" ? tabTitleField.text.trim() : "%p:%D";
             settings.newTabsInCurrentDirectory = newTabsDirBox.checked;
             settings.sshPanelSide = sshSideBox.currentIndex === 1 ? "right" : "left";
@@ -4222,6 +4276,27 @@ ApplicationWindow {
                         Item { implicitWidth: 1 }
                         FieldHint {
                             text: "When the tab bar is hidden, use the keyboard shortcuts for new tabs and Find."
+                        }
+
+                        FormLabel { text: "Tab size:" }
+                        RowLayout {
+                            Label { text: "Width" }
+                            ComboBox {
+                                id: tabSizeBox
+                                model: window.tabSizes.map(size => size.id === "normal" ? size.name + " (default)" : size.name)
+                            }
+                            Label {
+                                Layout.leftMargin: 8
+                                text: "Height"
+                            }
+                            ComboBox {
+                                id: tabHeightBox
+                                model: window.tabHeights.map(size => size.id === "normal" ? size.name + " (default)" : size.name)
+                            }
+                        }
+                        Item { implicitWidth: 1 }
+                        FieldHint {
+                            text: "Titles that don't fit get a shorter folder path."
                         }
 
                         FormLabel { text: "Tab title:" }
