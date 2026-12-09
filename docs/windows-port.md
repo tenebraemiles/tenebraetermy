@@ -61,9 +61,14 @@ What changed, beyond the table below:
 - Windows quoting: dropped paths use `"…"` (works in PowerShell and cmd), or PowerShell's `'…'`
   for words with `$` or `` ` ``; ssh command lines use the C runtime's argument rules.
 - OSC 7 `file://host/C:/path` becomes `C:\path`; the host name comes from `COMPUTERNAME`.
-- The window color is opaque on Windows (`main.qml`): transparent parts showed white, and the
-  FluentWinUI3 tool bar doesn't paint a background, so the tab bar was white on white. The
-  background opacity setting therefore doesn't show the desktop on Windows yet.
+- Background opacity on Windows: the window is transparent like on Linux, and the tab bar gets an
+  opaque backdrop (FluentWinUI3 doesn't paint tool bars). Translucent parts used to show white:
+  Direct3D draws through Direct Composition, but Windows kept an opaque white GDI redirection
+  surface under it. `allowTranslucentWindows()` in `cpp/app.h` sets
+  `QT_QPA_DISABLE_REDIRECTION_SURFACE=1` before Qt starts (windows get
+  `WS_EX_NOREDIRECTIONBITMAP`); Qt supports that only for Direct3D windows, so it's skipped when
+  `QSG_RHI_BACKEND` asks for another backend. Tried at 90 %: the window behind shows through, and
+  menus, Settings and the restored (not maximized) window draw normally.
 - **Icons**: the QML asks for freedesktop icon names (`icon.name: "tab-new"`) and Windows has no
   icon theme, so the ones used are bundled from Breeze (LGPL) on Windows only: see
   `assets/icon-themes/README.md`. Light or dark follows the system's mode.
@@ -71,10 +76,6 @@ What changed, beyond the table below:
   spacing between icon and text in the Settings sidebar, and `&&` in "Tabs & Panes".
 - Qt writes its messages to the debugger output on Windows; set `QT_FORCE_STDERR_LOGGING=1` to
   see QML warnings in a console.
-
-Still to do: translucent window background on Windows. Qt's D3D11 backend logs "Creating Direct
-Composition device (needed for semi-transparent windows)", so it may only need the right window
-setup; the white came from the window being transparent where nothing is painted.
 
 Platform-specific code found on Linux (line numbers as of `main` at the start of the port):
 

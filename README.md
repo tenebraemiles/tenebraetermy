@@ -89,8 +89,6 @@ What's different on Windows:
 - Settings, profiles and themes are in `%APPDATA%\tenebraetermy`.
 - [Shell integration](#shell-integration) comes as a PowerShell script, loaded automatically into
   PowerShell tabs.
-- The window background is always opaque (the background opacity setting doesn't show the
-  desktop yet).
 - Notifications are Windows notifications; the [drop-down terminal](#drop-down-terminal) works
   with a global shortcut, by default **Ctrl+Shift+F12** (F12 itself is often taken by other
   programs on Windows). Pick another one in Settings if it doesn't respond.
