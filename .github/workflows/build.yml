@@ -31,8 +31,23 @@ jobs:
           # go back to a release once one has it.
           aqtsource: git+https://github.com/miurahr/aqtinstall.git@4c759852b1108cc801d8e24979136b895b5155d4
 
-      # cl.exe, rc.exe and the C++ runtime (VCToolsRedistDir) for the build and the package.
-      - uses: ilammy/msvc-dev-cmd@v1
+      # cl.exe, rc.exe and the C++ runtime (VCToolsRedistDir) for the build and the package: run
+      # vcvars64.bat and hand its environment to the later steps (what ilammy/msvc-dev-cmd did, but
+      # that action still targets the deprecated Node 20).
+      - name: Set up MSVC
+        shell: pwsh
+        run: |
+          $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+          $vs = & $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+          if (-not $vs) { throw "Visual Studio with the C++ tools not found" }
+          $env:Path = "$(Split-Path $vswhere);$env:Path"  # vcvars64.bat runs vswhere too
+          $vars = cmd /c "`"$vs\VC\Auxiliary\Build\vcvars64.bat`" >nul && set"
+          if ($LASTEXITCODE) { throw "vcvars64.bat failed" }
+          foreach ($line in $vars) {
+            if ($line -match '^([^=]+)=(.*)$' -and [Environment]::GetEnvironmentVariable($matches[1]) -ne $matches[2]) {
+              "$($matches[1])=$($matches[2])" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+            }
+          }
 
       - uses: Swatinem/rust-cache@v2
 
