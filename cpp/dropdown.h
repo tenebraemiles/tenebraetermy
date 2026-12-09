@@ -1,13 +1,16 @@
 // Drop-down mode (like Yakuake): the window slides out from the top edge of the screen with a
 // global shortcut. Uses KDE's layer-shell-qt (to anchor the window to the screen edge on Wayland)
-// and KGlobalAccel (global shortcuts); without them at build time, `available` is false.
+// and KGlobalAccel (global shortcuts); without them at build time, `available` is false. On
+// Windows: a borderless window kept on top, and a hot key (RegisterHotKey).
 #pragma once
 
 #include <QtCore/QObject>
+#include <QtCore/QPointer>
 #include <QtCore/QString>
 #include <QtQml/qqmlregistration.h>
 
 class QAction;
+class QWindow;
 
 class DropDownController : public QObject
 {
@@ -17,6 +20,7 @@ class DropDownController : public QObject
 
 public:
     explicit DropDownController(QObject *parent = nullptr);
+    ~DropDownController() override;
 
     bool available() const;
 
@@ -24,12 +28,21 @@ public:
     // screen, full width, `heightPercent` of the screen's height, above normal windows.
     Q_INVOKABLE bool setUp(QObject *window, int heightPercent);
 
-    // The global shortcut that emits `toggled` (also listed in KDE's Shortcuts settings).
+    // The global shortcut that emits `toggled` (on KDE also listed in the Shortcuts settings).
     Q_INVOKABLE bool setShortcut(const QString &sequence);
 
 Q_SIGNALS:
     void toggled();
 
 private:
+    // Windows: move the hidden window to the top of the screen with the mouse pointer.
+    void placeOnCurrentScreen();
+
     QAction *m_action = nullptr;
+    QPointer<QWindow> m_window;
+    int m_heightPercent = 50;
+#ifdef Q_OS_WIN
+    class HotKeyFilter;
+    HotKeyFilter *m_hotKeyFilter = nullptr;
+#endif
 };

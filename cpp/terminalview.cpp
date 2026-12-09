@@ -17,7 +17,6 @@
 
 namespace {
 
-constexpr int kAtlasSize = 2048;
 // Must match `frame::Instance`: pos(2) size(2) uv_pos(2) uv_size(2) color(4) kind(1) floats.
 constexpr quint32 kInstanceStride = 13 * sizeof(float);
 constexpr quint32 kUniformSize = 20 * sizeof(float);
@@ -55,7 +54,8 @@ public:
         m_uniforms.reset(m_rhi->newBuffer(QRhiBuffer::Dynamic, QRhiBuffer::UniformBuffer, kUniformSize));
         m_uniforms->create();
 
-        m_atlas.reset(m_rhi->newTexture(QRhiTexture::RGBA8, QSize(kAtlasSize, kAtlasSize)));
+        m_atlasSize = m_wantedAtlasSize;
+        m_atlas.reset(m_rhi->newTexture(QRhiTexture::RGBA8, QSize(m_atlasSize, m_atlasSize)));
         m_atlas->create();
         // The new texture is empty: drop queued uploads and have the session re-send every glyph.
         m_atlasLost = true;
@@ -118,6 +118,7 @@ public:
             m_atlasLost = false;
         }
         session->prepareFrame();
+        m_wantedAtlasSize = int(session->frameAtlasSize());
 
         auto instances = session->frameInstances();
         m_instanceData.assign(instances.begin(), instances.end());
@@ -145,6 +146,14 @@ public:
             static const float corners[] = {0, 0, 1, 0, 0, 1, 1, 1};
             batch->uploadStaticBuffer(m_corners.get(), corners);
             m_cornersUploaded = true;
+        }
+
+        // The atlas grew (the session started it over at the new size): a new, empty texture of
+        // that size, which this frame's uploads fill.
+        if (m_atlasSize != m_wantedAtlasSize) {
+            m_atlasSize = m_wantedAtlasSize;
+            m_atlas->setPixelSize(QSize(m_atlasSize, m_atlasSize));
+            m_atlas->create();
         }
 
         if (!m_uploads.empty()) {
@@ -178,7 +187,7 @@ public:
         std::memcpy(uniforms, clip.constData(), 16 * sizeof(float));
         uniforms[16] = float(size.width());
         uniforms[17] = float(size.height());
-        uniforms[18] = uniforms[19] = float(kAtlasSize);
+        uniforms[18] = uniforms[19] = float(m_atlasSize);
         batch->updateDynamicBuffer(m_uniforms.get(), 0, kUniformSize, uniforms);
 
         cb->beginPass(renderTarget(), m_clearColor, {1.0f, 0}, batch);
@@ -208,6 +217,9 @@ private:
     std::unique_ptr<QRhiGraphicsPipeline> m_pipeline;
     bool m_cornersUploaded = false;
     bool m_atlasLost = true;
+    // The atlas texture's size, and the size the session's atlas has now.
+    int m_atlasSize = 0;
+    int m_wantedAtlasSize = 1024;
 
     std::vector<uint8_t> m_instanceData;
     quint32 m_instanceCount = 0;
@@ -455,4 +467,21 @@ void TerminalView::itemChange(ItemChange change, const ItemChangeData &value)
     QQuickRhiItem::itemChange(change, value);
     if (change == ItemDevicePixelRatioHasChanged || change == ItemSceneChange)
         updateSessionSize();
+    // A hidden view (a tab in the background) gives back its GPU memory: its render target is the
+    // size of the view (tens of MB on a large screen) and it has a glyph atlas. Without content
+    // Qt Quick drops the item's node, and with it the renderer; showing the view makes a new one,
+    // which uploads the glyphs again (see TerminalRenderer::initialize).
+    // (update() first: the content must be marked changed for Qt Quick to drop the node.)
+    if (change == ItemVisibleHasChanged) {
+        if (value.boolValue) {
+            setFlag(ItemHasContents, true);
+            update();
+        } else {
+            // Let go of the node first (as when the item leaves the scene), or the item would
+            // keep a pointer to the node Qt Quick is about to delete.
+            QQuickRhiItem::releaseResources();
+            update();
+            setFlag(ItemHasContents, false);
+        }
+    }
 }

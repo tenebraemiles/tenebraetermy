@@ -31,7 +31,9 @@ ApplicationWindow {
     // Shown from Component.onCompleted, maximized or not depending on the settings.
     // Transparent window background: the terminal paints its own background, with the configured
     // opacity, so the desktop can show through it. The tab bar and search bar stay opaque.
-    color: "transparent"
+    // Not on Windows: there the transparent parts show white (and the Fluent style doesn't paint
+    // tool bars), so the window color stays behind everything.
+    color: Qt.platform.os === "windows" ? palette.window : "transparent"
     title: currentPage && currentPage.displayTitle !== "" ? currentPage.displayTitle + " — Tenebraetermy"
                                                           : "Tenebraetermy"
 
@@ -40,6 +42,9 @@ ApplicationWindow {
         id: settings
         // The profile new tabs use (a file name in the "profiles" folder, see src/profiles.rs).
         property string defaultProfile: ""
+        // WSL distributions that already got a profile of their own (JSON list of names; see
+        // addWslProfiles): a profile deleted by hand doesn't come back.
+        property string wslProfilesAdded: "[]"
         // Reopen the last tabs and panes on startup (see saveSession), and what was open.
         property bool restoreSession: false
         // Drop-down mode (see DropDownController): height in percent of the screen, hide when
@@ -47,7 +52,10 @@ ApplicationWindow {
         property bool dropDown: false
         property int dropDownHeight: 50
         property bool dropDownAutoHide: true
-        property string dropDownShortcut: "F12"
+        // (F12 is often taken on Windows: by other programs, and reserved for debuggers.)
+        property string dropDownShortcut: Qt.platform.os === "windows" ? "Ctrl+Shift+F12" : "F12"
+        // Windows: F12 saved by earlier versions was moved to the new default (see Component.onCompleted).
+        property bool dropDownShortcutMoved: false
         // SSH session manager panel (see sshPanel): which side of the window, whether it slides
         // in and out, how long that takes (ms), and its width.
         property string sshPanelSide: "left"
@@ -202,10 +210,37 @@ ApplicationWindow {
         return sequence && helperSession ? helperSession.keySequenceDisplay(sequence) : "";
     }
 
+    // Qt's Windows 11 style (FluentWinUI3) draws menus and drop-down lists over an image with a
+    // noise texture, its stand-in for acrylic, which looks grainy: give them a plain panel there.
+    // Other styles keep their own background.
+    function usePlainPopupBackground(popup) {
+        if (Qt.platform.os !== "windows" || !popup)
+            return;
+        popup.leftInset = 0;
+        popup.topInset = 0;
+        popup.rightInset = 0;
+        popup.bottomInset = 0;
+        // Owned by the window (the popup reparents it into itself when it becomes the background).
+        popup.background = plainPopupBackground.createObject(window.contentItem);
+    }
+    Component {
+        id: plainPopupBackground
+        Rectangle {
+            implicitWidth: 200
+            implicitHeight: 30
+            radius: 8
+            // The colors of Windows 11's own menus.
+            color: Application.styleHints.colorScheme === Qt.Dark ? "#2c2c2c" : "#f9f9f9"
+            border.color: Application.styleHints.colorScheme === Qt.Dark ? "#474747" : "#d4d4d4"
+        }
+    }
+
     function tooltipWithShortcut(text, id) {
         const keys = displayShortcut(shortcutFor(id));
         return keys ? text + " (" + keys + ")" : text;
     }
+
+    readonly property string defaultDropDownShortcut: Qt.platform.os === "windows" ? "Ctrl+Shift+F12" : "F12"
 
     // The first terminal loads shortcuts, themes and profiles (the helpers need a session).
     function initialize(session) {
@@ -215,6 +250,39 @@ ApplicationWindow {
         loadShortcuts(session);
         loadUserThemes();
         loadProfiles();
+    }
+
+    // Windows: a profile for each WSL distribution, like Windows Terminal does, once each. It runs
+    // a moment after the first window opens (asking wsl.exe takes a little while).
+    Timer {
+        interval: 1500
+        running: Qt.platform.os === "windows" && window.initialized
+        onTriggered: window.addWslProfiles()
+    }
+    function addWslProfiles() {
+        const shells = parseJson(helperSession.availableShells(), []).filter(s => s.wsl);
+        const added = parseJson(settings.wslProfilesAdded, []);
+        const fresh = shells.filter(s => !added.includes(s.wsl));
+        if (fresh.length === 0)
+            return;
+        // From the files: another window may have just added them.
+        loadProfiles();
+        const base = profileById(defaultProfileId);
+        // (Leave out distributions that already have a profile, e.g. made by hand.)
+        const opens = (p, distro) => {
+            const words = String(p.command || "").trim().split(/\s+/);
+            const at = words.findIndex(w => w === "-d" || w === "--distribution");
+            return /^wsl(\.exe)?$/i.test(words[0]) && at > 0 && words[at + 1] === distro;
+        };
+        const wanted = fresh.filter(s => !profiles.some(p => opens(p, s.wsl)));
+        if (wanted.length > 0) {
+            const created = wanted.map((s, i) => Object.assign({}, base, { id: "new-wsl-" + i, name: s.name, command: s.command }));
+            if (saveProfiles(profiles.concat(created)) === null)
+                return;
+            console.info("Added profiles for WSL:", wanted.map(s => s.wsl).join(", "));
+        }
+        settings.wslProfilesAdded = JSON.stringify(added.concat(fresh.map(s => s.wsl)));
+        WindowHub.announceSettingsChanged(window);
     }
 
     // Apply the settings to a terminal: its profile's, plus the application-wide ones.
@@ -235,8 +303,12 @@ ApplicationWindow {
         view.hidePointerWhileTyping = settings.hidePointerWhileTyping;
     }
 
+    // A local file path from a file:// URL. On Windows: file:///C:/My%20Files -> C:\My Files.
     function urlToPath(url) {
-        return decodeURIComponent(url.toString().replace(/^file:\/\//, ""));
+        const path = decodeURIComponent(url.toString().replace(/^file:\/\//, ""));
+        if (Qt.platform.os !== "windows" || !/^\/[A-Za-z]:/.test(path))
+            return path;
+        return path.slice(1).replace(/\//g, "\\");
     }
 
     // Folder for the first tab (and new tabs when they don't follow the current tab).
@@ -834,12 +906,25 @@ ApplicationWindow {
     //   %n  tab number                            %%  a literal %
     readonly property string homePath: urlToPath(StandardPaths.writableLocation(StandardPaths.HomeLocation))
 
+    // The folder separator in a path shown: "\" in Windows paths, "/" in others (also those of WSL
+    // tabs on Windows, e.g. /home/me).
+    function pathSeparator(path) {
+        return Qt.platform.os === "windows" && (path.includes("\\") || /^[A-Za-z]:/.test(path)) ? "\\" : "/";
+    }
+
     function shortPath(path) {
         if (path === "" || homePath === "")
             return path;
-        if (path === homePath)
+        // Windows: a WSL tab's Linux home (/home/<user>, or /root) is ~ too.
+        if (Qt.platform.os === "windows" && path.startsWith("/"))
+            return path.replace(/^(\/home\/[^\/]+|\/root)(?=\/|$)/, "~");
+        // (Windows paths don't care about case.)
+        const same = Qt.platform.os === "windows" ? (a, b) => a.toLowerCase() === b.toLowerCase()
+                                                   : (a, b) => a === b;
+        if (same(path, homePath))
             return "~";
-        return path.startsWith(homePath + "/") ? "~" + path.slice(homePath.length) : path;
+        const prefix = homePath + pathSeparator(homePath);
+        return same(path.slice(0, prefix.length), prefix) ? "~" + path.slice(homePath.length) : path;
     }
 
     // A path made shorter, for tabs that are too narrow for the whole title:
@@ -848,22 +933,28 @@ ApplicationWindow {
     //                                             fish's prompt; ".config" keeps its dot: ".c")
     //   level 2  …/tenebraetermy                 (only the last folder)
     function abbreviatePath(path, level) {
-        const parts = path.split("/");
+        const sep = pathSeparator(path);
+        const parts = path.split(sep);
         if (level <= 0 || parts.length <= 2)
             return path;
         const last = parts.length - 1;
         if (level >= 2)
-            return "…/" + parts[last];
+            return "…" + sep + parts[last];
         return parts.map((part, i) => {
-            if (i === last || part === "" || part === "~")
+            // (A drive, "C:", stays as it is.)
+            if (i === last || part === "" || part === "~" || /^[A-Za-z]:$/.test(part))
                 return part;
             const chars = Array.from(part);
             return chars.slice(0, part.startsWith(".") ? 2 : 1).join("");
-        }).join("/");
+        }).join(sep);
     }
 
-    function tabTitle(template, pane, number, level) {
+    // `lookups` (optional) keeps the program and folder between calls for the same tab: asking for
+    // them takes a moment (on Windows a list of all processes), and a tab makes three titles.
+    function tabTitle(template, pane, number, level, lookups) {
         const session = pane.view.session;
+        const known = lookups || {};
+        const lookUp = (key, get) => key in known ? known[key] : (known[key] = get());
         // Placeholders that had a value; if none had, the title falls back to the shell's.
         let placeholders = 0, filled = 0;
         const text = template.replace(/%([tpdDn%])/g, (match, code) => {
@@ -880,14 +971,16 @@ ApplicationWindow {
         function expand(code) {
             switch (code) {
             case "t": return session.title;
-            case "p": return session.processName();
+            case "p": return lookUp("program", () => session.processName());
             case "n": return String(number);
             case "%": return "%";
             }
-            const path = shortPath(session.currentDirectory());
+            const path = lookUp("path", () => shortPath(session.currentDirectory()));
             if (code === "D")
                 return abbreviatePath(path, level || 0);
-            return path === "/" || path === "~" ? path : path.slice(path.lastIndexOf("/") + 1);
+            const name = path.slice(path.lastIndexOf(pathSeparator(path)) + 1);
+            // The root ("/", "C:\") and home keep their whole path.
+            return name === "" || path === "~" ? path : name;
         }
     }
 
@@ -1255,7 +1348,7 @@ ApplicationWindow {
         }
     }
 
-    // --- Notifications (desktop notifications through D-Bus) -----------------------------------
+    // --- Notifications (desktop notifications through D-Bus; Windows: toasts) -------------------
 
     DesktopNotifications {
         id: notifications
@@ -1303,6 +1396,12 @@ ApplicationWindow {
             // Migrate the older "start maximized" checkbox.
             settings.windowStartup = "maximized";
             settings.startMaximized = false;
+        }
+        // Windows: the drop-down shortcut used to be F12, which other programs often hold.
+        if (Qt.platform.os === "windows" && !settings.dropDownShortcutMoved) {
+            if (settings.dropDownShortcut === "F12")
+                settings.dropDownShortcut = defaultDropDownShortcut;
+            settings.dropDownShortcutMoved = true;
         }
         if (!primary) {
             // Another window: the size of the window its first tab came from, or the usual one.
@@ -1409,6 +1508,9 @@ ApplicationWindow {
         // The bar follows the tab height: it changes by as much as the tabs do, also below the
         // style's own height for tool bars (Normal keeps the usual size).
         implicitHeight: window.tabBarHeight
+        // Nothing in the bar may draw over the terminal below it (on Windows the style's tabs can be
+        // taller than its tool bar).
+        clip: Qt.platform.os === "windows"
         contentHeight: window.tabBarHeight - topPadding - bottomPadding
         visible: settings.tabBar === "always" || tabs.count > 1
 
@@ -1433,12 +1535,22 @@ ApplicationWindow {
             TabBar {
                 id: tabBar
                 Layout.fillWidth: true
+                // On Windows the style's tabs can be taller than the bar: keep the tab bar within it.
+                Layout.maximumHeight: Qt.platform.os === "windows" ? parent.height : Number.POSITIVE_INFINITY
                 // Never wider than the room left: the tabs scroll inside instead.
                 Layout.minimumWidth: 0
                 Layout.preferredWidth: 0
-                Layout.alignment: Qt.AlignBottom
+                // (Floating tabs on Windows sit in the middle of the bar.)
+                Layout.alignment: Qt.platform.os === "windows" ? Qt.AlignVCenter : Qt.AlignBottom
                 // The tab height from Settings (the bar sizes its tabs to this).
-                contentHeight: window.tabHeight
+                // On Windows the tabs fill the bar (no padding), so they line up with the arrows and buttons.
+                contentHeight: Qt.platform.os === "windows" ? parent.height : window.tabHeight
+                Component.onCompleted: {
+                    if (Qt.platform.os !== "windows")
+                        return;
+                    topPadding = 0;
+                    bottomPadding = 0;
+                }
                 // Tabs scrolled out of view must not draw over the arrows.
                 clip: true
 
@@ -1447,6 +1559,16 @@ ApplicationWindow {
                 readonly property bool atStart: strip === null || strip.contentX <= strip.originX + 1
                 readonly property bool atEnd: strip === null
                                               || strip.contentX + strip.width >= strip.originX + strip.contentWidth - 1
+
+                // Keep the current tab entirely in view, also when the strip gets narrower (the
+                // scroll arrows appear once the tabs overflow, e.g. right after a new tab opens).
+                function showCurrentTab() {
+                    if (strip && currentIndex >= 0)
+                        strip.positionViewAtIndex(currentIndex, ListView.Contain);
+                }
+                onCurrentIndexChanged: Qt.callLater(showCurrentTab)
+                onWidthChanged: Qt.callLater(showCurrentTab)
+                onCountChanged: Qt.callLater(showCurrentTab)
 
                 // Scroll by about one tab.
                 function scrollTabs(direction) {
@@ -1482,12 +1604,59 @@ ApplicationWindow {
 
                         // Tabs keep one size; titles that don't fit get a shorter folder path.
                         width: window.tabWidth
-                        implicitHeight: window.tabHeight
+                        implicitHeight: Qt.platform.os === "windows" ? tabBar.availableHeight : window.tabHeight
                         focusPolicy: Qt.NoFocus
                         hoverEnabled: true
                         Accessible.name: title
                         // Faded while dragged out of the bar: dropping it opens a new window.
                         opacity: tabDrag.detaching ? 0.5 : 1
+
+                        // The Fluent style (Windows) draws tabs with no edges and marks the current
+                        // one with a short pill only. Draw them as floating pills instead, as in
+                        // current browsers: the current tab raised and lighter, a soft pill on
+                        // hover, short separators between the others. Kept inside the tab bar.
+                        Item {
+                            id: tabShape
+                            visible: Qt.platform.os === "windows"
+                            anchors.fill: parent
+
+                            // The height the tab shows: never more than the bar's.
+                            readonly property real shownHeight: Math.min(tab.height, tabBar.height)
+                            // Opaque mixes of the window and text colors.
+                            function shade(amount) {
+                                const text = tab.palette.text;
+                                return Qt.tint(tab.palette.window, Qt.rgba(text.r, text.g, text.b, amount));
+                            }
+
+                            Rectangle {
+                                id: tabPill
+                                x: 2
+                                y: 3
+                                width: parent.width - 4
+                                height: tabShape.shownHeight - 6
+                                radius: 7
+                                color: tab.checked ? tabShape.shade(0.13)
+                                     : tab.hovered ? tabShape.shade(0.065) : "transparent"
+                                border.width: tab.checked ? 1 : 0
+                                border.color: tabShape.shade(0.2)
+                                Behavior on color { ColorAnimation { duration: 120 } }
+                            }
+                            Rectangle {
+                                // Between two tabs that have no pill.
+                                visible: !tab.checked && !tab.hovered && tab.index + 1 < tabBar.count
+                                         && tab.index + 1 !== tabBar.currentIndex
+                                x: parent.width - 1
+                                anchors.verticalCenter: tabPill.verticalCenter
+                                width: 1
+                                height: tabPill.height * 0.5
+                                color: tabShape.shade(0.22)
+                            }
+                        }
+                        Component.onCompleted: {
+                            // The style's own background: its hover fill and the short pill.
+                            if (Qt.platform.os === "windows" && background)
+                                background.visible = false;
+                        }
 
                         // The title is drawn as a plain label rather than the button text: the KDE
                         // style would add keyboard-accelerator underlines to shell-provided titles.
@@ -1498,6 +1667,7 @@ ApplicationWindow {
                             anchors.leftMargin: closeButton.width + 8
                             anchors.rightMargin: 4
                             anchors.verticalCenter: parent.verticalCenter
+                            anchors.verticalCenterOffset: Qt.platform.os === "windows" ? (tabShape.shownHeight - tab.height) / 2 : 0
                             // A bell rang in this tab while it was in the background.
                             readonly property string prefix: (tab.bell ? "🔔 " : "") + (tab.attention ? "● " : "")
                                                              + (tab.zoomed ? "⤢ " : "")
@@ -1513,10 +1683,22 @@ ApplicationWindow {
                         ToolButton {
                             id: closeButton
                             anchors.right: parent.right
-                            anchors.rightMargin: 4
+                            anchors.rightMargin: Qt.platform.os === "windows" ? 8 : 4
+                            anchors.verticalCenterOffset: Qt.platform.os === "windows" ? (tabShape.shownHeight - tab.height) / 2 : 0
                             anchors.verticalCenter: parent.verticalCenter
                             width: height
-                            height: Math.min(parent.height - 4, 24)
+                            height: Math.min(Qt.platform.os === "windows" ? tabShape.shownHeight - 10 : parent.height - 4, 24)
+                            // The Fluent style's (Windows) tool button padding leaves no room
+                            // for the icon in a button this small.
+                            // (It sets each side's padding, which wins over `padding`.)
+                            Component.onCompleted: {
+                                if (Qt.platform.os !== "windows")
+                                    return;
+                                leftPadding = 2;
+                                rightPadding = 2;
+                                topPadding = 2;
+                                bottomPadding = 2;
+                            }
                             icon.name: "tab-close"
                             text: "Close Tab"
                             display: AbstractButton.IconOnly
@@ -1644,12 +1826,20 @@ ApplicationWindow {
                 focusPolicy: Qt.NoFocus
                 visible: window.profiles.length > 1
                 implicitWidth: implicitHeight * 0.7
+                // The Fluent style's (Windows) side padding leaves no room for the icon here.
+                Component.onCompleted: {
+                    if (Qt.platform.os !== "windows")
+                        return;
+                    leftPadding = 2;
+                    rightPadding = 2;
+                }
                 onClicked: newTabMenu.popup(newTabMenuButton, 0, newTabMenuButton.height)
                 ToolTip.visible: hovered && !newTabMenu.visible
                 ToolTip.delay: 600
                 ToolTip.text: "New tab with profile"
 
                 Menu {
+                    Component.onCompleted: window.usePlainPopupBackground(this)
                     id: newTabMenu
                     onClosed: if (window.currentView) window.currentView.forceActiveFocus()
 
@@ -2335,6 +2525,7 @@ ApplicationWindow {
     }
 
     Menu {
+        Component.onCompleted: window.usePlainPopupBackground(this)
         id: hostMenu
         property var host: ({})
         MenuItem {
@@ -2470,6 +2661,7 @@ ApplicationWindow {
             TextField { id: groupField; Layout.fillWidth: true; placeholderText: "Optional: e.g. Production" }
             Label { text: "Profile:" }
             ComboBox {
+                Component.onCompleted: window.usePlainPopupBackground(popup)
                 id: profileBox
                 Layout.fillWidth: true
                 model: ["Default profile"].concat(window.profiles.map(p => p.name))
@@ -2572,7 +2764,8 @@ ApplicationWindow {
                     const template = custom !== "" ? custom : settings.tabTitleFormat;
                     // The full title, and shorter ones (with the folder path abbreviated) for the
                     // tab when the full one doesn't fit.
-                    const titles = [0, 1, 2].map(level => window.tabTitle(template, activePane, index + 1, level));
+                    const lookups = {};
+                    const titles = [0, 1, 2].map(level => window.tabTitle(template, activePane, index + 1, level, lookups));
                     if (titles[0] !== displayTitle)
                         displayTitle = titles[0];
                     const roles = ["title", "titleShort", "titleShortest"];
@@ -2680,6 +2873,7 @@ ApplicationWindow {
 
     // Right-click menu of a tab.
     Menu {
+        Component.onCompleted: window.usePlainPopupBackground(this)
         id: tabMenu
 
         property int index: -1
@@ -2856,6 +3050,7 @@ ApplicationWindow {
     }
 
     Menu {
+        Component.onCompleted: window.usePlainPopupBackground(this)
         id: contextMenu
 
         // The pane the menu was opened on.
@@ -2984,6 +3179,7 @@ ApplicationWindow {
         }
         // Switch this terminal to another profile.
         Menu {
+            Component.onCompleted: window.usePlainPopupBackground(this)
             id: profileMenu
             title: "Pro&file"
             icon.name: "utilities-terminal"
@@ -3316,7 +3512,8 @@ ApplicationWindow {
             const font = profile.fontFamily !== "" ? profile.fontFamily
                                                    : (session ? session.defaultFontFamily() : "Default font");
             return font + " " + profile.fontSize + " pt  ·  " + (theme ? theme.name : profile.theme)
-                   + "  ·  " + (profile.command !== "" ? profile.command : "login shell");
+                   + "  ·  " + (profile.command !== "" ? profile.command
+                                                       : Qt.platform.os === "windows" ? "PowerShell" : "login shell");
         }
 
         // "Defaults": put every application setting and the edited profile back to the defaults
@@ -3329,7 +3526,7 @@ ApplicationWindow {
             rememberRadio.checked = true;
             restoreSessionBox.checked = false;
             dropDownBox.checked = false;
-            dropDownShortcutField.text = "F12";
+            dropDownShortcutField.text = window.defaultDropDownShortcut;
             dropDownHeightBox.value = 50;
             dropDownAutoHideBox.checked = true;
             columnsBox.value = 80;
@@ -3626,7 +3823,7 @@ ApplicationWindow {
             settings.swapMouseButtons = swapBox.checked;
             settings.restoreSession = restoreSessionBox.checked;
             settings.dropDown = dropDownBox.checked;
-            settings.dropDownShortcut = dropDownShortcutField.text.trim() !== "" ? dropDownShortcutField.text.trim() : "F12";
+            settings.dropDownShortcut = dropDownShortcutField.text.trim() !== "" ? dropDownShortcutField.text.trim() : window.defaultDropDownShortcut;
             settings.dropDownHeight = dropDownHeightBox.value;
             settings.dropDownAutoHide = dropDownAutoHideBox.checked;
             settings.windowStartup = maximizedRadio.checked ? "maximized"
@@ -3791,6 +3988,7 @@ ApplicationWindow {
                 text: "Profile:"
             }
             ComboBox {
+                Component.onCompleted: window.usePlainPopupBackground(popup)
                 id: profileChooser
                 visible: pageHeader.profilePage
                 Layout.preferredWidth: 200
@@ -3998,27 +4196,54 @@ ApplicationWindow {
                         delegate: Item {
                             id: categoryRow
                             required property var modelData
+                            required property int index
+                            // Qt's Windows 11 style draws entries with the same font and indent as
+                            // the group headers: set the groups apart with a line, more room and
+                            // smaller capitals there, and indent the entries.
+                            readonly property bool fluent: Qt.platform.os === "windows"
                             width: ListView.view.width
-                            implicitHeight: modelData.header ? groupLabel.implicitHeight + 14
+                            implicitHeight: modelData.header ? groupLabel.implicitHeight + (fluent ? 22 : 14)
                                                               : categoryItem.implicitHeight
 
+                            Rectangle {
+                                visible: categoryRow.fluent && categoryRow.modelData.header === true
+                                         && categoryRow.index > 0
+                                anchors.left: parent.left
+                                anchors.right: parent.right
+                                anchors.top: parent.top
+                                anchors.leftMargin: 10
+                                anchors.rightMargin: 10
+                                anchors.topMargin: 6
+                                height: 1
+                                color: Qt.rgba(groupLabel.color.r, groupLabel.color.g, groupLabel.color.b, 0.15)
+                            }
                             Label {
                                 id: groupLabel
                                 visible: categoryRow.modelData.header === true
                                 anchors.left: parent.left
                                 anchors.bottom: parent.bottom
                                 anchors.leftMargin: 10
-                                anchors.bottomMargin: 3
-                                text: categoryRow.modelData.name
+                                anchors.bottomMargin: categoryRow.fluent ? 4 : 3
+                                text: categoryRow.fluent ? categoryRow.modelData.name.toUpperCase() : categoryRow.modelData.name
                                 font.bold: true
-                                opacity: 0.7
+                                Component.onCompleted: {
+                                    if (!categoryRow.fluent)
+                                        return;
+                                    font.pointSize = font.pointSize * 0.8;
+                                    font.letterSpacing = 0.6;
+                                }
+                                opacity: categoryRow.fluent ? 0.6 : 0.7
                             }
                             ItemDelegate {
                                 id: categoryItem
                                 visible: categoryRow.modelData.header !== true
-                                width: parent.width
-                                text: categoryRow.modelData.name
+                                x: categoryRow.fluent ? 8 : 0
+                                width: parent.width - x
+                                // "&&": an "&" in a name is shown, not a keyboard accelerator.
+                                text: categoryRow.modelData.name.replace(/&/g, "&&")
                                 icon.name: categoryRow.modelData.icon || ""
+                                // Some styles (Fluent, on Windows) put the icon right against the text.
+                                Component.onCompleted: if (spacing < 6) spacing = 6
                                 focusPolicy: Qt.NoFocus
                                 highlighted: categoryRow.modelData.page === settingsDialog.currentPage
                                 onClicked: settingsDialog.currentPage = categoryRow.modelData.page
@@ -4123,7 +4348,7 @@ ApplicationWindow {
                         TextField {
                             id: dropDownShortcutField
                             enabled: dropDownBox.checked
-                            placeholderText: "F12"
+                            placeholderText: window.defaultDropDownShortcut
                             Layout.preferredWidth: 200
                         }
                         FormLabel { text: "Height:" }
@@ -4146,7 +4371,11 @@ ApplicationWindow {
                         }
                         Item { implicitWidth: 1 }
                         FieldHint {
-                            text: dropDown.available
+                            text: Qt.platform.os === "windows"
+                                  ? "The shortcut shows the terminal, or hides it (e.g. Ctrl+Shift+F12, Alt+F12, Meta+Return "
+                                    + "for Win+Enter). It doesn't work if another application uses the same "
+                                    + "shortcut. Takes effect the next time Tenebraetermy starts."
+                                  : dropDown.available
                                   ? "The shortcut shows the terminal, or hides it (e.g. F12, Meta+Return; it also "
                                     + "appears in KDE's Shortcuts settings). Takes effect the next time "
                                     + "Tenebraetermy starts."
@@ -4270,6 +4499,7 @@ ApplicationWindow {
                         SectionHeader { text: "Tab Bar" }
                         FormLabel { text: "Show the tab bar:" }
                         ComboBox {
+                            Component.onCompleted: window.usePlainPopupBackground(popup)
                             id: tabBarBox
                             model: ["Always", "Only with more than one tab"]
                         }
@@ -4282,6 +4512,7 @@ ApplicationWindow {
                         RowLayout {
                             Label { text: "Width" }
                             ComboBox {
+                                Component.onCompleted: window.usePlainPopupBackground(popup)
                                 id: tabSizeBox
                                 model: window.tabSizes.map(size => size.id === "normal" ? size.name + " (default)" : size.name)
                             }
@@ -4290,6 +4521,7 @@ ApplicationWindow {
                                 text: "Height"
                             }
                             ComboBox {
+                                Component.onCompleted: window.usePlainPopupBackground(popup)
                                 id: tabHeightBox
                                 model: window.tabHeights.map(size => size.id === "normal" ? size.name + " (default)" : size.name)
                             }
@@ -4308,6 +4540,7 @@ ApplicationWindow {
                                 placeholderText: "%p:%D"
                             }
                             ComboBox {
+                                Component.onCompleted: window.usePlainPopupBackground(popup)
                                 id: tabTitlePresets
                                 // Common formats; picking one fills the field.
                                 readonly property var formats: ["%p:%D", "%t", "%p", "%d", "%p: %d", "%n: %t", "%D"]
@@ -4339,6 +4572,7 @@ ApplicationWindow {
                         SectionHeader { text: "SSH Sessions Panel" }
                         FormLabel { text: "Show on the:" }
                         ComboBox {
+                            Component.onCompleted: window.usePlainPopupBackground(popup)
                             id: sshSideBox
                             model: ["Left side", "Right side"]
                         }
@@ -4571,6 +4805,7 @@ ApplicationWindow {
                         SectionHeader { text: "Font" }
                         FormLabel { text: "Font:" }
                         ComboBox {
+                            Component.onCompleted: window.usePlainPopupBackground(popup)
                             id: fontBox
                             Layout.fillWidth: true
                             model: settingsDialog.families
@@ -4904,6 +5139,7 @@ ApplicationWindow {
                         SectionHeader { text: "Bell" }
                         FormLabel { text: "On bell:" }
                         ComboBox {
+                            Component.onCompleted: window.usePlainPopupBackground(popup)
                             id: bellBox
                             model: ["Play the system bell sound", "Flash a line around the terminal", "Sound and flash",
                                     "Do nothing"]
@@ -4940,16 +5176,54 @@ ApplicationWindow {
 
                     FormGrid {
                         SectionHeader { text: "Program" }
+                        FormLabel { text: "Shell:" }
+                        ComboBox {
+                            id: shellBox
+                            Component.onCompleted: window.usePlainPopupBackground(popup)
+                            Layout.fillWidth: true
+                            // The default, the shells found on this computer, and "Custom" for any
+                            // other command line (typed below).
+                            property var shells: []
+                            readonly property var entries: [{ name: Qt.platform.os === "windows" ? "Default (PowerShell)" : "Default (your login shell)", command: "" }]
+                                .concat(shells).concat([{ name: "Custom command", command: null }])
+                            model: entries.map(e => e.name)
+                            // Follows the command field: the shell it names, else "Custom".
+                            function sync() {
+                                const at = entries.findIndex(e => e.command === commandField.text.trim());
+                                currentIndex = at >= 0 ? at : entries.length - 1;
+                            }
+                            onActivated: index => {
+                                const command = entries[index].command;
+                                if (command !== null)
+                                    commandField.text = command;
+                                else
+                                    commandField.forceActiveFocus();
+                            }
+                            // Looked up when the page is first shown (it can take a moment).
+                            onVisibleChanged: {
+                                if (visible && shells.length === 0) {
+                                    shells = window.parseJson(window.helperSession.availableShells(), []);
+                                    sync();
+                                }
+                            }
+                            Connections {
+                                target: commandField
+                                function onTextChanged() { shellBox.sync() }
+                            }
+                        }
                         FormLabel { text: "Command:" }
                         TextField {
                             id: commandField
                             Layout.fillWidth: true
-                            placeholderText: "Your login shell"
+                            placeholderText: Qt.platform.os === "windows" ? "PowerShell" : "Your login shell"
                         }
                         Item { implicitWidth: 1 }
                         FieldHint {
-                            text: "Leave empty to run your login shell. Anything else runs through /bin/sh, "
-                                  + "e.g. “fish”, “tmux new -A -s main” or “ssh my-server”. Applies to new tabs."
+                            text: Qt.platform.os === "windows"
+                                  ? "Leave empty to run PowerShell. Anything else runs as a command line, "
+                                    + "e.g. “cmd”, “wsl”, “wsl -d Ubuntu” or “ssh my-server”. Applies to new tabs."
+                                  : "Leave empty to run your login shell. Anything else runs through /bin/sh, "
+                                    + "e.g. “fish”, “tmux new -A -s main” or “ssh my-server”. Applies to new tabs."
                         }
 
                         SectionHeader { text: "Working Folder" }

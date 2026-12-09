@@ -1,6 +1,7 @@
 #include "dropdown.h"
 
 #include <QtGui/QAction>
+#include <QtGui/QCursor>
 #include <QtGui/QGuiApplication>
 #include <QtGui/QKeySequence>
 #include <QtGui/QScreen>
@@ -11,16 +12,95 @@
 #include <LayerShellQt/window.h>
 #endif
 
+#ifdef Q_OS_WIN
+#include <QtCore/QAbstractEventDispatcher>
+#include <QtCore/QAbstractNativeEventFilter>
+#include <windows.h>
+
+namespace {
+// Id of the hot key registered with RegisterHotKey (one per application).
+constexpr int hotKeyId = 0x7454;
+
+// The virtual-key code for a Qt key, 0 if it has none here.
+UINT virtualKey(int key)
+{
+    if ((key >= Qt::Key_A && key <= Qt::Key_Z) || (key >= Qt::Key_0 && key <= Qt::Key_9))
+        return UINT(key); // the same codes as the characters
+    if (key >= Qt::Key_F1 && key <= Qt::Key_F24)
+        return UINT(VK_F1 + (key - Qt::Key_F1));
+    switch (key) {
+    case Qt::Key_Return:
+    case Qt::Key_Enter: return VK_RETURN;
+    case Qt::Key_Space: return VK_SPACE;
+    case Qt::Key_Tab: return VK_TAB;
+    case Qt::Key_Escape: return VK_ESCAPE;
+    case Qt::Key_Backspace: return VK_BACK;
+    case Qt::Key_Insert: return VK_INSERT;
+    case Qt::Key_Delete: return VK_DELETE;
+    case Qt::Key_Home: return VK_HOME;
+    case Qt::Key_End: return VK_END;
+    case Qt::Key_PageUp: return VK_PRIOR;
+    case Qt::Key_PageDown: return VK_NEXT;
+    case Qt::Key_Left: return VK_LEFT;
+    case Qt::Key_Right: return VK_RIGHT;
+    case Qt::Key_Up: return VK_UP;
+    case Qt::Key_Down: return VK_DOWN;
+    case Qt::Key_Pause: return VK_PAUSE;
+    case Qt::Key_Print: return VK_SNAPSHOT;
+    case Qt::Key_ScrollLock: return VK_SCROLL;
+    case Qt::Key_QuoteLeft:
+    case Qt::Key_AsciiTilde: return VK_OEM_3; // the key left of 1 on US keyboards
+    }
+    return 0;
+}
+}
+
+// Passes WM_HOTKEY (posted to the GUI thread, as the hot key has no window) on as `toggled`.
+class DropDownController::HotKeyFilter : public QAbstractNativeEventFilter
+{
+public:
+    explicit HotKeyFilter(DropDownController *controller) : m_controller(controller) {}
+
+    bool nativeEventFilter(const QByteArray &type, void *message, qintptr *) override
+    {
+        const MSG *msg = static_cast<const MSG *>(message);
+        if (type == "windows_generic_MSG" && msg->message == WM_HOTKEY && int(msg->wParam) == hotKeyId) {
+            m_controller->placeOnCurrentScreen();
+            Q_EMIT m_controller->toggled();
+            return true;
+        }
+        return false;
+    }
+
+private:
+    DropDownController *m_controller;
+};
+#endif
+
 DropDownController::DropDownController(QObject *parent)
     : QObject(parent)
 {
 }
 
+DropDownController::~DropDownController()
+{
+#ifdef Q_OS_WIN
+    if (m_hotKeyFilter) {
+        UnregisterHotKey(nullptr, hotKeyId);
+        if (auto *dispatcher = QAbstractEventDispatcher::instance())
+            dispatcher->removeNativeEventFilter(m_hotKeyFilter);
+        delete m_hotKeyFilter;
+    }
+#endif
+}
+
 bool DropDownController::available() const
 {
-#ifdef TENEBRAETERMY_KDE
+#if defined(TENEBRAETERMY_KDE)
     // Layer shell is a Wayland protocol.
     return QGuiApplication::platformName().startsWith(QLatin1String("wayland"));
+#elif defined(Q_OS_WIN)
+    return true;
 #else
     return false;
 #endif
@@ -47,11 +127,37 @@ bool DropDownController::setUp(QObject *object, int heightPercent)
     layer->setDesiredSize(QSize(0, height));
     window->resize(screen->geometry().width(), height);
     return true;
+#elif defined(Q_OS_WIN)
+    // A borderless window above the others, not in the taskbar (Qt::Tool), placed at the top of
+    // the screen each time the shortcut shows it.
+    auto *window = qobject_cast<QWindow *>(object);
+    if (!window)
+        return false;
+    m_window = window;
+    m_heightPercent = qBound(10, heightPercent, 100);
+    window->setFlags(window->flags() | Qt::Tool | Qt::FramelessWindowHint | Qt::WindowStaysOnTopHint);
+    placeOnCurrentScreen();
+    return true;
 #else
     Q_UNUSED(object)
     Q_UNUSED(heightPercent)
     return false;
 #endif
+}
+
+void DropDownController::placeOnCurrentScreen()
+{
+    if (!m_window || m_window->isVisible())
+        return;
+    // The screen with the mouse pointer: where the user is working.
+    QScreen *screen = QGuiApplication::screenAt(QCursor::pos());
+    if (!screen)
+        screen = QGuiApplication::primaryScreen();
+    // The available area leaves out the taskbar.
+    const QRect area = screen->availableGeometry();
+    const int height = qMax(120, area.height() * m_heightPercent / 100);
+    m_window->setScreen(screen);
+    m_window->setGeometry(area.x(), area.y(), area.width(), height);
 }
 
 bool DropDownController::setShortcut(const QString &sequence)
@@ -68,6 +174,33 @@ bool DropDownController::setShortcut(const QString &sequence)
     KGlobalAccel::self()->setDefaultShortcut(m_action, keys);
     // The setting in Tenebraetermy wins over a shortcut saved earlier.
     return KGlobalAccel::self()->setShortcut(m_action, keys, KGlobalAccel::NoAutoloading);
+#elif defined(Q_OS_WIN)
+    const QKeySequence keys = QKeySequence::fromString(sequence, QKeySequence::PortableText);
+    if (keys.isEmpty())
+        return false;
+    const QKeyCombination combination = keys[0];
+    const UINT key = virtualKey(combination.key());
+    if (!key)
+        return false;
+    const Qt::KeyboardModifiers modifiers = combination.keyboardModifiers();
+    UINT flags = MOD_NOREPEAT;
+    if (modifiers & Qt::ControlModifier)
+        flags |= MOD_CONTROL;
+    if (modifiers & Qt::AltModifier)
+        flags |= MOD_ALT;
+    if (modifiers & Qt::ShiftModifier)
+        flags |= MOD_SHIFT;
+    if (modifiers & Qt::MetaModifier)
+        flags |= MOD_WIN;
+
+    if (!m_hotKeyFilter) {
+        m_hotKeyFilter = new HotKeyFilter(this);
+        QAbstractEventDispatcher::instance()->installNativeEventFilter(m_hotKeyFilter);
+    } else {
+        UnregisterHotKey(nullptr, hotKeyId);
+    }
+    // Fails if another application has the same shortcut.
+    return RegisterHotKey(nullptr, hotKeyId, flags, key);
 #else
     Q_UNUSED(sequence)
     return false;

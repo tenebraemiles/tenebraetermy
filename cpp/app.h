@@ -10,6 +10,8 @@
 #include <QtCore/QtGlobal>
 #include <QtGui/QDesktopServices>
 #include <QtGui/QIcon>
+#include <QtGui/QStyleHints>
+#include <QtCore/QOperatingSystemVersion>
 #include <QtGui/QVulkanInstance>
 #include <QtQml/QQmlApplicationEngine>
 #include <QtQuick/QQuickWindow>
@@ -22,7 +24,8 @@
 #include "images.h"
 
 // Path of the settings file (what QML's Settings and QSettings use), e.g.
-// ~/.config/tenebraetermy/tenebraetermy.conf. User themes live in a folder next to it.
+// ~/.config/tenebraetermy/tenebraetermy.conf (Windows: %APPDATA%\tenebraetermy\tenebraetermy.ini,
+// see runApplication). User themes live in a folder next to it.
 inline QString configFilePath()
 {
     return QSettings().fileName();
@@ -42,14 +45,15 @@ inline void openUrl(const QString &url)
 }
 
 // Make Qt Quick render with Vulkan when it works on this machine, otherwise keep Qt's default
-// (OpenGL). Must be called after the application object exists and before any window does.
+// (OpenGL). On Windows Qt's default (Direct3D 11) is kept. Must be called after the application
+// object exists and before any window does.
 // An explicit QSG_RHI_BACKEND environment variable always wins.
 inline bool preferVulkan()
 {
     if (qEnvironmentVariableIsSet("QSG_RHI_BACKEND"))
         return false;
 
-#if QT_CONFIG(vulkan)
+#if QT_CONFIG(vulkan) && !defined(Q_OS_WIN)
     // Probe with a throwaway instance + QRhi: this catches missing drivers and unusable GPUs.
     QVulkanInstance instance;
     if (!instance.create())
@@ -80,16 +84,63 @@ inline bool qmlModuleInstalled(const QString &relativePath)
 }
 
 // Use the desktop's look: KDE's "org.kde.desktop" Controls style (Breeze + the user's color scheme,
-// via the Plasma platform theme) when available, otherwise Fusion with the system palette.
+// via the Plasma platform theme) when available, otherwise Fusion with the system palette. On
+// Windows: FluentWinUI3 on Windows 11, the classic Windows style before.
 // QT_QUICK_CONTROLS_STYLE always wins.
 inline void applyDesktopStyle()
 {
     if (qEnvironmentVariableIsSet("QT_QUICK_CONTROLS_STYLE"))
         return;
+#ifdef Q_OS_WIN
+    if (QOperatingSystemVersion::current() >= QOperatingSystemVersion::Windows11)
+        QQuickStyle::setStyle(QStringLiteral("FluentWinUI3"));
+    else
+        QQuickStyle::setStyle(QStringLiteral("Windows"));
+#else
     if (qmlModuleInstalled(QStringLiteral("org/kde/desktop")))
         QQuickStyle::setStyle(QStringLiteral("org.kde.desktop"));
     else
         QQuickStyle::setStyle(QStringLiteral("Fusion"));
+#endif
+}
+
+#ifdef Q_OS_WIN
+// shell32 (not through windows.h, whose macros clash with other headers here).
+extern "C" __declspec(dllimport) long __stdcall SetCurrentProcessExplicitAppUserModelID(const wchar_t *appId);
+#endif
+
+// Windows: once installed (the installer registers the app id, see packaging/windows), claim the
+// same app id as the Start menu shortcut, so toasts show Tenebraetermy's name and icon and the
+// taskbar groups the windows with the pinned shortcut. A portable copy keeps the default.
+inline void useWindowsAppId()
+{
+#ifdef Q_OS_WIN
+    const QString id = QStringLiteral("Tenebraetermy.Tenebraetermy");
+    for (const char *root : {"HKEY_CURRENT_USER", "HKEY_LOCAL_MACHINE"}) {
+        const QSettings registry(QString::fromLatin1(root) + QStringLiteral("\\Software\\Classes\\AppUserModelId\\") + id,
+                                 QSettings::NativeFormat);
+        if (registry.contains(QStringLiteral("DisplayName"))) {
+            SetCurrentProcessExplicitAppUserModelID(reinterpret_cast<const wchar_t *>(id.utf16()));
+            return;
+        }
+    }
+#endif
+}
+
+// Windows has no icon theme: use the Breeze icons built in (assets/icon-themes), light or dark
+// after the system's mode, also when it changes. Elsewhere the desktop's theme is used.
+inline void useBundledIconTheme()
+{
+#ifdef Q_OS_WIN
+    QIcon::setThemeSearchPaths({QStringLiteral(":/icon-themes")});
+    const auto apply = [](Qt::ColorScheme scheme) {
+        QIcon::setThemeName(scheme == Qt::ColorScheme::Dark ? QStringLiteral("breeze-dark")
+                                                            : QStringLiteral("breeze"));
+    };
+    QStyleHints *hints = QGuiApplication::styleHints();
+    apply(hints->colorScheme());
+    QObject::connect(hints, &QStyleHints::colorSchemeChanged, qApp, apply);
+#endif
 }
 
 // The bundled application icon: a simplified drawing for small sizes, the detailed one otherwise.
@@ -110,6 +161,12 @@ inline int runApplication()
     static int argc = 1;
     static char arg0[] = "tenebraetermy";
     static char *argv[] = {arg0, nullptr};
+#ifdef Q_OS_WIN
+    // Qt keeps settings in the registry on Windows by default; use an ini file like on Linux, as
+    // profiles, themes and ssh-hosts.json live next to it (configFilePath). Before anything
+    // reads settings.
+    QSettings::setDefaultFormat(QSettings::IniFormat);
+#endif
     QApplication app(argc, argv);
     QApplication::setOrganizationName(QStringLiteral("tenebraetermy"));
     QApplication::setApplicationName(QStringLiteral("tenebraetermy"));
@@ -122,6 +179,8 @@ inline int runApplication()
     if (!QStandardPaths::locate(QStandardPaths::ApplicationsLocation, desktopFile).isEmpty())
         QApplication::setDesktopFileName(QStringLiteral("tenebraetermy"));
     QApplication::setWindowIcon(appIcon());
+    useWindowsAppId();
+    useBundledIconTheme();
 
     applyDesktopStyle();
     preferVulkan();

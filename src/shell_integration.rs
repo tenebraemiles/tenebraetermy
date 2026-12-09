@@ -15,8 +15,7 @@
 //! complete (they're short); other OSC sequences, e.g. large clipboard ones, stream through.
 
 use std::collections::VecDeque;
-use std::fs::File;
-use std::io::{self, Read};
+use std::io::{self, Read, Write};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
@@ -394,7 +393,14 @@ impl Scanner {
         let slash = rest.find('/')?;
         let (host, path) = rest.split_at(slash);
         let local = host.is_empty() || host == "localhost" || host.eq_ignore_ascii_case(&self.hostname);
-        local.then(|| PathBuf::from(percent_decode(path)))
+        let path = percent_decode(path);
+        // Windows: `file://host/C:/Users/me` is the folder `C:\Users\me`.
+        #[cfg(windows)]
+        let path = match path.as_bytes() {
+            [b'/', drive, b':', ..] if drive.is_ascii_alphabetic() => path[1..].replace('/', "\\"),
+            _ => path,
+        };
+        local.then(|| PathBuf::from(path))
     }
 }
 
@@ -426,6 +432,12 @@ fn percent_decode(text: &str) -> String {
     String::from_utf8_lossy(&out).into_owned()
 }
 
+#[cfg(windows)]
+fn hostname() -> String {
+    std::env::var("COMPUTERNAME").unwrap_or_default()
+}
+
+#[cfg(unix)]
 fn hostname() -> String {
     let mut buffer = [0u8; 256];
     // SAFETY: gethostname writes at most `len` bytes into the buffer.
@@ -434,9 +446,8 @@ fn hostname() -> String {
     if ok { String::from_utf8_lossy(&buffer[..end]).into_owned() } else { String::new() }
 }
 
-/// Reads the shell's output and passes it on through the `Scanner`.
+/// Passes the shell's output on through the `Scanner`.
 pub(crate) struct ScanReader {
-    file: File,
     scanner: Scanner,
     pending: VecDeque<u8>,
     state: Arc<ShellState>,
@@ -444,8 +455,14 @@ pub(crate) struct ScanReader {
     scratch: Vec<u8>,
 }
 
-impl Read for ScanReader {
-    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+impl ScanReader {
+    fn new(scanner: Scanner, state: Arc<ShellState>) -> Self {
+        Self { scanner, pending: VecDeque::new(), state, scratch: Vec::new() }
+    }
+
+    /// Read from the shell's output (`source`) into `buf`, like `Read::read`. Answers for the
+    /// shell (graphics replies) wait in the scanner until `send_replies`.
+    fn read_from(&mut self, source: &mut impl Read, buf: &mut [u8]) -> io::Result<usize> {
         loop {
             // Output held back from an earlier read (rewritten sequences can be longer).
             if !self.pending.is_empty() {
@@ -455,7 +472,8 @@ impl Read for ScanReader {
                 }
                 return Ok(n);
             }
-            let n = self.file.read(buf)?;
+            // Ok(0) is the end of the output, or on Windows: nothing more to read for now.
+            let n = source.read(buf)?;
             if n == 0 {
                 return Ok(0);
             }
@@ -471,12 +489,6 @@ impl Read for ScanReader {
             let mut events = Vec::new();
             self.scanner.process(&buf[start..n], &mut out, &mut events);
             self.report(events);
-            if !self.scanner.replies.is_empty() {
-                use std::io::Write;
-                if let Err(e) = self.file.write_all(&std::mem::take(&mut self.scanner.replies)) {
-                    log::warn!("couldn't answer a graphics command: {e}");
-                }
-            }
             if std::mem::take(&mut self.scanner.placed_image) {
                 self.state.image_rows.fetch_max(self.scanner.graphics.tallest, Ordering::Relaxed);
                 self.state.images.store(true, Ordering::Relaxed);
@@ -492,11 +504,19 @@ impl Read for ScanReader {
             // Everything read was held back (an unfinished sequence): read on.
         }
     }
-}
 
-impl ScanReader {
+    /// Write the answers the scanner has for the shell (to the PTY's input).
+    fn send_replies(&mut self, sink: &mut impl Write) {
+        if !self.scanner.replies.is_empty()
+            && let Err(e) = sink.write_all(&std::mem::take(&mut self.scanner.replies))
+        {
+            log::warn!("couldn't answer a graphics command: {e}");
+        }
+    }
+
     fn report(&self, events: Vec<ShellEvent>) {
         for event in events {
+            log::debug!("shell integration: {event:?}");
             match event {
                 ShellEvent::Directory(path) => *self.state.directory.lock().unwrap() = Some(path),
                 other => self.state.events.lock().unwrap().push(other),
@@ -505,7 +525,9 @@ impl ScanReader {
     }
 }
 
-/// The shell's PTY, with its output read through a `ScanReader`.
+/// The shell's PTY, with its output read through a `ScanReader`. It is its own reader: the
+/// output comes from the PTY's reader (a file on Unix, the ConPTY pipe on Windows), and the
+/// scanner's replies go to the PTY's writer.
 pub(crate) struct IntegratedPty {
     pty: Pty,
     reader: ScanReader,
@@ -513,15 +535,23 @@ pub(crate) struct IntegratedPty {
 
 impl IntegratedPty {
     pub(crate) fn new(pty: Pty, state: Arc<ShellState>) -> io::Result<Self> {
-        let file = pty.file().try_clone()?;
         let scanner = Scanner::with_images(Box::new(QtImages));
-        Ok(Self { pty, reader: ScanReader { file, scanner, pending: VecDeque::new(), state, scratch: Vec::new() } })
+        Ok(Self { pty, reader: ScanReader::new(scanner, state) })
+    }
+}
+
+impl Read for IntegratedPty {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let result = self.reader.read_from(self.pty.reader(), buf);
+        // Also after an error (e.g. WouldBlock), so replies never wait for more output.
+        self.reader.send_replies(self.pty.writer());
+        result
     }
 }
 
 impl EventedReadWrite for IntegratedPty {
-    type Reader = ScanReader;
-    type Writer = File;
+    type Reader = IntegratedPty;
+    type Writer = <Pty as EventedReadWrite>::Writer;
 
     unsafe fn register(&mut self, poller: &Arc<Poller>, event: Event, mode: PollMode) -> io::Result<()> {
         // SAFETY: the caller's guarantee carries over; the PTY outlives its registration.
@@ -536,11 +566,11 @@ impl EventedReadWrite for IntegratedPty {
         self.pty.deregister(poller)
     }
 
-    fn reader(&mut self) -> &mut ScanReader {
-        &mut self.reader
+    fn reader(&mut self) -> &mut IntegratedPty {
+        self
     }
 
-    fn writer(&mut self) -> &mut File {
+    fn writer(&mut self) -> &mut Self::Writer {
         self.pty.writer()
     }
 }
@@ -628,6 +658,7 @@ pub(crate) fn last_output_lines<T>(term: &Term<T>) -> Option<(Line, Line)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fs::File;
 
     fn scan(chunks: &[&[u8]]) -> (Vec<u8>, Vec<ShellEvent>) {
         let mut scanner = Scanner::new();
@@ -680,6 +711,13 @@ mod tests {
         // Another machine's folder (e.g. over ssh) isn't used.
         assert!(scan(&[b"\x1b]7;file://server/srv\x07"]).1.is_empty());
         assert_eq!(scan(&[b"\x1b]7;file:///tmp\x1b\\"]).1, [ShellEvent::Directory(PathBuf::from("/tmp"))]);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn current_folder_with_drive_letter() {
+        let (_, events) = scan(&[b"\x1b]7;file://MYHOST/C:/Users/me/My%20Files\x07"]);
+        assert_eq!(events, [ShellEvent::Directory(PathBuf::from(r"C:\Users\me\My Files"))]);
     }
 
     #[test]
@@ -750,7 +788,6 @@ mod tests {
     /// size: sequences split across reads, rewritten sequences longer than the space left.
     #[test]
     fn reader_matches_scanner() {
-        use std::io::Write;
         let stream: &[u8] = b"plain \x1b[1mbold\x1b[0m\r\n\x1b]7;file:///tmp\x07\x1b]133;A\x07$ \x1b]133;B\x07ls\r\n\
                               \x1b]133;C\x07a b c\r\n\x1b]133;D;0\x07\x1b]0;title\x07\x1b]133;A\x1b\\$ \x1b]133;B\x1b\\end\x1b";
         let mut expected = Vec::new();
@@ -759,15 +796,10 @@ mod tests {
         std::fs::File::create(&path).unwrap().write_all(stream).unwrap();
         for size in [1, 2, 3, 5, 8, 13, 64, 4096] {
             let state: Arc<ShellState> = Arc::default();
-            let mut reader = ScanReader {
-                file: File::open(&path).unwrap(),
-                scanner: Scanner::new(),
-                pending: VecDeque::new(),
-                state: state.clone(),
-                scratch: Vec::new(),
-            };
+            let mut reader = ScanReader::new(Scanner::new(), state.clone());
+            let mut file = File::open(&path).unwrap();
             let (mut out, mut buf) = (Vec::new(), vec![0u8; size]);
-            while let Ok(n @ 1..) = reader.read(&mut buf) {
+            while let Ok(n @ 1..) = reader.read_from(&mut file, &mut buf) {
                 out.extend_from_slice(&buf[..n]);
             }
             assert_eq!(String::from_utf8_lossy(&out), String::from_utf8_lossy(&expected), "read size {size}");
@@ -787,7 +819,6 @@ mod tests {
     #[test]
     #[ignore]
     fn bench_reader_throughput() {
-        use std::io::Write;
         use std::time::Instant;
         let path = std::env::temp_dir().join(format!("tenebraetermy-bench-{}", std::process::id()));
         std::fs::File::create(&path).unwrap().write_all(&sample_output(64)).unwrap();
@@ -801,16 +832,11 @@ mod tests {
         }
         let plain = start.elapsed();
 
-        let mut reader = ScanReader {
-            file: File::open(&path).unwrap(),
-            scanner: Scanner::new(),
-            pending: VecDeque::new(),
-            state: Arc::default(),
-            scratch: Vec::new(),
-        };
+        let mut reader = ScanReader::new(Scanner::new(), Arc::default());
+        let mut file = File::open(&path).unwrap();
         let start = Instant::now();
         let mut scanned = 0;
-        while let Ok(n @ 1..) = reader.read(&mut buf) {
+        while let Ok(n @ 1..) = reader.read_from(&mut file, &mut buf) {
             scanned += n;
         }
         let through = start.elapsed();
