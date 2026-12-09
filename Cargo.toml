@@ -12,7 +12,6 @@ cosmic-text = "0.19"
 cxx = "1"
 cxx-qt = "0.10"
 cxx-qt-lib = { version = "0.10", features = ["qt_gui", "qt_qml"] }
-libc = "0.2"
 log = "0.4"
 polling = "3"
 serde = { version = "1", features = ["derive"] }
@@ -21,6 +20,13 @@ base64 = "0.22"
 memchr = "2"
 rustc-hash = "2"
 env_logger = "0.11"
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[target.'cfg(windows)'.dependencies]
+# The version alacritty_terminal uses, so it's built only once.
+windows-sys = { version = "0.59", features = ["Win32_Foundation", "Win32_System_Diagnostics_ToolHelp"] }
 
 [build-dependencies]
 cxx-qt-build = { version = "0.10", features = ["link_qt_object_files"] }

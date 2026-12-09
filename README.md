@@ -8,7 +8,8 @@
 > beyond basic checks, and it may contain bugs or rough edges. Please don't rely on it as your
 > everyday terminal — use it to read, learn from and experiment with.
 
-GPU-accelerated Linux terminal emulator with a Qt interface and tabs.
+GPU-accelerated terminal emulator with a Qt interface and tabs, for Linux (and
+[Microsoft Windows](#on-microsoft-windows)).
 
 The name is on purpose: **T**enebrae **T**erm**Y** abbreviates to **TTY**, short for *teletypewriter*,
 the machines that terminals (and terminal emulators) descend from — the name Unix still uses for
@@ -19,7 +20,7 @@ terminal devices (`/dev/tty`).
 - **Terminal emulation** — [`alacritty_terminal`](https://crates.io/crates/alacritty_terminal) (VT parser, grid, scrollback, PTY)
 - **Fonts** — [`cosmic-text`](https://crates.io/crates/cosmic-text) (system font discovery, fallback, shaping, swash rasterization)
 
-Runs your login shell (`$SHELL`). Truecolor, bold/italic, underline/strikeout, wide CJK, color emoji,
+Runs your login shell (`$SHELL`; on Windows, PowerShell). Truecolor, bold/italic, underline/strikeout, wide CJK, color emoji,
 combining characters, pixel-perfect box drawing, mouse reporting, bracketed paste, input methods.
 
 ![Tenebraetermy with three tabs titled by program and folder, showing ls, git log, a build and the
@@ -53,6 +54,46 @@ scripts/install-user.sh --uninstall
 
 Rendering uses Vulkan when it works on the machine. To force a backend, set `QSG_RHI_BACKEND`
 (`vulkan`, `opengl`).
+
+### On Microsoft Windows
+
+Windows 10 (1809) or later; tried on Windows 11. Each push builds a zip and an installer
+(GitHub Actions, the run's artifacts). The installer adds a Start menu entry and installs for you
+or for everyone. The zip runs from any folder.
+
+To build it yourself you need Visual Studio 2022 (or its Build Tools) with "Desktop development
+with C++", Rust (MSVC toolchain), and Qt 6.12 for **MSVC 2022 64-bit** with **Qt Shader Tools**
+(Qt Online Installer). In a "Developer PowerShell for VS 2022":
+
+```powershell
+$env:QMAKE = 'C:\Qt\6.12.1\msvc2022_64\bin\qmake.exe'   # where Qt is installed
+$env:PATH = "C:\Qt\6.12.1\msvc2022_64\bin;$env:PATH"   # Qt's DLLs, to run from target\release
+cargo run --release
+scripts\package-windows.ps1 -QtBin C:\Qt\6.12.1\msvc2022_64\bin   # target\dist: folder, zip, installer
+```
+
+The installer needs [Inno Setup](https://jrsoftware.org/isinfo.php) 6 or 7; without it the
+script makes the folder and the zip. `scripts\make-windows-icon.ps1` remakes the `.ico` after
+the SVG icon changes.
+
+What's different on Windows:
+
+- New tabs run PowerShell 7 (`pwsh`) if it's installed, otherwise Windows PowerShell. A profile's
+  command runs as a command line: `cmd`, `wsl`, `wsl -d Ubuntu`, `ssh my-server`. Settings →
+  Command has a Shell list with the shells found: PowerShell, Windows PowerShell, Command Prompt,
+  Git Bash and each WSL distribution.
+- Each WSL distribution gets a profile of its own (e.g. "Ubuntu (WSL)") the first time it's
+  found, as in Windows Terminal; a profile you delete isn't made again.
+- The look is Windows 11's (Qt's FluentWinUI3 style), light or dark with the system, with Breeze
+  icons built in. Rendering uses Direct3D 11.
+- Settings, profiles and themes are in `%APPDATA%\tenebraetermy`.
+- [Shell integration](#shell-integration) comes as a PowerShell script, loaded automatically into
+  PowerShell tabs.
+- The window background is always opaque (the background opacity setting doesn't show the
+  desktop yet).
+- Notifications are Windows notifications; the [drop-down terminal](#drop-down-terminal) works
+  with a global shortcut, by default **Ctrl+Shift+F12** (F12 itself is often taken by other
+  programs on Windows). Pick another one in Settings if it doesn't respond.
 
 ## Mouse and settings
 
@@ -280,6 +321,17 @@ scripts into `~/.local/share/tenebraetermy/shell-integration/`; you can also use
 test "$TERM_PROGRAM" = tenebraetermy; and source ~/.local/share/tenebraetermy/shell-integration/tenebraetermy.fish
 ```
 
+On Windows, PowerShell (7 or Windows PowerShell) gets it automatically: a tab whose command is
+empty or just `pwsh`/`powershell` loads the script after your profile, so prompt themes such as
+oh-my-posh keep working. WSL tabs (a command like `wsl.exe -d Ubuntu`) get it as well, for bash
+and fish: the tab starts your login shell with the script loaded after your own start-up files
+(zsh users add the zsh line below to `~/.zshrc` inside WSL). oh-my-posh keep working. To use it elsewhere (e.g. `pwsh -NoProfile`, which is left as it is), add
+to the end of your profile (`notepad $PROFILE`):
+
+```powershell
+if ($env:TERM_PROGRAM -eq 'tenebraetermy') { . C:\path\to\tenebraetermy\shell-integration\tenebraetermy.ps1 }
+```
+
 The terminal sets `TERM_PROGRAM=tenebraetermy`, so the scripts do nothing in other terminals. They
 work with prompt themes that rewrite the prompt (Starship, oh-my-zsh, …), and the bash script
 keeps a `DEBUG` trap you already have (e.g. bash-preexec). Shells that already send these
@@ -305,10 +357,12 @@ followed by the shell's output below it](docs/screenshots/images.png)
 
 Like Yakuake or Guake, Tenebraetermy can drop down from the top of the screen with a global
 shortcut: turn it on in Settings → Startup → **Drop-down Terminal** and restart Tenebraetermy.
-The shortcut (default **F12**; it also appears in KDE's Shortcuts settings) shows the terminal,
+The shortcut (default **F12**, **Ctrl+Shift+F12** on Windows; it also appears in KDE's Shortcuts
+settings) shows the terminal,
 or hides it; it can also hide by itself when you switch to another application. The window spans
 the screen's width at the height you choose (default 50 %), below a panel at the top if there is
-one. It needs a Wayland desktop with layer-shell support, such as KDE Plasma.
+one. It needs a Wayland desktop with layer-shell support, such as KDE Plasma. On Windows it works
+too: the window opens at the top of the screen with the mouse pointer, above the other windows.
 
 ![The drop-down terminal: a full-width strip at the top of the screen, without a window
 frame](docs/screenshots/drop-down.png)
@@ -316,7 +370,7 @@ frame](docs/screenshots/drop-down.png)
 ## Notifications
 
 Tenebraetermy uses your desktop's notifications (KDE Plasma's, or any freedesktop notification
-service). Clicking a notification brings you to its tab, and a tab with news shows ● until you
+service; on Windows, Windows notifications). Clicking a notification brings you to its tab, and a tab with news shows ● until you
 look at it.
 
 - **Command finished** — when a command that ran at least 10 seconds (configurable in Settings →
@@ -430,6 +484,10 @@ licenses in [THIRD-PARTY-NOTICES.md](THIRD-PARTY-NOTICES.md), generated by
 | [Noto Color Emoji](https://github.com/googlefonts/noto-emoji) (if installed) | Color emoji | Google | SIL Open Font License 1.1 |
 
 Text is drawn with the fonts installed on your system.
+
+The Windows packages bundle Qt (unmodified, under the LGPL-3.0) and the Microsoft Visual C++
+runtime, and build in some icons from KDE's [Breeze icon theme](https://invent.kde.org/frameworks/breeze-icons)
+(LGPL-3.0-or-later; see `assets/icon-themes/README.md`), as Windows has no icon theme.
 
 ### Ideas and conventions
 

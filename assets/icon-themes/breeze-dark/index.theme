@@ -1,0 +1,16 @@
+[Icon Theme]
+Name=Breeze Dark
+Comment=Breeze icons used by Tenebraetermy on Windows (see ../README.md)
+Directories=16,22
+
+[16]
+Size=16
+MinSize=8
+MaxSize=19
+Type=Scalable
+
+[22]
+Size=22
+MinSize=20
+MaxSize=512
+Type=Scalable

@@ -221,12 +221,28 @@ pub(crate) fn encode_mouse(
 
 /// Quote a path (or any word) for a POSIX shell, only when needed: `my file` → `'my file'`,
 /// `it's` → `'it'\''s'`. Plain names stay as they are.
+#[cfg(not(windows))]
 pub(crate) fn shell_quote(word: &str) -> String {
     let plain = |c: char| c.is_alphanumeric() || "_-./:@%+=,~".contains(c);
     if !word.is_empty() && word.chars().all(plain) {
         word.to_owned()
     } else {
         format!("'{}'", word.replace('\'', "'\\''"))
+    }
+}
+
+/// Quote a path (or any word) for PowerShell and cmd, only when needed. Double quotes work in
+/// both: `C:\My Files` → `"C:\My Files"` (paths can't contain `"`). PowerShell expands `$` and
+/// `` ` `` inside double quotes, so words with those get its single quotes (`'` doubled).
+#[cfg(windows)]
+pub(crate) fn shell_quote(word: &str) -> String {
+    let plain = |c: char| c.is_alphanumeric() || "_-./\\:+=~".contains(c);
+    if !word.is_empty() && word.chars().all(plain) {
+        word.to_owned()
+    } else if !word.contains(['$', '`', '"']) {
+        format!("\"{word}\"")
+    } else {
+        format!("'{}'", word.replace('\'', "''"))
     }
 }
 
@@ -255,6 +271,19 @@ mod tests {
         );
     }
 
+    #[cfg(windows)]
+    #[test]
+    fn shell_quoting() {
+        assert_eq!(shell_quote(r"C:\Users\me\notes.txt"), r"C:\Users\me\notes.txt");
+        assert_eq!(shell_quote(r"C:\My Photos\a b.png"), r#""C:\My Photos\a b.png""#);
+        assert_eq!(shell_quote("it's"), "\"it's\"");
+        assert_eq!(shell_quote("$(rm x)"), "'$(rm x)'");
+        assert_eq!(shell_quote("a'$b"), "'a''$b'");
+        assert_eq!(shell_quote("Ünïcode.txt"), "Ünïcode.txt");
+        assert_eq!(shell_quote(""), "\"\"");
+    }
+
+    #[cfg(not(windows))]
     #[test]
     fn shell_quoting() {
         assert_eq!(shell_quote("/home/user/notes.txt"), "/home/user/notes.txt");

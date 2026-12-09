@@ -24,7 +24,41 @@ use std::path::{Path, PathBuf};
 
 use serde_json::{Map, Value, json};
 
+#[cfg(not(windows))]
 use crate::input::shell_quote;
+
+/// The user's home folder (Windows: `%USERPROFILE%`, where OpenSSH keeps `.ssh`).
+fn home() -> Option<String> {
+    std::env::var("HOME").ok().filter(|home| !home.is_empty()).or_else(|| {
+        if cfg!(windows) { std::env::var("USERPROFILE").ok().filter(|home| !home.is_empty()) } else { None }
+    })
+}
+
+/// Quote one argument of the ssh command line. On Windows the line goes to ssh.exe as it is
+/// (see terminal.rs), which splits it with the C runtime's rules: quote words with spaces, and
+/// escape `"` and the backslashes before it.
+#[cfg(windows)]
+fn shell_quote(word: &str) -> String {
+    if !word.is_empty() && !word.contains([' ', '\t', '"']) {
+        return word.to_owned();
+    }
+    let mut quoted = String::from('"');
+    let mut backslashes = 0;
+    for c in word.chars() {
+        match c {
+            '\\' => backslashes += 1,
+            '"' => {
+                quoted.extend(std::iter::repeat_n('\\', backslashes + 1));
+                backslashes = 0;
+            },
+            _ => backslashes = 0,
+        }
+        quoted.push(c);
+    }
+    quoted.extend(std::iter::repeat_n('\\', backslashes));
+    quoted.push('"');
+    quoted
+}
 
 /// A host alias from an ssh config file, with the options shown in the panel.
 #[derive(Debug, Default, PartialEq, Eq)]
@@ -93,7 +127,7 @@ pub(crate) fn store_path(config_file: &Path) -> PathBuf {
 }
 
 fn ssh_config_path() -> Option<PathBuf> {
-    std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".ssh").join("config"))
+    home().map(|home| PathBuf::from(home).join(".ssh").join("config"))
 }
 
 /// Everything the panel shows, as JSON `{ hosts: [...] }`: the `~/.ssh/config` aliases first
@@ -174,13 +208,14 @@ pub(crate) fn save(store: &Path, list: &Value) -> io::Result<()> {
 
 /// `~/` at the start of a path, as ssh understands it (the path gets quoted for the shell).
 fn expand_home(path: &str) -> String {
-    match (path.strip_prefix("~/"), std::env::var("HOME")) {
-        (Some(rest), Ok(home)) => format!("{home}/{rest}"),
+    match (path.strip_prefix("~/"), home()) {
+        (Some(rest), Some(home)) => format!("{home}/{rest}"),
         _ => path.to_owned(),
     }
 }
 
-/// The command that opens a server from the list (run by `/bin/sh -c`, see terminal.rs).
+/// The command that opens a server from the list (run by `/bin/sh -c` on Unix, as it is on
+/// Windows; see terminal.rs).
 pub(crate) fn command(host: &Value) -> Option<String> {
     let text = |key: &str| host.get(key).and_then(Value::as_str).map(str::trim).unwrap_or("");
     if host.get("fromSshConfig").and_then(Value::as_bool) == Some(true) {
@@ -228,12 +263,23 @@ mod tests {
                    ("~/.ssh/key one", "gw", "first"));
     }
 
+    #[cfg(windows)]
+    #[test]
+    fn quotes_windows_arguments() {
+        assert_eq!(shell_quote("plain"), "plain");
+        assert_eq!(shell_quote(r"C:\Users\me\.ssh\my key"), r#""C:\Users\me\.ssh\my key""#);
+        assert_eq!(shell_quote(r#"a"b"#), r#""a\"b""#);
+        assert_eq!(shell_quote(r"dir with space\"), r#""dir with space\\""#);
+        assert_eq!(shell_quote(""), "\"\"");
+    }
+
     #[test]
     fn builds_quoted_commands() {
         assert_eq!(command(&json!({ "fromSshConfig": true, "name": "web" })).unwrap(), "ssh -- web");
         let own = json!({ "host": "h.example.com", "user": "me", "port": 2200,
                           "identityFile": "/keys/my key", "jump": "gw" });
-        assert_eq!(command(&own).unwrap(), "ssh -p 2200 -i '/keys/my key' -J gw -l me -- h.example.com");
+        let quoted_key = if cfg!(windows) { "\"/keys/my key\"" } else { "'/keys/my key'" };
+        assert_eq!(command(&own).unwrap(), format!("ssh -p 2200 -i {quoted_key} -J gw -l me -- h.example.com"));
         assert_eq!(command(&json!({ "host": "x", "port": 22 })).unwrap(), "ssh -- x");
         assert!(command(&json!({ "host": "-oProxyCommand=x" })).is_none());
         assert!(command(&json!({ "host": "" })).is_none());

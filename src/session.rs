@@ -381,6 +381,12 @@ pub mod qobject {
         #[cxx_name = "saveProfiles"]
         fn save_profiles(self: &TerminalSession, profiles: &QString) -> QString;
 
+        /// The shells installed here, as JSON `[{name, command, wsl?}]` (see src/shells.rs). Looked
+        /// up once per run (on Windows it asks `wsl.exe` for the distributions).
+        #[qinvokable]
+        #[cxx_name = "availableShells"]
+        fn available_shells(self: &TerminalSession) -> QString;
+
         /// The SSH session manager's servers, as JSON `{hosts: [...]}` (see src/ssh_hosts.rs).
         #[qinvokable]
         #[cxx_name = "loadSshHosts"]
@@ -519,6 +525,10 @@ pub mod qobject {
 
         #[cxx_name = "frameUploadData"]
         fn frame_upload_data(self: &TerminalSession) -> &[u8];
+
+        /// Width and height of the glyph atlas texture (it grows when glyphs don't fit).
+        #[cxx_name = "frameAtlasSize"]
+        fn frame_atlas_size(self: &TerminalSession) -> u32;
 
         /// Background color as 0xAARRGGBB (straight alpha = background opacity).
         #[cxx_name = "frameClearColor"]
@@ -707,12 +717,36 @@ impl Drop for SessionRust {
 }
 
 /// Name of the user's shell, used as the tab title until the shell sets one.
+#[cfg(not(windows))]
 fn default_title() -> String {
     std::env::var("SHELL")
         .ok()
         .and_then(|s| s.rsplit('/').next().map(str::to_owned))
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| "shell".to_owned())
+}
+
+/// Name of the shell new terminals run (e.g. "pwsh").
+#[cfg(windows)]
+fn default_title() -> String {
+    program_name(&crate::terminal::default_shell())
+}
+
+/// The program of a command line: its first word, or the quoted text it starts with
+/// (`"C:\Program Files\Git\bin\bash.exe" --login`).
+fn first_word(command: &str) -> Option<&str> {
+    let command = command.trim_start();
+    match command.strip_prefix('"') {
+        Some(rest) => rest.split('"').next(),
+        None => command.split_whitespace().next(),
+    }
+}
+
+/// A program's name from its path: `/usr/bin/vim` → `vim`, `C:\Windows\cmd.exe` → `cmd`.
+fn program_name(path: &str) -> String {
+    let name = path.rsplit(|c| c == '/' || (cfg!(windows) && c == '\\')).next().unwrap_or(path);
+    let name = if cfg!(windows) { name.strip_suffix(".exe").unwrap_or(name) } else { name };
+    name.to_owned()
 }
 
 /// Qt's own font metrics, used by the font module to lay out cells exactly like Qt lays out text.
@@ -1402,10 +1436,9 @@ impl TerminalSession {
     fn startup_program(&self) -> String {
         let command = self.startup.as_ref().and_then(|s| s.command.as_deref());
         command
-            .and_then(|c| c.split_whitespace().next())
-            .and_then(|word| word.rsplit('/').next())
+            .and_then(first_word)
+            .map(program_name)
             .filter(|name| !name.is_empty())
-            .map(str::to_owned)
             .unwrap_or_else(default_title)
     }
 
@@ -1508,6 +1541,12 @@ impl TerminalSession {
     fn load_profiles(&self) -> QString {
         let profiles = crate::profiles::load(&profiles_dir());
         QString::from(&serde_json::to_string(&profiles).unwrap_or_else(|_| "[]".to_owned()))
+    }
+
+    fn available_shells(&self) -> QString {
+        static SHELLS: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+        let json = SHELLS.get_or_init(|| serde_json::to_string(&crate::shells::detect()).unwrap_or_else(|_| "[]".to_owned()));
+        QString::from(json.as_str())
     }
 
     fn save_profiles(&self, profiles: &QString) -> QString {
@@ -1978,6 +2017,10 @@ impl TerminalSession {
 
     fn frame_upload_data(&self) -> &[u8] {
         self.frame.as_ref().map_or(&[], |f| &f.atlas.upload_data)
+    }
+
+    fn frame_atlas_size(&self) -> u32 {
+        self.frame.as_ref().map_or(crate::atlas::Atlas::default().size, |f| f.atlas.size)
     }
 
     fn frame_clear_color(&self) -> u32 {

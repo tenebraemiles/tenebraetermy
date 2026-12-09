@@ -1,0 +1,88 @@
+# Builds and tests on Windows and Linux on every push; the Windows job also packages the app
+# (zip and installer, see scripts/package-windows.ps1) and keeps them as the run's artifacts.
+name: Build
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+env:
+  QT_VERSION: '6.12.1'
+  CARGO_TERM_COLOR: always
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - name: Install Qt
+        uses: jurplel/install-qt-action@v4
+        with:
+          version: ${{ env.QT_VERSION }}
+          arch: win64_msvc2022_64
+          modules: qtshadertools
+          cache: true
+
+      # cl.exe, rc.exe and the C++ runtime (VCToolsRedistDir) for the build and the package.
+      - uses: ilammy/msvc-dev-cmd@v1
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Build
+        shell: pwsh
+        run: |
+          $env:QMAKE = "$env:QT_ROOT_DIR\bin\qmake.exe"
+          cargo build --release
+
+      - name: Test
+        shell: pwsh
+        run: |
+          $env:QMAKE = "$env:QT_ROOT_DIR\bin\qmake.exe"
+          cargo test --release
+
+      # The runner image comes with Inno Setup, so this makes the installer too.
+      - name: Package
+        shell: pwsh
+        run: scripts/package-windows.ps1 -QtBin "$env:QT_ROOT_DIR\bin" -SkipBuild
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: tenebraetermy-windows-x64
+          path: |
+            target/dist/*.zip
+            target/dist/*-setup.exe
+          if-no-files-found: error
+
+  # Linux without the KDE parts (no drop-down mode): checks that changes for Windows keep the
+  # Linux build and tests working.
+  linux:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libgl-dev libvulkan-dev libxkbcommon-dev libfontconfig1-dev libfreetype-dev
+
+      - name: Install Qt
+        uses: jurplel/install-qt-action@v4
+        with:
+          version: ${{ env.QT_VERSION }}
+          arch: linux_gcc_64
+          modules: qtshadertools
+          cache: true
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Build and test
+        run: |
+          export QMAKE="$QT_ROOT_DIR/bin/qmake"
+          cargo build --release
+          cargo test --release

@@ -76,20 +76,101 @@ fn describe_rhi_item_for_tools() {
     }
 }
 
+/// The Windows resource compiler: on PATH in a Visual Studio developer shell, otherwise the newest
+/// one in the Windows SDK.
+fn find_rc() -> Option<PathBuf> {
+    let in_path = std::env::var_os("PATH")
+        .and_then(|path| std::env::split_paths(&path).map(|dir| dir.join("rc.exe")).find(|rc| rc.is_file()));
+    in_path.or_else(|| {
+        let bin = PathBuf::from(std::env::var_os("ProgramFiles(x86)")?).join("Windows Kits").join("10").join("bin");
+        let mut versions: Vec<PathBuf> = std::fs::read_dir(bin).ok()?.filter_map(|e| Some(e.ok()?.path())).collect();
+        versions.sort();
+        versions.into_iter().rev().map(|dir| dir.join("x64").join("rc.exe")).find(|rc| rc.is_file())
+    })
+}
+
+/// Windows: give the executable its icon (assets/tenebraetermy.ico, made by
+/// scripts/make-windows-icon.ps1) and version information (the name Task Manager shows).
+fn embed_windows_resources(out_dir: &Path) {
+    println!("cargo::rerun-if-changed=assets/tenebraetermy.ico");
+    let icon = std::env::current_dir().unwrap().join("assets").join("tenebraetermy.ico");
+    let version = std::env::var("CARGO_PKG_VERSION").unwrap();
+    let numbers: Vec<u16> = version.split(['.', '-']).take(3).map(|n| n.parse().unwrap_or(0)).collect();
+    let (major, minor, patch) = (numbers[0], numbers.get(1).copied().unwrap_or(0), numbers.get(2).copied().unwrap_or(0));
+    let rc_file = out_dir.join("tenebraetermy.rc");
+    let script = format!(
+        r#"#pragma code_page(65001)
+1 ICON "{icon}"
+1 VERSIONINFO
+FILEVERSION {major},{minor},{patch},0
+PRODUCTVERSION {major},{minor},{patch},0
+FILEOS 0x40004
+FILETYPE 0x1
+BEGIN
+  BLOCK "StringFileInfo"
+  BEGIN
+    BLOCK "040904B0"
+    BEGIN
+      VALUE "CompanyName", "Tenebraetermy"
+      VALUE "FileDescription", "Tenebraetermy"
+      VALUE "FileVersion", "{version}"
+      VALUE "InternalName", "tenebraetermy"
+      VALUE "LegalCopyright", "GPL-3.0-or-later"
+      VALUE "OriginalFilename", "tenebraetermy.exe"
+      VALUE "ProductName", "Tenebraetermy"
+      VALUE "ProductVersion", "{version}"
+    END
+  END
+  BLOCK "VarFileInfo"
+  BEGIN
+    VALUE "Translation", 0x409, 1200
+  END
+END
+"#,
+        icon = icon.display().to_string().replace('\\', "\\\\"),
+    );
+    std::fs::write(&rc_file, script).unwrap();
+    let Some(rc) = find_rc() else {
+        println!("cargo::warning=rc.exe (Windows SDK) not found: the executable gets no icon");
+        return;
+    };
+    let res = out_dir.join("tenebraetermy.res");
+    let status = Command::new(&rc)
+        .args(["/nologo", "/fo"])
+        .arg(&res)
+        .arg(&rc_file)
+        .status()
+        .unwrap_or_else(|e| panic!("failed to run {}: {e}", rc.display()));
+    assert!(status.success(), "rc.exe failed");
+    println!("cargo::rustc-link-arg-bins={}", res.display());
+}
+
 fn main() {
     let out_dir = PathBuf::from(std::env::var("OUT_DIR").unwrap());
     compile_shaders(&out_dir);
+    if std::env::var("CARGO_CFG_TARGET_OS").is_ok_and(|os| os == "windows") {
+        embed_windows_resources(&out_dir);
+    }
 
     // QRhi is a "semi-public" Qt API whose headers live in the versioned include directory.
     let headers = PathBuf::from(qmake_query("QT_INSTALL_HEADERS"));
     let rhi_include = headers.join("QtGui").join(qmake_query("QT_VERSION")).join("QtGui");
 
+    let windows = std::env::var("CARGO_CFG_TARGET_OS").is_ok_and(|os| os == "windows");
     let builder = CxxQtBuilder::new_qml_module(QmlModule::new(QML_URI).qml_file("qml/app.qml").qml_file("qml/main.qml"))
         .qt_module("Gui")
         .qt_module("Quick")
         .qt_module("QuickControls2")
-        .qt_module("Widgets")
-        .qt_module("DBus")
+        .qt_module("Widgets");
+    // Desktop notifications go through D-Bus, except on Windows (cpp/notifications.cpp). Windows
+    // has no icon theme: the icons used are built in (assets/icon-themes/README.md).
+    let builder = if windows { builder.qrc("assets/windows_icons.qrc") } else { builder.qt_module("DBus") };
+    if windows {
+        // RegisterHotKey (drop-down mode's shortcut, cpp/dropdown.cpp) and the app id (cpp/app.h).
+        println!("cargo::rustc-link-lib=user32");
+        println!("cargo::rustc-link-lib=shell32");
+    }
+    let builder = builder
         .file("src/session.rs")
         .qrc("assets/resources.qrc")
         .cpp_file(CppFile::from("cpp/terminalview.h").moc_arguments(MocArguments::default().uri(QML_URI)))
@@ -105,21 +186,28 @@ fn main() {
     let kglobalaccel = headers.parent().unwrap_or(&headers).join("KF6").join("KGlobalAccel");
     let layer_shell = headers.parent().unwrap_or(&headers).join("LayerShellQt").join("window.h");
     println!("cargo::rerun-if-env-changed=TENEBRAETERMY_NO_KDE");
-    let kde = std::env::var_os("TENEBRAETERMY_NO_KDE").is_none()
+    // (Windows has its own drop-down mode, without KDE.)
+    let kde = !windows
+        && std::env::var_os("TENEBRAETERMY_NO_KDE").is_none()
         && kglobalaccel.join("KGlobalAccel").exists()
         && layer_shell.exists();
     if kde {
         println!("cargo::rustc-link-lib=LayerShellQtInterface");
         println!("cargo::rustc-link-lib=KF6GlobalAccel");
-    } else {
+    } else if !windows {
         println!("cargo::warning=layer-shell-qt or KGlobalAccel not found: building without drop-down mode");
     }
 
-    // SAFETY: only adds include paths and a define.
+    // SAFETY: only adds include paths, a define and a compiler flag.
     let builder = unsafe {
         builder.cc_builder(|cc| {
             cc.include("cpp");
             cc.include(&rhi_include);
+            // MSVC reads sources in the system's code page unless told otherwise; the C++ that
+            // qmlcachegen makes from main.qml holds UTF-8 strings (e.g. the font preview's ┌─┐).
+            if cc.get_compiler().is_like_msvc() {
+                cc.flag("/utf-8");
+            }
             if kde {
                 cc.define("TENEBRAETERMY_KDE", "1");
                 cc.include(&kglobalaccel);

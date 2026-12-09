@@ -1,20 +1,28 @@
 #include "notifications.h"
 
+#include <QtCore/QVariantMap>
+
+#ifdef Q_OS_WIN
+#include <QtCore/QTimer>
+#include <QtWidgets/QApplication>
+#include <QtWidgets/QSystemTrayIcon>
+#else
 #include <QtDBus/QDBusConnection>
 #include <QtDBus/QDBusMessage>
 #include <QtDBus/QDBusPendingCallWatcher>
 #include <QtDBus/QDBusPendingReply>
-#include <QtCore/QVariantMap>
 
 namespace {
 const QString service = QStringLiteral("org.freedesktop.Notifications");
 const QString path = QStringLiteral("/org/freedesktop/Notifications");
 const QString interface = QStringLiteral("org.freedesktop.Notifications");
 }
+#endif
 
 DesktopNotifications::DesktopNotifications(QObject *parent)
     : QObject(parent)
 {
+#ifndef Q_OS_WIN
     QDBusConnection bus = QDBusConnection::sessionBus();
     bus.connect(service, path, interface, QStringLiteral("ActionInvoked"), this,
                 SLOT(onActionInvoked(uint, QString)));
@@ -22,8 +30,40 @@ DesktopNotifications::DesktopNotifications(QObject *parent)
                 SLOT(onActivationToken(uint, QString)));
     bus.connect(service, path, interface, QStringLiteral("NotificationClosed"), this,
                 SLOT(onClosed(uint, uint)));
+#endif
 }
 
+#ifdef Q_OS_WIN
+// Windows has no session bus: a tray icon's message, which Windows 10 and 11 show as a toast. The
+// icon is in the tray only while the last message can still be clicked.
+void DesktopNotifications::notify(const QString &key, const QString &title, const QString &body)
+{
+    if (!QSystemTrayIcon::isSystemTrayAvailable())
+        return;
+    if (!m_tray) {
+        m_tray = new QSystemTrayIcon(QApplication::windowIcon(), this);
+        m_tray->setToolTip(QApplication::applicationDisplayName());
+        m_hideTray = new QTimer(this);
+        m_hideTray->setSingleShot(true);
+        m_hideTray->setInterval(60 * 1000);
+        connect(m_hideTray, &QTimer::timeout, m_tray, &QSystemTrayIcon::hide);
+        const auto open = [this] {
+            m_hideTray->stop();
+            m_tray->hide();
+            Q_EMIT activated(m_lastKey);
+        };
+        connect(m_tray, &QSystemTrayIcon::messageClicked, this, open);
+        connect(m_tray, &QSystemTrayIcon::activated, this, [open](QSystemTrayIcon::ActivationReason reason) {
+            if (reason == QSystemTrayIcon::Trigger)
+                open();
+        });
+    }
+    m_lastKey = key;
+    m_tray->show();
+    m_tray->showMessage(title, body, QApplication::windowIcon());
+    m_hideTray->start();
+}
+#else
 void DesktopNotifications::notify(const QString &key, const QString &title, const QString &body)
 {
     QDBusMessage message = QDBusMessage::createMethodCall(service, path, interface, QStringLiteral("Notify"));
@@ -45,6 +85,7 @@ void DesktopNotifications::notify(const QString &key, const QString &title, cons
         call->deleteLater();
     });
 }
+#endif
 
 void DesktopNotifications::onActivationToken(uint id, const QString &token)
 {

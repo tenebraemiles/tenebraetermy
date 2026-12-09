@@ -77,8 +77,9 @@ pub(crate) struct FrameBuilder {
     pub atlas: Atlas,
     pub clear_color: Rgb,
     /// Final instance list: backgrounds, then glyphs, then decorations and cursor.
+    /// While building it holds just the backgrounds (no separate buffer to copy from); the glyphs
+    /// and overlays are appended when the frame is done.
     pub instances: Vec<Instance>,
-    backgrounds: Vec<Instance>,
     glyphs: Vec<Instance>,
     overlays: Vec<Instance>,
     /// The current cell's glyphs, placed: atlas key and whole-pixel position (reused buffer).
@@ -99,7 +100,6 @@ impl FrameBuilder {
             atlas: Atlas::default(),
             clear_color: colors::BACKGROUND,
             instances: Vec::new(),
-            backgrounds: Vec::new(),
             glyphs: Vec::new(),
             overlays: Vec::new(),
             placed: Vec::new(),
@@ -144,14 +144,12 @@ impl FrameBuilder {
         self.atlas.clear_uploads();
         self.find_visible_matches(term, search);
         if self.build_inner(term, palette, focused, padding, search_focus, cursor_visible, link).is_err() {
-            // Atlas overflowed: start fresh and rebuild once.
-            self.atlas.clear();
+            // Atlas overflowed: a bigger one if it can grow, and rebuild once.
+            self.atlas.grow_or_clear();
             if self.build_inner(term, palette, focused, padding, search_focus, cursor_visible, link).is_err() {
                 log::warn!("glyph atlas too small for current frame");
             }
         }
-        self.instances.clear();
-        self.instances.extend_from_slice(&self.backgrounds);
         self.instances.extend_from_slice(&self.glyphs);
         self.instances.extend_from_slice(&self.overlays);
     }
@@ -223,7 +221,7 @@ impl FrameBuilder {
         cursor_visible: bool,
         link: Option<(Point, Point)>,
     ) -> Result<(), AtlasFull> {
-        self.backgrounds.clear();
+        self.instances.clear();
         self.glyphs.clear();
         self.overlays.clear();
 
@@ -296,7 +294,7 @@ impl FrameBuilder {
             }
 
             if bg != default_bg {
-                self.backgrounds.push(Instance::rect(x, y, w, m.height, bg));
+                self.instances.push(Instance::rect(x, y, w, m.height, bg));
             }
 
             // Text decorations.
