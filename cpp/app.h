@@ -154,6 +154,23 @@ inline QIcon appIcon()
     return icon;
 }
 
+#ifdef Q_OS_WIN
+// Let the terminal's background opacity show the desktop. The windows already have an alpha
+// channel and Direct3D draws them through Direct Composition, but Windows also keeps a GDI
+// "redirection" surface under that, which is opaque white, so a translucent terminal looked
+// whitish instead. Qt can create windows without it; Qt says this suits only Direct3D windows,
+// which all of ours are (menus and dialogs are Qt Quick windows too, file dialogs are native).
+// Not when another graphics backend is asked for, and an explicit setting wins.
+inline void allowTranslucentWindows()
+{
+    const QByteArray backend = qgetenv("QSG_RHI_BACKEND").toLower();
+    const bool direct3d = (backend.isEmpty() || backend.startsWith("d3d"))
+        && qgetenv("QT_QUICK_BACKEND").toLower() != "software";
+    if (direct3d && !qEnvironmentVariableIsSet("QT_QPA_DISABLE_REDIRECTION_SURFACE"))
+        qputenv("QT_QPA_DISABLE_REDIRECTION_SURFACE", "1");
+}
+#endif
+
 // Create the application, load the QML interface and run the event loop.
 inline int runApplication()
 {
@@ -166,6 +183,7 @@ inline int runApplication()
     // profiles, themes and ssh-hosts.json live next to it (configFilePath). Before anything
     // reads settings.
     QSettings::setDefaultFormat(QSettings::IniFormat);
+    allowTranslucentWindows();
 #endif
     QApplication app(argc, argv);
     QApplication::setOrganizationName(QStringLiteral("tenebraetermy"));

@@ -30,10 +30,9 @@ ApplicationWindow {
     height: 620
     // Shown from Component.onCompleted, maximized or not depending on the settings.
     // Transparent window background: the terminal paints its own background, with the configured
-    // opacity, so the desktop can show through it. The tab bar and search bar stay opaque.
-    // Not on Windows: there the transparent parts show white (and the Fluent style doesn't paint
-    // tool bars), so the window color stays behind everything.
-    color: Qt.platform.os === "windows" ? palette.window : "transparent"
+    // opacity, so the desktop can show through it. The tab bar and search bar stay opaque (on
+    // Windows the Fluent style doesn't paint tool bars, so the header gets a background of its own).
+    color: "transparent"
     title: currentPage && currentPage.displayTitle !== "" ? currentPage.displayTitle + " — Tenebraetermy"
                                                           : "Tenebraetermy"
 
@@ -1505,6 +1504,7 @@ ApplicationWindow {
     }
 
     header: ToolBar {
+        id: headerBar
         // The bar follows the tab height: it changes by as much as the tabs do, also below the
         // style's own height for tool bars (Normal keeps the usual size).
         implicitHeight: window.tabBarHeight
@@ -1512,6 +1512,17 @@ ApplicationWindow {
         // taller than its tool bar).
         clip: Qt.platform.os === "windows"
         contentHeight: window.tabBarHeight - topPadding - bottomPadding
+
+        // The window is transparent (for the background opacity) and FluentWinUI3 leaves tool bars
+        // unpainted, so on Windows the bar gets an opaque backdrop, behind the style's background
+        // (which Controls stacks at z -1).
+        Rectangle {
+            parent: headerBar
+            anchors.fill: parent
+            z: -2
+            color: window.palette.window
+            visible: Qt.platform.os === "windows"
+        }
         visible: settings.tabBar === "always" || tabs.count > 1
 
         RowLayout {
@@ -4501,6 +4512,7 @@ ApplicationWindow {
                         ComboBox {
                             Component.onCompleted: window.usePlainPopupBackground(popup)
                             id: tabBarBox
+                            implicitContentWidthPolicy: ComboBox.WidestText
                             model: ["Always", "Only with more than one tab"]
                         }
                         Item { implicitWidth: 1 }
@@ -4514,6 +4526,7 @@ ApplicationWindow {
                             ComboBox {
                                 Component.onCompleted: window.usePlainPopupBackground(popup)
                                 id: tabSizeBox
+                                implicitContentWidthPolicy: ComboBox.WidestText
                                 model: window.tabSizes.map(size => size.id === "normal" ? size.name + " (default)" : size.name)
                             }
                             Label {
@@ -4523,6 +4536,7 @@ ApplicationWindow {
                             ComboBox {
                                 Component.onCompleted: window.usePlainPopupBackground(popup)
                                 id: tabHeightBox
+                                implicitContentWidthPolicy: ComboBox.WidestText
                                 model: window.tabHeights.map(size => size.id === "normal" ? size.name + " (default)" : size.name)
                             }
                         }
@@ -4574,6 +4588,7 @@ ApplicationWindow {
                         ComboBox {
                             Component.onCompleted: window.usePlainPopupBackground(popup)
                             id: sshSideBox
+                            implicitContentWidthPolicy: ComboBox.WidestText
                             model: ["Left side", "Right side"]
                         }
                         Item { implicitWidth: 1 }
@@ -5141,6 +5156,7 @@ ApplicationWindow {
                         ComboBox {
                             Component.onCompleted: window.usePlainPopupBackground(popup)
                             id: bellBox
+                            implicitContentWidthPolicy: ComboBox.WidestText
                             model: ["Play the system bell sound", "Flash a line around the terminal", "Sound and flash",
                                     "Do nothing"]
                         }
