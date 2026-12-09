@@ -15,7 +15,7 @@ jobs:
   windows:
     runs-on: windows-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - uses: dtolnay/rust-toolchain@stable
 
@@ -26,6 +26,10 @@ jobs:
           arch: win64_msvc2022_64
           modules: qtshadertools
           cache: true
+          # Since Qt 6.11 the Windows repository has one folder per compiler, which aqtinstall
+          # 3.3.0 (the latest release) doesn't know. This commit of its master branch does;
+          # go back to a release once one has it.
+          aqtsource: git+https://github.com/miurahr/aqtinstall.git@4c759852b1108cc801d8e24979136b895b5155d4
 
       # cl.exe, rc.exe and the C++ runtime (VCToolsRedistDir) for the build and the package.
       - uses: ilammy/msvc-dev-cmd@v1
@@ -49,7 +53,7 @@ jobs:
         shell: pwsh
         run: scripts/package-windows.ps1 -QtBin "$env:QT_ROOT_DIR\bin" -SkipBuild
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: tenebraetermy-windows-x64
           path: |
@@ -62,7 +66,7 @@ jobs:
   linux:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - uses: dtolnay/rust-toolchain@stable
 
