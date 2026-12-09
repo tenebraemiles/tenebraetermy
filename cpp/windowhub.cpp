@@ -6,6 +6,7 @@
 #include <QtQml/QQmlComponent>
 #include <QtQml/QQmlContext>
 #include <QtQml/QQmlEngine>
+#include <QtQuickControls2/QQuickStyle>
 
 WindowHub::WindowHub(QObject *parent)
     : QObject(parent)
@@ -46,6 +47,11 @@ void WindowHub::closeWindow(QObject *window)
         window->deleteLater();
     if (m_windows.isEmpty())
         QTimer::singleShot(0, QCoreApplication::instance(), &QCoreApplication::quit);
+}
+
+QString WindowHub::styleName() const
+{
+    return QQuickStyle::name();
 }
 
 QList<QObject *> WindowHub::windows() const

@@ -216,3 +216,12 @@ Performance and memory (2026-12-09, release build, 2560×1400, PowerShell tabs, 
 Seen, not fixed (also in the build from before this work): with many combining and modifier
 characters on screen (`-join [char[]](32..1200)` while zoomed), a column of tiny glyphs appears
 in the middle of the terminal.
+
+Same look on Linux (branch `feature/linux-windows-look`, 2026-12-09): the floating pill tabs and
+the Settings sidebar (small-capital group headers with a line above, indented entries, a thin
+accent bar beside the selected page, monochrome 16 px icons) are used with every style. Windows
+keeps the Fluent style's own sidebar highlight and accent; with the KDE style and Fusion the
+style's tab, tab bar and entry backgrounds are hidden and the fill and accent bar are drawn in
+`qml/main.qml`. Fusion and Fluent take "&" for a keyboard accelerator and the KDE style doesn't,
+so the sidebar escapes it by style (`WindowHub.styleName()`). Checked on KDE Plasma with Breeze
+Light and Dark, and with Fusion.

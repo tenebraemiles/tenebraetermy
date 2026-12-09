@@ -1467,6 +1467,9 @@ ApplicationWindow {
     }
 
     ListModel { id: tabs }
+    // The KDE style shows "&" in texts as it is; other styles (Fusion, Fluent) take it for a
+    // keyboard accelerator.
+    readonly property bool kdeStyle: WindowHub.styleName() === "org.kde.desktop"
     // Every tab has the same width (logical pixels), chosen from these in Settings.
     readonly property var tabSizes: [
         { id: "extra-narrow", name: "Extra narrow", width: 140 },
@@ -1508,9 +1511,9 @@ ApplicationWindow {
         // The bar follows the tab height: it changes by as much as the tabs do, also below the
         // style's own height for tool bars (Normal keeps the usual size).
         implicitHeight: window.tabBarHeight
-        // Nothing in the bar may draw over the terminal below it (on Windows the style's tabs can be
-        // taller than its tool bar).
-        clip: Qt.platform.os === "windows"
+        // Nothing in the bar may draw over the terminal below it (the style's tabs can be taller
+        // than its tool bar).
+        clip: true
         contentHeight: window.tabBarHeight - topPadding - bottomPadding
 
         // The window is transparent (for the background opacity) and FluentWinUI3 leaves tool bars
@@ -1546,21 +1549,23 @@ ApplicationWindow {
             TabBar {
                 id: tabBar
                 Layout.fillWidth: true
-                // On Windows the style's tabs can be taller than the bar: keep the tab bar within it.
-                Layout.maximumHeight: Qt.platform.os === "windows" ? parent.height : Number.POSITIVE_INFINITY
+                // The style's tabs can be taller than the bar: keep the tab bar within it.
+                Layout.maximumHeight: parent.height
                 // Never wider than the room left: the tabs scroll inside instead.
                 Layout.minimumWidth: 0
                 Layout.preferredWidth: 0
-                // (Floating tabs on Windows sit in the middle of the bar.)
-                Layout.alignment: Qt.platform.os === "windows" ? Qt.AlignVCenter : Qt.AlignBottom
-                // The tab height from Settings (the bar sizes its tabs to this).
-                // On Windows the tabs fill the bar (no padding), so they line up with the arrows and buttons.
-                contentHeight: Qt.platform.os === "windows" ? parent.height : window.tabHeight
+                // The floating tabs sit in the middle of the bar and fill it (no padding), so they
+                // line up with the arrows and buttons; the bar's height follows the tab height
+                // from Settings.
+                Layout.alignment: Qt.AlignVCenter
+                contentHeight: parent.height
                 Component.onCompleted: {
-                    if (Qt.platform.os !== "windows")
-                        return;
                     topPadding = 0;
                     bottomPadding = 0;
+                    // The style's bar background (e.g. the KDE style's frame under attached tabs;
+                    // Windows keeps Fluent's, as it was).
+                    if (Qt.platform.os !== "windows" && background)
+                        background.visible = false;
                 }
                 // Tabs scrolled out of view must not draw over the arrows.
                 clip: true
@@ -1615,20 +1620,19 @@ ApplicationWindow {
 
                         // Tabs keep one size; titles that don't fit get a shorter folder path.
                         width: window.tabWidth
-                        implicitHeight: Qt.platform.os === "windows" ? tabBar.availableHeight : window.tabHeight
+                        implicitHeight: tabBar.availableHeight
                         focusPolicy: Qt.NoFocus
                         hoverEnabled: true
                         Accessible.name: title
                         // Faded while dragged out of the bar: dropping it opens a new window.
                         opacity: tabDrag.detaching ? 0.5 : 1
 
-                        // The Fluent style (Windows) draws tabs with no edges and marks the current
-                        // one with a short pill only. Draw them as floating pills instead, as in
-                        // current browsers: the current tab raised and lighter, a soft pill on
-                        // hover, short separators between the others. Kept inside the tab bar.
+                        // Tabs are drawn as floating pills, as in current browsers, the same with every
+                        // style (KDE, Fusion, Fluent on Windows): the current tab raised and lighter,
+                        // a soft pill on hover, short separators between the others. Kept inside the
+                        // tab bar.
                         Item {
                             id: tabShape
-                            visible: Qt.platform.os === "windows"
                             anchors.fill: parent
 
                             // The height the tab shows: never more than the bar's.
@@ -1664,8 +1668,9 @@ ApplicationWindow {
                             }
                         }
                         Component.onCompleted: {
-                            // The style's own background: its hover fill and the short pill.
-                            if (Qt.platform.os === "windows" && background)
+                            // The style's own background (attached tab shapes, hover fills, Fluent's
+                            // short pill): the pill above replaces it.
+                            if (background)
                                 background.visible = false;
                         }
 
@@ -1678,7 +1683,7 @@ ApplicationWindow {
                             anchors.leftMargin: closeButton.width + 8
                             anchors.rightMargin: 4
                             anchors.verticalCenter: parent.verticalCenter
-                            anchors.verticalCenterOffset: Qt.platform.os === "windows" ? (tabShape.shownHeight - tab.height) / 2 : 0
+                            anchors.verticalCenterOffset: (tabShape.shownHeight - tab.height) / 2
                             // A bell rang in this tab while it was in the background.
                             readonly property string prefix: (tab.bell ? "🔔 " : "") + (tab.attention ? "● " : "")
                                                              + (tab.zoomed ? "⤢ " : "")
@@ -1694,17 +1699,15 @@ ApplicationWindow {
                         ToolButton {
                             id: closeButton
                             anchors.right: parent.right
-                            anchors.rightMargin: Qt.platform.os === "windows" ? 8 : 4
-                            anchors.verticalCenterOffset: Qt.platform.os === "windows" ? (tabShape.shownHeight - tab.height) / 2 : 0
+                            anchors.rightMargin: 8
+                            anchors.verticalCenterOffset: (tabShape.shownHeight - tab.height) / 2
                             anchors.verticalCenter: parent.verticalCenter
                             width: height
-                            height: Math.min(Qt.platform.os === "windows" ? tabShape.shownHeight - 10 : parent.height - 4, 24)
-                            // The Fluent style's (Windows) tool button padding leaves no room
-                            // for the icon in a button this small.
-                            // (It sets each side's padding, which wins over `padding`.)
+                            height: Math.min(tabShape.shownHeight - 10, 24)
+                            // Some styles' tool button padding (Fluent on Windows, Fusion) leaves no
+                            // room for the icon in a button this small. (They set each side's
+                            // padding, which wins over `padding`.)
                             Component.onCompleted: {
-                                if (Qt.platform.os !== "windows")
-                                    return;
                                 leftPadding = 2;
                                 rightPadding = 2;
                                 topPadding = 2;
@@ -2283,10 +2286,11 @@ ApplicationWindow {
             NumberAnimation { duration: settings.sshPanelDuration; easing.type: Easing.OutCubic }
         }
 
+        // Placed with x rather than switching anchors: changing sides would briefly anchor both
+        // edges, which stretches the panel and breaks its width.
         anchors.top: parent.top
         anchors.bottom: parent.bottom
-        anchors.left: onRight ? undefined : parent.left
-        anchors.right: onRight ? parent.right : undefined
+        x: onRight ? parent.width - width : 0
         width: Math.round(shownWidth)
         visible: shownWidth > 0
         clip: true
@@ -2702,8 +2706,8 @@ ApplicationWindow {
         // Beside the SSH panel (when it's open).
         anchors.top: parent.top
         anchors.bottom: parent.bottom
-        anchors.left: sshPanel.onRight ? parent.left : sshPanel.right
-        anchors.right: sshPanel.onRight ? sshPanel.left : parent.right
+        x: sshPanel.onRight ? 0 : sshPanel.width
+        width: parent.width - sshPanel.width
         currentIndex: tabBar.currentIndex
 
         Repeater {
@@ -4208,10 +4212,13 @@ ApplicationWindow {
                             id: categoryRow
                             required property var modelData
                             required property int index
-                            // Qt's Windows 11 style draws entries with the same font and indent as
-                            // the group headers: set the groups apart with a line, more room and
-                            // smaller capitals there, and indent the entries.
-                            readonly property bool fluent: Qt.platform.os === "windows"
+                            // Groups are set apart with a line, more room and smaller capitals, and the
+                            // entries are indented under them (on every platform). The selected entry
+                            // gets a thin accent bar: Qt's Windows 11 style draws one itself, other
+                            // styles get it drawn here instead of their filled highlight.
+                            readonly property bool fluent: true
+                            readonly property bool styleDrawsAccent: Qt.platform.os === "windows"
+                            readonly property bool selected: modelData.page === settingsDialog.currentPage
                             width: ListView.view.width
                             implicitHeight: modelData.header ? groupLabel.implicitHeight + (fluent ? 22 : 14)
                                                               : categoryItem.implicitHeight
@@ -4250,14 +4257,69 @@ ApplicationWindow {
                                 visible: categoryRow.modelData.header !== true
                                 x: categoryRow.fluent ? 8 : 0
                                 width: parent.width - x
-                                // "&&": an "&" in a name is shown, not a keyboard accelerator.
-                                text: categoryRow.modelData.name.replace(/&/g, "&&")
-                                icon.name: categoryRow.modelData.icon || ""
-                                // Some styles (Fluent, on Windows) put the icon right against the text.
-                                Component.onCompleted: if (spacing < 6) spacing = 6
+                                // "&&": an "&" in a name is shown, not a keyboard accelerator (Fluent,
+                                // Fusion). The KDE style shows the text as it is.
+                                text: window.kdeStyle ? categoryRow.modelData.name
+                                                      : categoryRow.modelData.name.replace(/&/g, "&&")
+                                // Monochrome icons, as on Windows: there the bundled icons hold them
+                                // under these names (assets/icon-themes/README.md); the desktop's
+                                // theme has them under their own names.
+                                icon.name: {
+                                    const name = categoryRow.modelData.icon || "";
+                                    if (Qt.platform.os === "windows")
+                                        return name;
+                                    const monochrome = {
+                                        "utilities-terminal": "utilities-terminal-symbolic",
+                                        "preferences-desktop-color": "color-picker",
+                                        "preferences-desktop-font": "font",
+                                        "preferences-desktop-keyboard-shortcut": "input-keyboard",
+                                        "preferences-system": "settings-configure"
+                                    };
+                                    return monochrome[name] || name;
+                                }
+                                // (Some styles, Fluent on Windows, put the icon right against the text:
+                                // the spacing is set in Component.onCompleted below.)
                                 focusPolicy: Qt.NoFocus
-                                highlighted: categoryRow.modelData.page === settingsDialog.currentPage
+                                highlighted: categoryRow.selected && categoryRow.styleDrawsAccent
                                 onClicked: settingsDialog.currentPage = categoryRow.modelData.page
+                                // Other styles: their own entry background (Fusion paints every entry)
+                                // gives way to the fill below.
+                                Component.onCompleted: {
+                                    if (spacing < 6)
+                                        spacing = 6;
+                                    if (!categoryRow.styleDrawsAccent && background)
+                                        background.visible = false;
+                                    // Small icons, as Fluent uses on Windows (the KDE style asks for
+                                    // bigger, full-color ones).
+                                    if (Qt.platform.os !== "windows") {
+                                        icon.width = 16;
+                                        icon.height = 16;
+                                    }
+                                }
+
+                                // Other styles: a subtle fill (lighter on hover) and the accent bar on
+                                // the left.
+                                Rectangle {
+                                    z: -1
+                                    visible: !categoryRow.styleDrawsAccent && (categoryRow.selected || categoryItem.hovered)
+                                    anchors.fill: parent
+                                    anchors.margins: 2
+                                    radius: 5
+                                    color: {
+                                        const text = categoryItem.palette.text;
+                                        return Qt.tint(categoryItem.palette.window,
+                                                       Qt.rgba(text.r, text.g, text.b, categoryRow.selected ? 0.09 : 0.05));
+                                    }
+                                }
+                                Rectangle {
+                                    visible: categoryRow.selected && !categoryRow.styleDrawsAccent
+                                    x: 4
+                                    anchors.verticalCenter: parent.verticalCenter
+                                    width: 3
+                                    height: parent.height * 0.5
+                                    radius: 1.5
+                                    color: categoryItem.palette.highlight
+                                }
                             }
                         }
                     }

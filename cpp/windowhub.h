@@ -22,6 +22,8 @@ public:
 
     // Open a window (main.qml) with these initial properties.
     Q_INVOKABLE QObject *openWindow(const QVariantMap &properties);
+    // The Qt Quick Controls style in use, e.g. "org.kde.desktop", "Fusion" or "FluentWinUI3".
+    Q_INVOKABLE QString styleName() const;
     // A window was closed: delete it (and quit after the last one).
     Q_INVOKABLE void closeWindow(QObject *window);
     // The open windows, oldest first.

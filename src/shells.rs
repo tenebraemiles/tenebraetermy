@@ -18,6 +18,7 @@ pub(crate) struct Shell {
 }
 
 impl Shell {
+    #[cfg(windows)]
     fn new(name: &str, command: String) -> Self {
         Self { name: name.to_owned(), command, wsl: None }
     }
@@ -115,9 +116,9 @@ fn wsl_distributions() -> Vec<String> {
 #[cfg_attr(not(windows), allow(dead_code))]
 fn parse_wsl_list(bytes: &[u8]) -> Vec<String> {
     let bytes = bytes.strip_prefix(&[0xff, 0xfe]).unwrap_or(bytes);
-    let utf16 = bytes.len() >= 2 && bytes.len() % 2 == 0 && bytes.iter().skip(1).step_by(2).all(|&b| b == 0);
+    let utf16 = bytes.len() >= 2 && bytes.len().is_multiple_of(2) && bytes.iter().skip(1).step_by(2).all(|&b| b == 0);
     let text = if utf16 {
-        let units: Vec<u16> = bytes.chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect();
+        let units: Vec<u16> = bytes.as_chunks::<2>().0.iter().map(|&c| u16::from_le_bytes(c)).collect();
         String::from_utf16_lossy(&units)
     } else {
         String::from_utf8_lossy(bytes).into_owned()
