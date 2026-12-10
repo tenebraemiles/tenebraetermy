@@ -1,5 +1,7 @@
-# Builds and tests on Windows and Linux on every push; the Windows job also packages the app
-# (zip and installer, see scripts/package-windows.ps1) and keeps them as the run's artifacts.
+# Builds and tests on Windows and Linux on every push, and packages the app as the run's
+# artifacts: a zip and an installer for Windows (scripts/package-windows.ps1), an AppImage
+# (scripts/package-appimage.sh) and an Arch package (packaging/arch/PKGBUILD). Pushing a tag
+# like v0.1.0 also publishes them as a GitHub release (the release job below).
 name: Build
 
 on:
@@ -105,3 +107,100 @@ jobs:
           export QMAKE="$QT_ROOT_DIR/bin/qmake"
           cargo build --release
           cargo test --release
+
+  # Linux with Qt bundled: runs on most distributions. Built on the oldest supported Ubuntu, so
+  # it needs no newer glibc than that.
+  appimage:
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      # Build dependencies, and the X11/Wayland libraries Qt's platform plugins link to (linuxdeploy
+      # bundles those that aren't part of every system).
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libgl-dev libvulkan-dev libxkbcommon-dev libfontconfig1-dev libfreetype-dev \
+            libxkbcommon-x11-0 libxcb-cursor0 libxcb-icccm4 libxcb-image0 libxcb-keysyms1 libxcb-randr0 \
+            libxcb-render-util0 libxcb-shape0 libxcb-xinerama0 libxcb-xkb1 libwayland-cursor0 libwayland-egl1 \
+            librsvg2-bin
+
+      - name: Install Qt
+        uses: jurplel/install-qt-action@v4
+        with:
+          version: ${{ env.QT_VERSION }}
+          arch: linux_gcc_64
+          modules: qtshadertools
+          cache: true
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Package
+        run: |
+          ls "$QT_ROOT_DIR/plugins/platforms"
+          QMAKE="$QT_ROOT_DIR/bin/qmake" scripts/package-appimage.sh
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: tenebraetermy-linux-appimage
+          path: target/dist/*.AppImage
+          if-no-files-found: error
+
+  # Arch Linux package against the system's Qt and KDE libraries (with drop-down mode).
+  arch:
+    runs-on: ubuntu-latest
+    container: archlinux:base-devel
+    steps:
+      - name: Install build dependencies
+        run: |
+          pacman -Syu --noconfirm --needed git rust qt6-base qt6-declarative qt6-svg qt6-wayland \
+            qt6-shadertools layer-shell-qt kglobalaccel hicolor-icon-theme librsvg
+
+      - uses: actions/checkout@v7
+
+      # makepkg doesn't run as root.
+      - name: Package
+        run: |
+          useradd -m builder
+          chown -R builder "$GITHUB_WORKSPACE"
+          cd packaging/arch
+          sudo -u builder PKGDEST="$GITHUB_WORKSPACE/target/dist" makepkg --noconfirm
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: tenebraetermy-arch-package
+          path: target/dist/*.pkg.tar.zst
+          if-no-files-found: error
+
+  # A tag like v0.1.0: publish the packages as a GitHub release, with docs/releases/<tag>.md as
+  # its notes.
+  release:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [windows, linux, appimage, arch]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Check the version
+        run: |
+          version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
+          test "v$version" = "$GITHUB_REF_NAME" || { echo "::error::Tag $GITHUB_REF_NAME doesn't match Cargo.toml's version $version"; exit 1; }
+          test -f "docs/releases/$GITHUB_REF_NAME.md" || { echo "::error::docs/releases/$GITHUB_REF_NAME.md is missing"; exit 1; }
+
+      - uses: actions/download-artifact@v8
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: Publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          ls -l dist
+          (cd dist && sha256sum * > SHA256SUMS)
+          gh release create "$GITHUB_REF_NAME" dist/* --title "Tenebraetermy ${GITHUB_REF_NAME#v}" \
+            --notes-file "docs/releases/$GITHUB_REF_NAME.md" --verify-tag

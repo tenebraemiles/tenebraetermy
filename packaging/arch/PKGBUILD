@@ -1,0 +1,61 @@
+# Arch Linux package, built from this source tree (not a download): run `makepkg` in this folder.
+# The release workflow (.github/workflows/release.yml) builds it in an Arch container.
+pkgname=tenebraetermy
+pkgver=0.1.0
+pkgrel=1
+pkgdesc='GPU-accelerated terminal emulator (Qt Quick, Rust)'
+arch=('x86_64')
+url='https://github.com/tenebraemiles/tenebraetermy'
+license=('GPL-3.0-or-later')
+depends=('qt6-base' 'qt6-declarative' 'qt6-svg' 'qt6-wayland' 'layer-shell-qt' 'kglobalaccel'
+         'hicolor-icon-theme' 'gcc-libs' 'glibc')
+makedepends=('cargo' 'qt6-shadertools' 'librsvg')
+optdepends=('qqc2-desktop-style: KDE look (Breeze controls and color scheme)')
+options=('!lto' '!debug')
+
+# The source tree this PKGBUILD lives in.
+_root="$(realpath "$startdir/../..")"
+
+prepare() {
+    # Version from Cargo.toml, so the package can't drift from the build.
+    local version
+    version=$(sed -n 's/^version = "\(.*\)"/\1/p' "$_root/Cargo.toml" | head -1)
+    [[ $version == "$pkgver" ]] || { echo "PKGBUILD pkgver $pkgver != Cargo.toml $version" >&2; return 1; }
+}
+
+build() {
+    cd "$_root"
+    export CARGO_TARGET_DIR="$srcdir/target"
+    # No build folder paths in the binary (C++ asserts in generated headers keep __FILE__).
+    export CFLAGS+=" -ffile-prefix-map=$srcdir=/usr/src/debug/$pkgname"
+    export CXXFLAGS+=" -ffile-prefix-map=$srcdir=/usr/src/debug/$pkgname"
+    export RUSTFLAGS+=" --remap-path-prefix=$srcdir=/usr/src/debug/$pkgname"
+    cargo build --release --locked
+}
+
+check() {
+    cd "$_root"
+    export CARGO_TARGET_DIR="$srcdir/target"
+    cargo test --release --locked
+}
+
+package() {
+    cd "$_root"
+    install -Dm755 "$srcdir/target/release/$pkgname" "$pkgdir/usr/bin/$pkgname"
+    install -Dm644 "assets/$pkgname.desktop" "$pkgdir/usr/share/applications/$pkgname.desktop"
+    install -Dm644 "assets/$pkgname.svg" "$pkgdir/usr/share/icons/hicolor/scalable/apps/$pkgname.svg"
+    # Small sizes use the simplified drawing (as scripts/install-user.sh does).
+    local size src
+    for size in 16 22 24 32 48 64 128 256; do
+        src="assets/$pkgname.svg"
+        (( size <= 24 )) && src="assets/$pkgname-small.svg"
+        install -d "$pkgdir/usr/share/icons/hicolor/${size}x${size}/apps"
+        rsvg-convert -w "$size" -h "$size" "$src" -o "$pkgdir/usr/share/icons/hicolor/${size}x${size}/apps/$pkgname.png"
+    done
+    local shell
+    for shell in bash zsh fish; do
+        install -Dm644 "shell-integration/$pkgname.$shell" "$pkgdir/usr/share/$pkgname/shell-integration/$pkgname.$shell"
+    done
+    install -Dm644 THIRD-PARTY-NOTICES.md "$pkgdir/usr/share/licenses/$pkgname/THIRD-PARTY-NOTICES.md"
+    install -Dm644 licenses/* -t "$pkgdir/usr/share/licenses/$pkgname/"
+}
