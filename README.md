@@ -43,7 +43,8 @@ Or build it yourself:
 ## Requirements
 
 Qt ≥ 6.7 with Qt Quick, Qt Quick Controls and Qt Shader Tools (`qsb`). On Arch:
-`qt6-base qt6-declarative qt6-shadertools qt6-wayland`. `qmake6` must be on `PATH` (or set `QMAKE`).
+`qt6-base qt6-declarative qt6-shadertools qt6-wayland vulkan-headers`. `qmake6` must be on
+`PATH` (or set `QMAKE`).
 
 For KDE integration, install `qqc2-desktop-style` and `plasma-integration` (present on Plasma
 desktops). Without them the interface uses Qt's Fusion style with the system palette. Set

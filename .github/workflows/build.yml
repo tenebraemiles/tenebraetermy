@@ -156,7 +156,7 @@ jobs:
       - name: Install build dependencies
         run: |
           pacman -Syu --noconfirm --needed git rust qt6-base qt6-declarative qt6-svg qt6-wayland \
-            qt6-shadertools layer-shell-qt kglobalaccel hicolor-icon-theme librsvg
+            qt6-shadertools vulkan-headers layer-shell-qt kglobalaccel hicolor-icon-theme librsvg
 
       - uses: actions/checkout@v7
 
