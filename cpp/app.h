@@ -128,9 +128,15 @@ inline void useWindowsAppId()
 }
 
 // Windows has no icon theme: use the Breeze icons built in (assets/icon-themes), light or dark
-// after the system's mode, also when it changes. Elsewhere the desktop's theme is used.
+// after the system's mode, also when it changes. Elsewhere the desktop's theme is used; builds
+// with the icons built in (the AppImage, see build.rs) fall back to them for icons it lacks.
 inline void useBundledIconTheme()
 {
+#if defined(TENEBRAETERMY_BUNDLED_ICONS) && !defined(Q_OS_WIN)
+    QIcon::setThemeSearchPaths(QIcon::themeSearchPaths() << QStringLiteral(":/icon-themes"));
+    QIcon::setFallbackThemeName(QGuiApplication::styleHints()->colorScheme() == Qt::ColorScheme::Dark
+                                    ? QStringLiteral("breeze-dark") : QStringLiteral("breeze"));
+#endif
 #ifdef Q_OS_WIN
     QIcon::setThemeSearchPaths({QStringLiteral(":/icon-themes")});
     const auto apply = [](Qt::ColorScheme scheme) {

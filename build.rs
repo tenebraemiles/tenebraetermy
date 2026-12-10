@@ -163,8 +163,13 @@ fn main() {
         .qt_module("QuickControls2")
         .qt_module("Widgets");
     // Desktop notifications go through D-Bus, except on Windows (cpp/notifications.cpp). Windows
-    // has no icon theme: the icons used are built in (assets/icon-themes/README.md).
+    // has no icon theme: the icons used are built in (assets/icon-themes/README.md). Linux builds
+    // that bring their own Qt (the AppImage) set TENEBRAETERMY_BUNDLE_ICONS=1 to build them in too,
+    // as a fallback for icon themes that lack some (cpp/app.h).
+    println!("cargo::rerun-if-env-changed=TENEBRAETERMY_BUNDLE_ICONS");
+    let bundle_icons = !windows && std::env::var_os("TENEBRAETERMY_BUNDLE_ICONS").is_some();
     let builder = if windows { builder.qrc("assets/windows_icons.qrc") } else { builder.qt_module("DBus") };
+    let builder = if bundle_icons { builder.qrc("assets/windows_icons.qrc") } else { builder };
     if windows {
         // RegisterHotKey (drop-down mode's shortcut, cpp/dropdown.cpp) and the app id (cpp/app.h).
         println!("cargo::rustc-link-lib=user32");
@@ -198,7 +203,7 @@ fn main() {
         println!("cargo::warning=layer-shell-qt or KGlobalAccel not found: building without drop-down mode");
     }
 
-    // SAFETY: only adds include paths, a define and a compiler flag.
+    // SAFETY: only adds include paths, defines and a compiler flag.
     let builder = unsafe {
         builder.cc_builder(|cc| {
             cc.include("cpp");
@@ -211,6 +216,9 @@ fn main() {
             if kde {
                 cc.define("TENEBRAETERMY_KDE", "1");
                 cc.include(&kglobalaccel);
+            }
+            if bundle_icons {
+                cc.define("TENEBRAETERMY_BUNDLED_ICONS", "1");
             }
         })
     };

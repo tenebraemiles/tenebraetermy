@@ -26,10 +26,25 @@ combining characters, pixel-perfect box drawing, mouse reporting, bracketed past
 ![Tenebraetermy with three tabs titled by program and folder, showing ls, git log, a build and the
 color palette in the default Tenebrae theme](docs/screenshots/main.png)
 
+## Download
+
+Each [release](https://github.com/tenebraemiles/tenebraetermy/releases) has:
+
+- **Windows**: an installer and a portable zip (see [On Microsoft Windows](#on-microsoft-windows)).
+- **Arch Linux**: a package, `sudo pacman -U tenebraetermy-*.pkg.tar.zst`. It uses the system's
+  Qt and KDE libraries, so it has the KDE look (with `qqc2-desktop-style`) and the
+  [drop-down terminal](#drop-down-terminal). `packaging/arch/PKGBUILD` builds it from this tree.
+- **Other Linux distributions**: an AppImage (`chmod +x` it and run it). It brings its own Qt,
+  so it uses Qt's Fusion style with your system's colors and has no drop-down terminal.
+  `scripts/package-appimage.sh` makes it.
+
+Or build it yourself:
+
 ## Requirements
 
 Qt ≥ 6.7 with Qt Quick, Qt Quick Controls and Qt Shader Tools (`qsb`). On Arch:
-`qt6-base qt6-declarative qt6-shadertools qt6-wayland`. `qmake6` must be on `PATH` (or set `QMAKE`).
+`qt6-base qt6-declarative qt6-shadertools qt6-wayland vulkan-headers`. `qmake6` must be on
+`PATH` (or set `QMAKE`).
 
 For KDE integration, install `qqc2-desktop-style` and `plasma-integration` (present on Plasma
 desktops). Without them the interface uses Qt's Fusion style with the system palette. Set
@@ -57,8 +72,8 @@ Rendering uses Vulkan when it works on the machine. To force a backend, set `QSG
 
 ### On Microsoft Windows
 
-Windows 10 (1809) or later; tried on Windows 11. Each push builds a zip and an installer
-(GitHub Actions, the run's artifacts). The installer adds a Start menu entry and installs for you
+Windows 10 (1809) or later; tried on Windows 11. The [releases](https://github.com/tenebraemiles/tenebraetermy/releases)
+have a zip and an installer, and each push builds them too (GitHub Actions, the run's artifacts). The installer adds a Start menu entry and installs for you
 or for everyone. The zip runs from any folder.
 
 To build it yourself you need Visual Studio 2022 (or its Build Tools) with "Desktop development
@@ -307,8 +322,9 @@ starts (OSC 133) and which folder it's in (OSC 7). That enables:
   included), and the terminal learns when each command finishes and with which exit status
 
 To set it up, add one line to your shell's startup file (`scripts/install-user.sh` installs the
-scripts into `~/.local/share/tenebraetermy/shell-integration/`; you can also use the
-`shell-integration/` folder of this repository):
+scripts into `~/.local/share/tenebraetermy/shell-integration/`, the Arch package into
+`/usr/share/tenebraetermy/shell-integration/`; you can also use the `shell-integration/` folder
+of this repository):
 
 ```sh
 # bash: end of ~/.bashrc
@@ -406,6 +422,9 @@ previous / next match, wrapping around; **Esc** closes the search.
 | `shaders/`              | GLSL shaders, compiled by `qsb` at build time                  |
 | `assets/`               | App icon (detailed + small-size SVG), `.desktop` entry          |
 | `scripts/install-user.sh` | Per-user install of binary, icons and launcher entry         |
+| `scripts/package-appimage.sh` | AppImage with Qt bundled (`target/dist`)                 |
+| `packaging/arch/PKGBUILD` | Arch Linux package built from this tree                      |
+| `docs/releases/`        | Release notes; pushing a tag `v<version>` publishes a release  |
 | `scripts/third_party_notices.py` | Regenerates `THIRD-PARTY-NOTICES.md` from Cargo's metadata |
 | `THIRD-PARTY-NOTICES.md` | Every Rust crate used: version, license and license texts   |
 | `licenses/`             | License files missing from some crate packages             |
@@ -485,7 +504,8 @@ Text is drawn with the fonts installed on your system.
 
 The Windows packages bundle Qt (unmodified, under the LGPL-3.0) and the Microsoft Visual C++
 runtime, and build in some icons from KDE's [Breeze icon theme](https://invent.kde.org/frameworks/breeze-icons)
-(LGPL-3.0-or-later; see `assets/icon-themes/README.md`), as Windows has no icon theme.
+(LGPL-3.0-or-later; see `assets/icon-themes/README.md`), as Windows has no icon theme. The
+AppImage bundles Qt the same way, with those icons as a fallback for icon themes that lack some.
 
 ### Ideas and conventions
 
