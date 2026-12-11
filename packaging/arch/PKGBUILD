@@ -1,7 +1,7 @@
 # Arch Linux package, built from this source tree (not a download): run `makepkg` in this folder.
 # The release workflow (.github/workflows/build.yml) builds it in an Arch container.
 pkgname=tenebraetermy
-pkgver=0.1.1
+pkgver=0.1.2
 pkgrel=1
 pkgdesc='GPU-accelerated terminal emulator (Qt Quick, Rust)'
 arch=('x86_64')
