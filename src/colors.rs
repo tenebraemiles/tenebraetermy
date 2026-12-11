@@ -4,7 +4,11 @@ use alacritty_terminal::term::color::{COUNT, Colors};
 use alacritty_terminal::vte::ansi::{Color, NamedColor, Rgb};
 
 const fn rgb(hex: u32) -> Rgb {
-    Rgb { r: (hex >> 16) as u8, g: (hex >> 8) as u8, b: hex as u8 }
+    Rgb {
+        r: (hex >> 16) as u8,
+        g: (hex >> 8) as u8,
+        b: hex as u8,
+    }
 }
 
 /// A terminal color theme. Colors are 0xRRGGBB.
@@ -177,8 +181,11 @@ impl ThemeColors {
 
 /// Parse "#rrggbb" (or "rrggbb").
 pub(crate) fn parse_hex(text: &str) -> Option<u32> {
-    let hex = text.trim().trim_start_matches('#');
-    (hex.len() == 6).then(|| u32::from_str_radix(hex, 16).ok()).flatten()
+    let trimmed = text.trim();
+    let hex = trimmed.strip_prefix('#').unwrap_or(trimmed);
+    (hex.len() == 6 && hex.bytes().all(|b| b.is_ascii_hexdigit()))
+        .then(|| u32::from_str_radix(hex, 16).ok())
+        .flatten()
 }
 
 pub(crate) fn to_hex(color: u32) -> String {
@@ -225,7 +232,11 @@ impl Palette {
             for g in 0..6u8 {
                 for b in 0..6u8 {
                     let i = 16 + 36 * r as usize + 6 * g as usize + b as usize;
-                    colors[i] = Rgb { r: level(r), g: level(g), b: level(b) };
+                    colors[i] = Rgb {
+                        r: level(r),
+                        g: level(g),
+                        b: level(b),
+                    };
                 }
             }
         }
@@ -237,16 +248,21 @@ impl Palette {
         }
 
         let foreground = rgb(theme.foreground);
+        let background = rgb(theme.background);
         colors[NamedColor::Foreground as usize] = foreground;
-        colors[NamedColor::Background as usize] = rgb(theme.background);
+        colors[NamedColor::Background as usize] = background;
         colors[NamedColor::Cursor as usize] = rgb(theme.cursor);
         colors[NamedColor::BrightForeground as usize] = rgb(theme.bright_foreground);
-        colors[NamedColor::DimForeground as usize] = dim(foreground);
+        colors[NamedColor::DimForeground as usize] = dim_toward(foreground, background);
         for i in 0..8 {
-            colors[NamedColor::DimBlack as usize + i] = dim(rgb(theme.ansi[i]));
+            colors[NamedColor::DimBlack as usize + i] = dim_toward(rgb(theme.ansi[i]), background);
         }
 
-        Self { colors, selection: rgb(theme.selection), bold_is_bright: true }
+        Self {
+            colors,
+            selection: rgb(theme.selection),
+            bold_is_bright: true,
+        }
     }
 
     pub(crate) fn selection(&self) -> Rgb {
@@ -254,9 +270,14 @@ impl Palette {
     }
 }
 
-pub(crate) fn dim(c: Rgb) -> Rgb {
-    let f = |v: u8| (v as f32 * 0.66) as u8;
-    Rgb { r: f(c.r), g: f(c.g), b: f(c.b) }
+/// Dim a foreground color by blending it toward the background (works on both dark and light themes).
+pub(crate) fn dim_toward(fg: Rgb, bg: Rgb) -> Rgb {
+    let blend = |f: u8, b: u8| (f as f32 * 0.66 + b as f32 * 0.34).round() as u8;
+    Rgb {
+        r: blend(fg.r, bg.r),
+        g: blend(fg.g, bg.g),
+        b: blend(fg.b, bg.b),
+    }
 }
 
 impl Palette {
@@ -274,23 +295,38 @@ impl Palette {
     }
 
     /// Resolve a foreground color, applying bold-as-bright and dim attributes.
-    pub(crate) fn resolve_fg(&self, overrides: &Colors, color: Color, bold: bool, dimmed: bool) -> Rgb {
+    pub(crate) fn resolve_fg(
+        &self,
+        overrides: &Colors,
+        color: Color,
+        bold: bool,
+        dimmed: bool,
+    ) -> Rgb {
         let bold = bold && self.bold_is_bright;
         let color = match color {
+            // Only standard 16-color named ANSI colors (SGR 30..37) are promoted by bold-is-bright;
+            // explicit 256-color indices (SGR 38;5;0..7) stay as requested.
             Color::Named(n) if bold && (n as usize) < 8 => Color::Indexed(n as u8 + 8),
-            Color::Indexed(i) if bold && i < 8 => Color::Indexed(i + 8),
-            Color::Named(NamedColor::Foreground) if bold => {
+            // Honor runtime OSC 10 override on Foreground before falling back to BrightForeground.
+            Color::Named(NamedColor::Foreground)
+                if bold && overrides[NamedColor::Foreground as usize].is_none() =>
+            {
                 Color::Named(NamedColor::BrightForeground)
-            },
+            }
             c => c,
         };
         let rgb = self.resolve(overrides, color);
-        if dimmed { dim(rgb) } else { rgb }
+        if dimmed {
+            let bg = self.indexed(overrides, NamedColor::Background as usize);
+            dim_toward(rgb, bg)
+        } else {
+            rgb
+        }
     }
 }
 
-pub(crate) fn to_f32(c: Rgb) -> [f32; 4] {
-    [c.r as f32 / 255.0, c.g as f32 / 255.0, c.b as f32 / 255.0, 1.0]
+pub(crate) fn to_rgba8(c: Rgb, alpha: u8) -> [u8; 4] {
+    [c.r, c.g, c.b, alpha]
 }
 
 #[cfg(test)]
@@ -299,11 +335,22 @@ mod tests {
 
     #[test]
     fn themes_are_consistent() {
-        assert_eq!(THEMES[0].id, DEFAULT_THEME, "the default theme must come first");
+        assert_eq!(
+            THEMES[0].id, DEFAULT_THEME,
+            "the default theme must come first"
+        );
         for (i, theme) in THEMES.iter().enumerate() {
-            assert!(THEMES[..i].iter().all(|t| t.id != theme.id), "duplicate theme id {}", theme.id);
+            assert!(
+                THEMES[..i].iter().all(|t| t.id != theme.id),
+                "duplicate theme id {}",
+                theme.id
+            );
             assert_eq!(super::theme(theme.id).id, theme.id);
-            assert_ne!(theme.foreground, theme.background, "{}: unreadable text", theme.id);
+            assert_ne!(
+                theme.foreground, theme.background,
+                "{}: unreadable text",
+                theme.id
+            );
         }
         assert_eq!(theme("no-such-theme").id, DEFAULT_THEME);
     }
@@ -312,7 +359,10 @@ mod tests {
     fn theme_colors_round_trip() {
         let original = ThemeColors::from(theme("ember"));
         let list: Vec<Option<u32>> = original.to_list().iter().map(|&c| Some(c)).collect();
-        assert_eq!(ThemeColors::from_list(&list, &ThemeColors::from(theme(DEFAULT_THEME))), original);
+        assert_eq!(
+            ThemeColors::from_list(&list, &ThemeColors::from(theme(DEFAULT_THEME))),
+            original
+        );
 
         // Bad or missing entries fall back.
         let fallback = ThemeColors::from(theme(DEFAULT_THEME));
@@ -323,8 +373,19 @@ mod tests {
 
         assert_eq!(parse_hex("#a0B1c2"), Some(0xa0b1c2));
         assert_eq!(parse_hex("a0b1c2"), Some(0xa0b1c2));
+        assert_eq!(parse_hex("###a0b1c2"), None);
+        assert_eq!(parse_hex("+12345"), None);
         assert_eq!(parse_hex("#a0b1"), None);
         assert_eq!(parse_hex("#zzzzzz"), None);
         assert_eq!(to_hex(0x0a0b0c), "#0a0b0c");
+    }
+
+    #[test]
+    fn dim_reduces_contrast_on_light_theme() {
+        let light = theme("daylight");
+        let fg = rgb(light.foreground);
+        let bg = rgb(light.background);
+        let dimmed = dim_toward(fg, bg);
+        assert!(dimmed.r > fg.r && dimmed.r < bg.r);
     }
 }

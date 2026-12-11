@@ -49,37 +49,69 @@ pub(crate) fn draw(
     mut rect: impl FnMut(f32, f32, f32, f32, f32),
 ) -> bool {
     if let Some([up, right, down, left]) = arms(c) {
-        let light = stroke.max(1.0);
+        let light = stroke.round().max(1.0);
         let thickness = |weight: u8| match weight {
             0 => 0.0,
             1 => light,
             _ => (light * 2.0).max(light + 1.0),
         };
-        let cx = x + (w / 2.0).floor();
-        let cy = y + (h / 2.0).floor();
-        let tmax = thickness(up.max(right).max(down).max(left));
-        let (lo, hi) = ((tmax / 2.0).floor(), (tmax / 2.0).ceil());
+        // Snap cell bounds and center to integer device pixels so strokes never wobble across
+        // fractional column widths and adjacent cells join seamlessly.
+        let x0 = x.round();
+        let x1 = (x + w).round();
+        let y0 = y.round();
+        let y1 = (y + h).round();
+        let cx = ((x0 + x1) * 0.5).floor();
+        let cy = ((y0 + y1) * 0.5).floor();
 
-        let horizontal = |rect: &mut dyn FnMut(f32, f32, f32, f32, f32), x0: f32, x1: f32, wt: u8| {
-            let t = thickness(wt);
-            rect(x0, cy - (t / 2.0).floor(), x1 - x0, t, 1.0);
+        // Each axis extends to meet the perpendicular axis's actual thickness (avoiding overhang on
+        // mixed light/heavy corners like ┕ and ┍).
+        let v_thick = thickness(up.max(down));
+        let h_thick = thickness(left.max(right));
+        let (v_lo, v_hi) = if v_thick > 0.0 {
+            ((v_thick / 2.0).floor(), (v_thick / 2.0).ceil())
+        } else {
+            let t = thickness(left.max(right));
+            ((t / 2.0).floor(), (t / 2.0).ceil())
         };
-        let vertical = |rect: &mut dyn FnMut(f32, f32, f32, f32, f32), y0: f32, y1: f32, wt: u8| {
-            let t = thickness(wt);
-            rect(cx - (t / 2.0).floor(), y0, t, y1 - y0, 1.0);
+        let (h_lo, h_hi) = if h_thick > 0.0 {
+            ((h_thick / 2.0).floor(), (h_thick / 2.0).ceil())
+        } else {
+            let t = thickness(up.max(down));
+            ((t / 2.0).floor(), (t / 2.0).ceil())
         };
 
-        if left > 0 {
-            horizontal(&mut rect, x, cx + hi, left);
+        let horizontal =
+            |rect: &mut dyn FnMut(f32, f32, f32, f32, f32), ax0: f32, ax1: f32, wt: u8| {
+                let t = thickness(wt);
+                rect(ax0, cy - (t / 2.0).floor(), ax1 - ax0, t, 1.0);
+            };
+        let vertical =
+            |rect: &mut dyn FnMut(f32, f32, f32, f32, f32), ay0: f32, ay1: f32, wt: u8| {
+                let t = thickness(wt);
+                rect(cx - (t / 2.0).floor(), ay0, t, ay1 - ay0, 1.0);
+            };
+
+        // Merge collinear equal-weight arms (e.g. ─, │, ┼) into a single quad.
+        if left > 0 && left == right {
+            horizontal(&mut rect, x0, x1, left);
+        } else {
+            if left > 0 {
+                horizontal(&mut rect, x0, cx + v_hi, left);
+            }
+            if right > 0 {
+                horizontal(&mut rect, cx - v_lo, x1, right);
+            }
         }
-        if right > 0 {
-            horizontal(&mut rect, cx - lo, x + w, right);
-        }
-        if up > 0 {
-            vertical(&mut rect, y, cy + hi, up);
-        }
-        if down > 0 {
-            vertical(&mut rect, cy - lo, y + h, down);
+        if up > 0 && up == down {
+            vertical(&mut rect, y0, y1, up);
+        } else {
+            if up > 0 {
+                vertical(&mut rect, y0, cy + h_hi, up);
+            }
+            if down > 0 {
+                vertical(&mut rect, cy - h_lo, y1, down);
+            }
         }
         return true;
     }
@@ -97,11 +129,11 @@ pub(crate) fn draw(
         0x2581..=0x2588 => {
             let eighths = (cp - 0x2580) as f32;
             frac(0.0, 1.0 - eighths / 8.0, 1.0, 1.0, 1.0);
-        },
+        }
         0x2589..=0x258F => {
             let eighths = (0x2590 - cp) as f32;
             frac(0.0, 0.0, eighths / 8.0, 1.0, 1.0);
-        },
+        }
         0x2590 => frac(0.5, 0.0, 1.0, 1.0, 1.0),
         0x2591 => frac(0.0, 0.0, 1.0, 1.0, 0.25),
         0x2592 => frac(0.0, 0.0, 1.0, 1.0, 0.5),
@@ -126,7 +158,7 @@ pub(crate) fn draw(
             if q & 0b0001 != 0 {
                 frac(0.5, 0.5, 1.0, 1.0, 1.0);
             }
-        },
+        }
         _ => return false,
     }
     true

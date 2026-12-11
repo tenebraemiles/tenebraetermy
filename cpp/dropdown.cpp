@@ -48,8 +48,30 @@ UINT virtualKey(int key)
     case Qt::Key_Pause: return VK_PAUSE;
     case Qt::Key_Print: return VK_SNAPSHOT;
     case Qt::Key_ScrollLock: return VK_SCROLL;
+    case Qt::Key_CapsLock: return VK_CAPITAL;
+    case Qt::Key_NumLock: return VK_NUMLOCK;
     case Qt::Key_QuoteLeft:
     case Qt::Key_AsciiTilde: return VK_OEM_3; // the key left of 1 on US keyboards
+    case Qt::Key_Minus:
+    case Qt::Key_Underscore: return VK_OEM_MINUS;
+    case Qt::Key_Equal:
+    case Qt::Key_Plus: return VK_OEM_PLUS;
+    case Qt::Key_BracketLeft:
+    case Qt::Key_BraceLeft: return VK_OEM_4;
+    case Qt::Key_Backslash:
+    case Qt::Key_Bar: return VK_OEM_5;
+    case Qt::Key_BracketRight:
+    case Qt::Key_BraceRight: return VK_OEM_6;
+    case Qt::Key_Semicolon:
+    case Qt::Key_Colon: return VK_OEM_1;
+    case Qt::Key_Apostrophe:
+    case Qt::Key_QuoteDbl: return VK_OEM_7;
+    case Qt::Key_Comma:
+    case Qt::Key_Less: return VK_OEM_COMMA;
+    case Qt::Key_Period:
+    case Qt::Key_Greater: return VK_OEM_PERIOD;
+    case Qt::Key_Slash:
+    case Qt::Key_Question: return VK_OEM_2;
     }
     return 0;
 }
@@ -85,8 +107,9 @@ DropDownController::DropDownController(QObject *parent)
 DropDownController::~DropDownController()
 {
 #ifdef Q_OS_WIN
-    if (m_hotKeyFilter) {
+    if (m_hotKeyRegistered)
         UnregisterHotKey(nullptr, hotKeyId);
+    if (m_hotKeyFilter) {
         if (auto *dispatcher = QAbstractEventDispatcher::instance())
             dispatcher->removeNativeEventFilter(m_hotKeyFilter);
         delete m_hotKeyFilter;
@@ -106,12 +129,32 @@ bool DropDownController::available() const
 #endif
 }
 
+void DropDownController::updateLayerSize()
+{
+#ifdef TENEBRAETERMY_KDE
+    if (!m_window || !available())
+        return;
+    const QScreen *screen = m_window->screen();
+    if (!screen)
+        screen = QGuiApplication::primaryScreen();
+    if (!screen)
+        return;
+    auto *layer = LayerShellQt::Window::get(m_window);
+    const int height = qMax(120, screen->availableGeometry().height() * m_heightPercent / 100);
+    // Width 0: as wide as the anchors make it (the whole screen).
+    layer->setDesiredSize(QSize(0, height));
+    m_window->resize(screen->geometry().width(), height);
+#endif
+}
+
 bool DropDownController::setUp(QObject *object, int heightPercent)
 {
 #ifdef TENEBRAETERMY_KDE
     auto *window = qobject_cast<QWindow *>(object);
     if (!window || !available())
         return false;
+    m_window = window;
+    m_heightPercent = qBound(10, heightPercent, 100);
     auto *layer = LayerShellQt::Window::get(window);
     layer->setScope(QStringLiteral("tenebraetermy"));
     layer->setLayer(LayerShellQt::Window::LayerTop);
@@ -121,11 +164,8 @@ bool DropDownController::setUp(QObject *object, int heightPercent)
     layer->setExclusiveZone(0);
     layer->setKeyboardInteractivity(LayerShellQt::Window::KeyboardInteractivityOnDemand);
     layer->setWantsToBeOnActiveScreen(true);
-    const QScreen *screen = QGuiApplication::primaryScreen();
-    const int height = qMax(120, screen->availableGeometry().height() * qBound(10, heightPercent, 100) / 100);
-    // Width 0: as wide as the anchors make it (the whole screen).
-    layer->setDesiredSize(QSize(0, height));
-    window->resize(screen->geometry().width(), height);
+    connect(window, &QWindow::screenChanged, this, &DropDownController::updateLayerSize, Qt::UniqueConnection);
+    updateLayerSize();
     return true;
 #elif defined(Q_OS_WIN)
     // A borderless window above the others, not in the taskbar (Qt::Tool), placed at the top of
@@ -147,12 +187,14 @@ bool DropDownController::setUp(QObject *object, int heightPercent)
 
 void DropDownController::placeOnCurrentScreen()
 {
-    if (!m_window || m_window->isVisible())
+    if (!m_window || (m_window->isVisible() && m_window->isActive()))
         return;
     // The screen with the mouse pointer: where the user is working.
     QScreen *screen = QGuiApplication::screenAt(QCursor::pos());
     if (!screen)
         screen = QGuiApplication::primaryScreen();
+    if (!screen)
+        return;
     // The available area leaves out the taskbar.
     const QRect area = screen->availableGeometry();
     const int height = qMax(120, area.height() * m_heightPercent / 100);
@@ -168,7 +210,10 @@ bool DropDownController::setShortcut(const QString &sequence)
         m_action->setObjectName(QStringLiteral("toggle-drop-down"));
         m_action->setText(QStringLiteral("Show / Hide Tenebraetermy"));
         m_action->setProperty("componentDisplayName", QStringLiteral("Tenebraetermy"));
-        connect(m_action, &QAction::triggered, this, &DropDownController::toggled);
+        connect(m_action, &QAction::triggered, this, [this] {
+            updateLayerSize();
+            Q_EMIT toggled();
+        });
     }
     const QList<QKeySequence> keys{QKeySequence::fromString(sequence, QKeySequence::PortableText)};
     KGlobalAccel::self()->setDefaultShortcut(m_action, keys);
@@ -194,13 +239,28 @@ bool DropDownController::setShortcut(const QString &sequence)
         flags |= MOD_WIN;
 
     if (!m_hotKeyFilter) {
+        auto *dispatcher = QAbstractEventDispatcher::instance();
+        if (!dispatcher)
+            return false;
         m_hotKeyFilter = new HotKeyFilter(this);
-        QAbstractEventDispatcher::instance()->installNativeEventFilter(m_hotKeyFilter);
-    } else {
-        UnregisterHotKey(nullptr, hotKeyId);
+        dispatcher->installNativeEventFilter(m_hotKeyFilter);
     }
-    // Fails if another application has the same shortcut.
-    return RegisterHotKey(nullptr, hotKeyId, flags, key);
+
+    const bool hadPrevious = m_hotKeyRegistered;
+    const UINT prevFlags = m_hotKeyFlags;
+    const UINT prevCode = m_hotKeyCode;
+    if (hadPrevious)
+        UnregisterHotKey(nullptr, hotKeyId);
+
+    // Fails if another application has the same shortcut; restore the previous one if so.
+    if (RegisterHotKey(nullptr, hotKeyId, flags, key)) {
+        m_hotKeyRegistered = true;
+        m_hotKeyFlags = flags;
+        m_hotKeyCode = key;
+        return true;
+    }
+    m_hotKeyRegistered = hadPrevious && RegisterHotKey(nullptr, hotKeyId, prevFlags, prevCode);
+    return false;
 #else
     Q_UNUSED(sequence)
     return false;

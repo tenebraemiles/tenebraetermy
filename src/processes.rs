@@ -11,7 +11,7 @@ use windows_sys::Win32::System::Diagnostics::ToolHelp::{
 pub(crate) struct Process {
     pub pid: u32,
     pub parent: u32,
-    pub exe: String,
+    pub exe: Box<str>,
 }
 
 /// A recent snapshot, shared: every tab asks for its program each second (tab titles), and a
@@ -28,13 +28,13 @@ pub(crate) fn recent_snapshot() -> std::sync::Arc<Vec<Process>> {
             let list = Arc::new(snapshot());
             *cache = Some((Instant::now(), list.clone()));
             list
-        },
+        }
     }
 }
 
 /// All running processes, in the order the system lists them.
 pub(crate) fn snapshot() -> Vec<Process> {
-    let mut processes = Vec::new();
+    let mut processes = Vec::with_capacity(256);
     // SAFETY: the snapshot handle is checked, used only with the Process32 functions and closed;
     // the entry has its size set as the API requires.
     unsafe {
@@ -46,11 +46,25 @@ pub(crate) fn snapshot() -> Vec<Process> {
         entry.dwSize = size_of::<PROCESSENTRY32W>() as u32;
         let mut ok = Process32FirstW(snapshot, &mut entry) != 0;
         while ok {
-            let end = entry.szExeFile.iter().position(|&c| c == 0).unwrap_or(entry.szExeFile.len());
+            let end = entry
+                .szExeFile
+                .iter()
+                .position(|&c| c == 0)
+                .unwrap_or(entry.szExeFile.len());
+            let slice = &entry.szExeFile[..end];
+            let exe = if slice.iter().all(|&c| c < 128) {
+                let mut s = String::with_capacity(end);
+                for &c in slice {
+                    s.push(c as u8 as char);
+                }
+                s.into_boxed_str()
+            } else {
+                String::from_utf16_lossy(slice).into_boxed_str()
+            };
             processes.push(Process {
                 pid: entry.th32ProcessID,
                 parent: entry.th32ParentProcessID,
-                exe: String::from_utf16_lossy(&entry.szExeFile[..end]),
+                exe,
             });
             ok = Process32NextW(snapshot, &mut entry) != 0;
         }
@@ -62,7 +76,9 @@ pub(crate) fn snapshot() -> Vec<Process> {
 /// Helpers that run next to console programs and aren't what the user started (`wslhost.exe`: next to
 /// `wsl.exe`, whose Linux programs Windows can't see).
 fn is_console_helper(exe: &str) -> bool {
-    ["conhost.exe", "OpenConsole.exe", "wslhost.exe"].iter().any(|helper| exe.eq_ignore_ascii_case(helper))
+    ["conhost.exe", "OpenConsole.exe", "wslhost.exe"]
+        .iter()
+        .any(|helper| exe.eq_ignore_ascii_case(helper))
 }
 
 /// The program `shell` is running: following the newest child down to the last one (e.g.
@@ -72,7 +88,10 @@ pub(crate) fn foreground(processes: &[Process], shell: u32) -> u32 {
     // Bounded, in case the system's parent ids form a loop (ids are reused).
     for _ in 0..64 {
         // The system lists newer processes later.
-        let child = processes.iter().rev().find(|p| p.parent == current && p.pid != current && !is_console_helper(&p.exe));
+        let child = processes
+            .iter()
+            .rev()
+            .find(|p| p.parent == current && p.pid != current && !is_console_helper(&p.exe));
         match child {
             Some(child) => current = child.pid,
             None => break,
@@ -81,11 +100,18 @@ pub(crate) fn foreground(processes: &[Process], shell: u32) -> u32 {
     current
 }
 
-/// A process's name without ".exe", e.g. "vim".
+/// A process's name without ".exe" (case-insensitive), e.g. "vim".
 pub(crate) fn name(processes: &[Process], pid: u32) -> Option<String> {
-    let exe = &processes.iter().find(|p| p.pid == pid)?.exe;
-    let name = exe.strip_suffix(".exe").or_else(|| exe.strip_suffix(".EXE")).unwrap_or(exe);
-    Some(name.to_owned()).filter(|n| !n.is_empty())
+    let exe: &str = &processes.iter().find(|p| p.pid == pid)?.exe;
+    let stem = if exe.len() >= 4
+        && exe.is_char_boundary(exe.len() - 4)
+        && exe[exe.len() - 4..].eq_ignore_ascii_case(".exe")
+    {
+        &exe[..exe.len() - 4]
+    } else {
+        exe
+    };
+    Some(stem.to_owned()).filter(|n| !n.is_empty())
 }
 
 #[cfg(test)]
@@ -93,7 +119,11 @@ mod tests {
     use super::*;
 
     fn process(pid: u32, parent: u32, exe: &str) -> Process {
-        Process { pid, parent, exe: exe.to_owned() }
+        Process {
+            pid,
+            parent,
+            exe: exe.into(),
+        }
     }
 
     #[test]
@@ -103,7 +133,7 @@ mod tests {
             process(11, 10, "conhost.exe"),
             process(12, 10, "git.exe"),
             process(13, 10, "cmd.exe"),
-            process(14, 13, "vim.exe"),
+            process(14, 13, "vim.Exe"),
         ];
         assert_eq!(foreground(&list, 10), 14);
         assert_eq!(name(&list, 14).as_deref(), Some("vim"));
@@ -119,7 +149,10 @@ mod tests {
         for _ in 0..20 {
             count = snapshot().len();
         }
-        println!("process snapshot: {:.2} ms ({count} processes)", start.elapsed().as_secs_f64() * 1000.0 / 20.0);
+        println!(
+            "process snapshot: {:.2} ms ({count} processes)",
+            start.elapsed().as_secs_f64() * 1000.0 / 20.0
+        );
     }
 
     #[test]

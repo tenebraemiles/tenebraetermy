@@ -72,7 +72,11 @@ pub(crate) fn encode_key(key: i32, mods: Mods, text: &str, mode: TermMode) -> Op
     };
     // Tilde keys: CSI n ~ / CSI n;m ~.
     let tilde = |n: u8| -> Vec<u8> {
-        if m > 1 { format!("\x1b[{n};{m}~").into_bytes() } else { format!("\x1b[{n}~").into_bytes() }
+        if m > 1 {
+            format!("\x1b[{n};{m}~").into_bytes()
+        } else {
+            format!("\x1b[{n}~").into_bytes()
+        }
     };
     let alt_prefix = |mut bytes: Vec<u8>| -> Vec<u8> {
         if mods.alt() {
@@ -103,23 +107,36 @@ pub(crate) fn encode_key(key: i32, mods: Mods, text: &str, mode: TermMode) -> Op
             if n < 4 {
                 // F1-F4: SS3 P..S / CSI 1;m P..S.
                 let c = (b'P' + n as u8) as char;
-                if m > 1 { format!("\x1b[1;{m}{c}").into_bytes() } else { format!("\x1bO{c}").into_bytes() }
+                if m > 1 {
+                    format!("\x1b[1;{m}{c}").into_bytes()
+                } else {
+                    format!("\x1bO{c}").into_bytes()
+                }
             } else {
                 tilde([15, 17, 18, 19, 20, 21, 23, 24][n - 4])
             }
-        },
+        }
+        // AltGr on Windows and international keyboard layouts arrives as Ctrl+Alt with printable
+        // composed text (e.g. `@`, `\`, `{`, `€`). Send the composed text literally.
+        _ if mods.ctrl()
+            && mods.alt()
+            && !text.is_empty()
+            && !text.chars().any(|c| c.is_control()) =>
+        {
+            text.as_bytes().to_vec()
+        }
         // Printable keys: Qt key codes for ASCII equal the (uppercase) character.
         _ if mods.ctrl() && (0x20..0x7f).contains(&key) => {
             let code = control_code(char::from(key as u8))?;
             alt_prefix(vec![code])
-        },
+        }
         _ => {
             // Drop control characters Qt may synthesize; everything else is literal text.
             if text.is_empty() || text.chars().all(|c| c.is_control()) {
                 return None;
             }
             alt_prefix(text.as_bytes().to_vec())
-        },
+        }
     };
     Some(bytes)
 }
@@ -142,13 +159,40 @@ fn control_code(c: char) -> Option<u8> {
 
 /// Prepare clipboard text for pasting, honoring bracketed paste mode.
 pub(crate) fn encode_paste(text: &str, mode: TermMode) -> Vec<u8> {
-    if mode.contains(TermMode::BRACKETED_PASTE) {
-        // Strip escape characters so pasted text can't terminate the bracket early.
-        let clean: String = text.chars().filter(|&c| c != '\x1b').collect();
-        format!("\x1b[200~{clean}\x1b[201~").into_bytes()
-    } else {
-        text.replace("\r\n", "\r").replace('\n', "\r").into_bytes()
+    let bracketed = mode.contains(TermMode::BRACKETED_PASTE);
+    let mut out = Vec::with_capacity(text.len() + if bracketed { 12 } else { 0 });
+    if bracketed {
+        out.extend_from_slice(b"\x1b[200~");
     }
+    let mut prev_cr = false;
+    let mut buf = [0u8; 4];
+    for c in text.chars() {
+        // Strip ESC and C1 CSI so pasted text can't terminate bracketed paste early.
+        if bracketed && (c == '\x1b' || c == '\u{009b}') {
+            prev_cr = false;
+            continue;
+        }
+        match c {
+            '\r' => {
+                out.push(b'\r');
+                prev_cr = true;
+            }
+            '\n' => {
+                if !prev_cr {
+                    out.push(b'\r');
+                }
+                prev_cr = false;
+            }
+            _ => {
+                prev_cr = false;
+                out.extend_from_slice(c.encode_utf8(&mut buf).as_bytes());
+            }
+        }
+    }
+    if bracketed {
+        out.extend_from_slice(b"\x1b[201~");
+    }
+    out
 }
 
 #[derive(Clone, Copy)]
@@ -190,7 +234,7 @@ pub(crate) fn encode_mouse(
                 return None;
             }
             (pressed.unwrap_or(3) + 32, false)
-        },
+        }
         MouseAction::WheelUp => (64, false),
         MouseAction::WheelDown => (65, false),
     };
@@ -215,16 +259,23 @@ pub(crate) fn encode_mouse(
             return None;
         }
         let code = if release { 3 + (code & !3) } else { code };
-        Some(vec![0x1b, b'[', b'M', 32 + code, 32 + x as u8, 32 + y as u8])
+        Some(vec![
+            0x1b,
+            b'[',
+            b'M',
+            32 + code,
+            32 + x as u8,
+            32 + y as u8,
+        ])
     }
 }
 
 /// Quote a path (or any word) for a POSIX shell, only when needed: `my file` → `'my file'`,
-/// `it's` → `'it'\''s'`. Plain names stay as they are.
+/// `it's` → `'it'\''s'`. Plain names stay as they are (leading `~` is quoted so it won't expand).
 #[cfg(not(windows))]
 pub(crate) fn shell_quote(word: &str) -> String {
     let plain = |c: char| c.is_alphanumeric() || "_-./:@%+=,~".contains(c);
-    if !word.is_empty() && word.chars().all(plain) {
+    if !word.is_empty() && !word.starts_with('~') && word.chars().all(plain) {
         word.to_owned()
     } else {
         format!("'{}'", word.replace('\'', "'\\''"))
@@ -236,6 +287,12 @@ pub(crate) fn shell_quote(word: &str) -> String {
 /// `` ` `` inside double quotes, so words with those get its single quotes (`'` doubled).
 #[cfg(windows)]
 pub(crate) fn shell_quote(word: &str) -> String {
+    let clean: std::borrow::Cow<'_, str> = if word.contains(['\r', '\n']) {
+        word.replace(['\r', '\n'], "").into()
+    } else {
+        word.into()
+    };
+    let word = clean.as_ref();
     let plain = |c: char| c.is_alphanumeric() || "_-./\\:+=~".contains(c);
     if !word.is_empty() && word.chars().all(plain) {
         word.to_owned()
@@ -257,12 +314,30 @@ mod tests {
     #[test]
     fn keys() {
         assert_eq!(key('C' as i32, qt::CONTROL, "\x03"), Some(vec![3]));
+        assert_eq!(
+            key('C' as i32, qt::CONTROL | qt::ALT, "\x03"),
+            Some(vec![0x1b, 3])
+        );
+        assert_eq!(
+            key('@' as i32, qt::CONTROL | qt::ALT, "@"),
+            Some(b"@".to_vec())
+        );
+        assert_eq!(
+            key(0x20ac, qt::CONTROL | qt::ALT, "€"),
+            Some("€".as_bytes().to_vec())
+        );
         assert_eq!(key('a' as i32 - 32, 0, "a"), Some(b"a".to_vec()));
         assert_eq!(key('X' as i32, qt::ALT, "x"), Some(b"\x1bx".to_vec()));
         assert_eq!(key(qt::KEY_UP, 0, ""), Some(b"\x1b[A".to_vec()));
-        assert_eq!(key(qt::KEY_UP, qt::CONTROL, ""), Some(b"\x1b[1;5A".to_vec()));
+        assert_eq!(
+            key(qt::KEY_UP, qt::CONTROL, ""),
+            Some(b"\x1b[1;5A".to_vec())
+        );
         assert_eq!(key(qt::KEY_F1 + 4, 0, ""), Some(b"\x1b[15~".to_vec()));
-        assert_eq!(key(qt::KEY_BACKTAB, qt::SHIFT, ""), Some(b"\x1b[Z".to_vec()));
+        assert_eq!(
+            key(qt::KEY_BACKTAB, qt::SHIFT, ""),
+            Some(b"\x1b[Z".to_vec())
+        );
         assert_eq!(key(qt::KEY_RETURN, 0, "\r"), Some(b"\r".to_vec()));
         assert_eq!(key(0x0100_0020, qt::SHIFT, ""), None); // Shift alone
         assert_eq!(
@@ -271,11 +346,26 @@ mod tests {
         );
     }
 
+    #[test]
+    fn paste_sanitizes_and_normalizes_newlines() {
+        assert_eq!(
+            encode_paste("a\r\nb\nc\x1b[201~\u{009b}201~d", TermMode::BRACKETED_PASTE),
+            b"\x1b[200~a\rb\rc[201~201~d\x1b[201~"
+        );
+        assert_eq!(encode_paste("a\r\nb\nc", TermMode::empty()), b"a\rb\rc");
+    }
+
     #[cfg(windows)]
     #[test]
     fn shell_quoting() {
-        assert_eq!(shell_quote(r"C:\Users\me\notes.txt"), r"C:\Users\me\notes.txt");
-        assert_eq!(shell_quote(r"C:\My Photos\a b.png"), r#""C:\My Photos\a b.png""#);
+        assert_eq!(
+            shell_quote(r"C:\Users\me\notes.txt"),
+            r"C:\Users\me\notes.txt"
+        );
+        assert_eq!(
+            shell_quote(r"C:\My Photos\a b.png"),
+            r#""C:\My Photos\a b.png""#
+        );
         assert_eq!(shell_quote("it's"), "\"it's\"");
         assert_eq!(shell_quote("$(rm x)"), "'$(rm x)'");
         assert_eq!(shell_quote("a'$b"), "'a''$b'");
@@ -287,7 +377,12 @@ mod tests {
     #[test]
     fn shell_quoting() {
         assert_eq!(shell_quote("/home/user/notes.txt"), "/home/user/notes.txt");
-        assert_eq!(shell_quote("/tmp/My Photos/a b.png"), "'/tmp/My Photos/a b.png'");
+        assert_eq!(
+            shell_quote("/tmp/My Photos/a b.png"),
+            "'/tmp/My Photos/a b.png'"
+        );
+        assert_eq!(shell_quote("~user"), "'~user'");
+        assert_eq!(shell_quote("backup~"), "backup~");
         assert_eq!(shell_quote("it's"), "'it'\\''s'");
         assert_eq!(shell_quote("$(rm -rf ~)"), "'$(rm -rf ~)'");
         assert_eq!(shell_quote("Ünïcode.txt"), "Ünïcode.txt");

@@ -111,11 +111,16 @@ impl Terminal {
         startup: &Startup,
         options: TermOptions,
     ) -> std::io::Result<Self> {
-        tty::setup_env();
+        let term = Arc::new(FairMutex::new(Term::new(
+            options.config(),
+            &size,
+            proxy.clone(),
+        )));
 
-        let term = Arc::new(FairMutex::new(Term::new(options.config(), &size, proxy.clone())));
-
-        let shell = startup_shell(startup.command.as_deref(), startup.working_directory.as_deref());
+        let shell = startup_shell(
+            startup.command.as_deref(),
+            startup.working_directory.as_deref(),
+        );
         let working_directory = startup
             .working_directory
             .clone()
@@ -127,12 +132,18 @@ impl Terminal {
             working_directory,
             drain_on_exit: true,
             // Lets programs and shell-integration scripts know which terminal they run in.
-            env: [("TERM_PROGRAM".to_owned(), "tenebraetermy".to_owned())].into_iter().collect(),
+            env: [("TERM_PROGRAM".to_owned(), "tenebraetermy".to_owned())]
+                .into_iter()
+                .collect(),
             // The command line goes to CreateProcess as it is (see `startup_shell`).
             #[cfg(windows)]
             escape_args: false,
         };
-        let pty = tty::new(&pty_options, Self::window_size(size, (cell_width, cell_height)), 0)?;
+        let pty = tty::new(
+            &pty_options,
+            Self::window_size(size, (cell_width, cell_height)),
+            0,
+        )?;
         #[cfg(unix)]
         let (shell_pid, pty_file) = (pty.child().id(), pty.file().try_clone().ok());
         #[cfg(windows)]
@@ -140,9 +151,13 @@ impl Terminal {
 
         // The shell's output goes through the shell-integration scanner (OSC 7 and 133).
         let shell = Arc::new(ShellState::default());
-        shell.cell.store(u64::from(cell_width) << 32 | u64::from(cell_height), std::sync::atomic::Ordering::Relaxed);
+        shell.cell.store(
+            u64::from(cell_width) << 32 | u64::from(cell_height),
+            std::sync::atomic::Ordering::Relaxed,
+        );
         let pty = IntegratedPty::new(pty, shell.clone())?;
-        let event_loop = EventLoop::new(term.clone(), proxy, pty, pty_options.drain_on_exit, false)?;
+        let event_loop =
+            EventLoop::new(term.clone(), proxy, pty, pty_options.drain_on_exit, false)?;
         let notifier = Notifier(event_loop.channel());
         event_loop.spawn();
 
@@ -212,7 +227,10 @@ impl Terminal {
         self.size = size;
         self.cell = (cell_width, cell_height);
         // Images are sized in cells of this size.
-        self.shell.cell.store(u64::from(cell_width) << 32 | u64::from(cell_height), std::sync::atomic::Ordering::Relaxed);
+        self.shell.cell.store(
+            u64::from(cell_width) << 32 | u64::from(cell_height),
+            std::sync::atomic::Ordering::Relaxed,
+        );
         self.term.lock().resize(size);
         let window_size = Self::window_size(size, self.cell);
         if let Some(notifier) = &mut self.notifier {
@@ -232,16 +250,43 @@ impl Terminal {
     /// Name of the program running in the foreground, if it isn't the shell itself
     /// (e.g. "vim" while vim is open), read from the PTY's foreground process group.
     pub(crate) fn foreground_program(&self) -> Option<String> {
-        let pgid = self.foreground_group()?;
-        if pgid == self.shell_pid {
-            return None;
+        #[cfg(windows)]
+        {
+            if self.shell_pid == 0 {
+                return None;
+            }
+            let snapshot = crate::processes::recent_snapshot();
+            let pid = crate::processes::foreground(&snapshot, self.shell_pid);
+            if pid == self.shell_pid {
+                return None;
+            }
+            crate::processes::name(&snapshot, pid)
         }
-        process_name(pgid)
+        #[cfg(not(windows))]
+        {
+            let pgid = self.foreground_group()?;
+            if pgid == self.shell_pid {
+                return None;
+            }
+            process_name(pgid)
+        }
     }
 
     /// Name of the foreground process, including the shell itself at its prompt.
     pub(crate) fn foreground_process_name(&self) -> Option<String> {
-        process_name(self.foreground_group()?)
+        #[cfg(windows)]
+        {
+            if self.shell_pid == 0 {
+                return None;
+            }
+            let snapshot = crate::processes::recent_snapshot();
+            let pid = crate::processes::foreground(&snapshot, self.shell_pid);
+            crate::processes::name(&snapshot, pid)
+        }
+        #[cfg(not(windows))]
+        {
+            process_name(self.foreground_group()?)
+        }
     }
 
     #[cfg(unix)]
@@ -250,12 +295,6 @@ impl Terminal {
         // SAFETY: tcgetpgrp only reads the terminal's foreground process group.
         let pgid = unsafe { libc::tcgetpgrp(pty.as_raw_fd()) };
         (pgid > 0).then_some(pgid as u32)
-    }
-
-    /// Windows has no foreground process group: the shell's newest descendant (`processes`).
-    #[cfg(windows)]
-    fn foreground_group(&self) -> Option<u32> {
-        (self.shell_pid != 0).then(|| crate::processes::foreground(&crate::processes::recent_snapshot(), self.shell_pid))
     }
 
     /// The shell's current working directory: what it reported (OSC 7), else on Linux
@@ -267,9 +306,16 @@ impl Terminal {
         // The folder the shell reported (OSC 7) if it did, as it's the shell's own idea of it
         // (symbolic links kept); otherwise the shell process's folder.
         // (On Windows also a WSL tab's Linux folder, which isn't a folder Windows has.)
-        let reported = self.shell.directory.lock().unwrap().clone().filter(|dir| dir.is_dir() || is_linux_folder(dir));
+        let reported = self
+            .shell
+            .directory
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+            .filter(|dir| dir.is_dir() || is_linux_folder(dir));
         #[cfg(target_os = "linux")]
-        let reported = reported.or_else(|| std::fs::read_link(format!("/proc/{}/cwd", self.shell_pid)).ok());
+        let reported =
+            reported.or_else(|| std::fs::read_link(format!("/proc/{}/cwd", self.shell_pid)).ok());
         reported
     }
 
@@ -286,17 +332,48 @@ fn is_linux_folder(dir: &std::path::Path) -> bool {
     cfg!(windows) && dir.to_str().is_some_and(|d| d.starts_with('/'))
 }
 
-/// A process's command name (Linux: /proc/<pid>/comm).
+/// A process's command name (Linux: /proc/<pgid>/comm, falling back to scanning /proc/*/stat
+/// if the process group leader exited while another member is still running).
 #[cfg(target_os = "linux")]
-fn process_name(pid: u32) -> Option<String> {
-    let name = std::fs::read_to_string(format!("/proc/{pid}/comm")).ok()?;
-    Some(name.trim().to_owned()).filter(|n| !n.is_empty())
-}
-
-/// A process's executable name without ".exe".
-#[cfg(windows)]
-fn process_name(pid: u32) -> Option<String> {
-    crate::processes::name(&crate::processes::recent_snapshot(), pid)
+fn process_name(pgid: u32) -> Option<String> {
+    if let Ok(name) = std::fs::read_to_string(format!("/proc/{pgid}/comm")) {
+        let trimmed = name.trim();
+        if !trimmed.is_empty() {
+            return Some(trimmed.to_owned());
+        }
+    }
+    let entries = std::fs::read_dir("/proc").ok()?;
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(pid_str) = name.to_str() else {
+            continue;
+        };
+        if !pid_str.bytes().all(|b| b.is_ascii_digit()) {
+            continue;
+        }
+        let Ok(stat) = std::fs::read_to_string(entry.path().join("stat")) else {
+            continue;
+        };
+        let Some(open) = stat.find('(') else { continue };
+        let Some(close) = stat.rfind(')') else {
+            continue;
+        };
+        if close <= open {
+            continue;
+        }
+        // Fields after `)` are: state(0), ppid(1), pgrp(2), ...
+        let pgrp = stat[close + 1..]
+            .split_whitespace()
+            .nth(2)
+            .and_then(|s| s.parse::<u32>().ok());
+        if pgrp == Some(pgid) {
+            let comm = stat[open + 1..close].trim();
+            if !comm.is_empty() {
+                return Some(comm.to_owned());
+            }
+        }
+    }
+    None
 }
 
 #[cfg(not(any(target_os = "linux", windows)))]
@@ -306,9 +383,24 @@ fn process_name(_pid: u32) -> Option<String> {
 
 /// What the PTY runs: the profile's command, or `None` for the login shell ($SHELL).
 #[cfg(unix)]
-fn startup_shell(command: Option<&str>, _directory: Option<&std::path::Path>) -> Option<tty::Shell> {
-    // `exec` so the command replaces the helper shell and gets the terminal's signals.
-    command.map(|command| tty::Shell::new("/bin/sh".to_owned(), vec!["-c".to_owned(), format!("exec {command}")]))
+fn startup_shell(
+    command: Option<&str>,
+    _directory: Option<&std::path::Path>,
+) -> Option<tty::Shell> {
+    command.map(|command| {
+        let trimmed = command.trim();
+        // Use `exec` for simple single commands so the target replaces `/bin/sh` and receives signals
+        // directly; leave compound shell expressions (pipelines, lists, subshells, redirections) intact.
+        let simple = !trimmed.is_empty()
+            && !trimmed.starts_with("exec ")
+            && !trimmed.contains([';', '&', '|', '(', ')', '<', '>', '\n', '\r', '`']);
+        let arg = if simple {
+            format!("exec {trimmed}")
+        } else {
+            command.to_owned()
+        };
+        tty::Shell::new("/bin/sh".to_owned(), vec!["-c".to_owned(), arg])
+    })
 }
 
 /// What the PTY runs: the profile's command line as it is (CreateProcess looks the program up in
@@ -318,7 +410,10 @@ fn startup_shell(command: Option<&str>, directory: Option<&std::path::Path>) -> 
     let command = command.map_or_else(default_shell, str::to_owned);
     // WSL: its shell gets the integration too (src/wsl.rs).
     let command = crate::wsl::with_integration(&command, directory).unwrap_or(command);
-    Some(tty::Shell::new(with_powershell_integration(command), Vec::new()))
+    Some(tty::Shell::new(
+        with_powershell_integration(command),
+        Vec::new(),
+    ))
 }
 
 /// PowerShell started as it is (`pwsh`, `powershell.exe`, a quoted path to one; no arguments)
@@ -329,14 +424,18 @@ fn startup_shell(command: Option<&str>, directory: Option<&std::path::Path>) -> 
 #[cfg(windows)]
 fn with_powershell_integration(command: String) -> String {
     use base64::Engine;
+    use std::sync::LazyLock;
 
     const SCRIPT: &str = include_str!("../shell-integration/tenebraetermy.ps1");
+    static ENCODED: LazyLock<String> = LazyLock::new(|| {
+        let utf16: Vec<u8> = SCRIPT.encode_utf16().flat_map(u16::to_le_bytes).collect();
+        base64::engine::general_purpose::STANDARD.encode(utf16)
+    });
+
     if !is_plain_powershell(&command) {
         return command;
     }
-    let utf16: Vec<u8> = SCRIPT.encode_utf16().flat_map(u16::to_le_bytes).collect();
-    let encoded = base64::engine::general_purpose::STANDARD.encode(utf16);
-    format!("{command} -NoLogo -NoExit -EncodedCommand {encoded}")
+    format!("{command} -NoLogo -NoExit -EncodedCommand {}", &*ENCODED)
 }
 
 #[cfg(windows)]
@@ -350,7 +449,11 @@ fn is_plain_powershell(command: &str) -> bool {
         None if command.contains(char::is_whitespace) => return false,
         None => command,
     };
-    let name = program.rsplit(['\\', '/']).next().unwrap_or(program).to_ascii_lowercase();
+    let name = program
+        .rsplit(['\\', '/'])
+        .next()
+        .unwrap_or(program)
+        .to_ascii_lowercase();
     ["pwsh", "pwsh.exe", "powershell", "powershell.exe"].contains(&name.as_str())
 }
 
@@ -362,12 +465,18 @@ mod tests {
     fn integrates_only_plain_powershell() {
         assert!(is_plain_powershell("pwsh.exe"));
         assert!(is_plain_powershell(" powershell "));
-        assert!(is_plain_powershell(r#""C:\Program Files\PowerShell\7\pwsh.exe""#));
-        assert!(is_plain_powershell(r"C:\Windows\System32\WindowsPowerShell\v1.0\PowerShell.exe"));
+        assert!(is_plain_powershell(
+            r#""C:\Program Files\PowerShell\7\pwsh.exe""#
+        ));
+        assert!(is_plain_powershell(
+            r"C:\Windows\System32\WindowsPowerShell\v1.0\PowerShell.exe"
+        ));
         assert!(!is_plain_powershell("pwsh -NoProfile"));
         assert!(!is_plain_powershell("cmd.exe"));
         assert!(!is_plain_powershell("wsl.exe -d archlinux --cd ~"));
-        assert!(!is_plain_powershell(r#""C:\Program Files\Git\bin\bash.exe" --login -i"#));
+        assert!(!is_plain_powershell(
+            r#""C:\Program Files\Git\bin\bash.exe" --login -i"#
+        ));
 
         let line = with_powershell_integration("pwsh.exe".to_owned());
         assert!(line.starts_with("pwsh.exe -NoLogo -NoExit -EncodedCommand "));
@@ -381,8 +490,21 @@ mod tests {
 /// otherwise the Windows PowerShell that comes with the system.
 #[cfg(windows)]
 pub(crate) fn default_shell() -> String {
-    let in_path = |name: &str| {
-        std::env::var_os("PATH").is_some_and(|path| std::env::split_paths(&path).any(|dir| dir.join(name).is_file()))
-    };
-    if in_path("pwsh.exe") { "pwsh.exe" } else { "powershell.exe" }.to_owned()
+    use std::sync::OnceLock;
+    static DEFAULT: OnceLock<String> = OnceLock::new();
+    DEFAULT
+        .get_or_init(|| {
+            let in_path = |name: &str| {
+                std::env::var_os("PATH").is_some_and(|path| {
+                    std::env::split_paths(&path).any(|dir| dir.join(name).is_file())
+                })
+            };
+            if in_path("pwsh.exe") {
+                "pwsh.exe"
+            } else {
+                "powershell.exe"
+            }
+            .to_owned()
+        })
+        .clone()
 }

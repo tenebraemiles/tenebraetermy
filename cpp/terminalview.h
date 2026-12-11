@@ -4,6 +4,7 @@
 // Terminal state, fonts and geometry come from the Rust `TerminalSession`.
 #pragma once
 
+#include <QtCore/QMetaObject>
 #include <QtQml/qqmlregistration.h>
 #include <QtQuick/QQuickRhiItem>
 
@@ -66,6 +67,7 @@ private:
     void updateLinkPointer(Qt::KeyboardModifiers modifiers);
 
     TerminalSession *m_session;
+    QMetaObject::Connection m_screenConn;
     bool m_hidePointerWhileTyping = true;
     bool m_pointerHidden = false;
     bool m_overLink = false;

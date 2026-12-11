@@ -3,9 +3,63 @@
 #include <QtCore/QVariantMap>
 
 #ifdef Q_OS_WIN
+#include <QtCore/QPointer>
 #include <QtCore/QTimer>
 #include <QtWidgets/QApplication>
 #include <QtWidgets/QSystemTrayIcon>
+
+namespace {
+// One tray icon shared by all windows on Windows, so multiple windows don't duplicate tray icons.
+class SharedTray : public QObject
+{
+public:
+    static SharedTray *instance()
+    {
+        static QPointer<SharedTray> tray;
+        if (!tray)
+            tray = new SharedTray(QApplication::instance());
+        return tray;
+    }
+
+    void show(DesktopNotifications *owner, const QString &key, const QString &title, const QString &body)
+    {
+        if (!QSystemTrayIcon::isSystemTrayAvailable())
+            return;
+        if (!m_tray) {
+            m_tray = new QSystemTrayIcon(QApplication::windowIcon(), this);
+            m_tray->setToolTip(QApplication::applicationDisplayName());
+            m_hideTray = new QTimer(this);
+            m_hideTray->setSingleShot(true);
+            m_hideTray->setInterval(60 * 1000);
+            connect(m_hideTray, &QTimer::timeout, m_tray, &QSystemTrayIcon::hide);
+            const auto open = [this] {
+                m_hideTray->stop();
+                m_tray->hide();
+                if (m_owner)
+                    Q_EMIT m_owner->activated(m_lastKey);
+            };
+            connect(m_tray, &QSystemTrayIcon::messageClicked, this, open);
+            connect(m_tray, &QSystemTrayIcon::activated, this, [open](QSystemTrayIcon::ActivationReason reason) {
+                if (reason == QSystemTrayIcon::Trigger)
+                    open();
+            });
+        }
+        m_owner = owner;
+        m_lastKey = key;
+        m_tray->show();
+        m_tray->showMessage(title, body, QApplication::windowIcon());
+        m_hideTray->start();
+    }
+
+private:
+    explicit SharedTray(QObject *parent) : QObject(parent) {}
+
+    QSystemTrayIcon *m_tray = nullptr;
+    QTimer *m_hideTray = nullptr;
+    QPointer<DesktopNotifications> m_owner;
+    QString m_lastKey;
+};
+}
 #else
 #include <QtDBus/QDBusConnection>
 #include <QtDBus/QDBusMessage>
@@ -13,6 +67,7 @@
 #include <QtDBus/QDBusPendingReply>
 
 namespace {
+constexpr int maxTrackedNotifications = 256;
 const QString service = QStringLiteral("org.freedesktop.Notifications");
 const QString path = QStringLiteral("/org/freedesktop/Notifications");
 const QString interface = QStringLiteral("org.freedesktop.Notifications");
@@ -38,30 +93,7 @@ DesktopNotifications::DesktopNotifications(QObject *parent)
 // icon is in the tray only while the last message can still be clicked.
 void DesktopNotifications::notify(const QString &key, const QString &title, const QString &body)
 {
-    if (!QSystemTrayIcon::isSystemTrayAvailable())
-        return;
-    if (!m_tray) {
-        m_tray = new QSystemTrayIcon(QApplication::windowIcon(), this);
-        m_tray->setToolTip(QApplication::applicationDisplayName());
-        m_hideTray = new QTimer(this);
-        m_hideTray->setSingleShot(true);
-        m_hideTray->setInterval(60 * 1000);
-        connect(m_hideTray, &QTimer::timeout, m_tray, &QSystemTrayIcon::hide);
-        const auto open = [this] {
-            m_hideTray->stop();
-            m_tray->hide();
-            Q_EMIT activated(m_lastKey);
-        };
-        connect(m_tray, &QSystemTrayIcon::messageClicked, this, open);
-        connect(m_tray, &QSystemTrayIcon::activated, this, [open](QSystemTrayIcon::ActivationReason reason) {
-            if (reason == QSystemTrayIcon::Trigger)
-                open();
-        });
-    }
-    m_lastKey = key;
-    m_tray->show();
-    m_tray->showMessage(title, body, QApplication::windowIcon());
-    m_hideTray->start();
+    SharedTray::instance()->show(this, key, title, body);
 }
 #else
 void DesktopNotifications::notify(const QString &key, const QString &title, const QString &body)
@@ -80,8 +112,15 @@ void DesktopNotifications::notify(const QString &key, const QString &title, cons
     auto *watcher = new QDBusPendingCallWatcher(QDBusConnection::sessionBus().asyncCall(message), this);
     connect(watcher, &QDBusPendingCallWatcher::finished, this, [this, key](QDBusPendingCallWatcher *call) {
         const QDBusPendingReply<uint> reply = *call;
-        if (reply.isValid())
-            m_keys.insert(reply.value(), key);
+        if (reply.isValid()) {
+            const uint id = reply.value();
+            if (!m_keys.contains(id)) {
+                while (m_keys.size() >= maxTrackedNotifications && !m_keyOrder.isEmpty())
+                    m_keys.remove(m_keyOrder.dequeue());
+                m_keyOrder.enqueue(id);
+            }
+            m_keys.insert(id, key);
+        }
         call->deleteLater();
     });
 }
@@ -97,11 +136,18 @@ void DesktopNotifications::onActivationToken(uint id, const QString &token)
 
 void DesktopNotifications::onActionInvoked(uint id, const QString &action)
 {
-    if (action == QLatin1String("default") && m_keys.contains(id))
-        Q_EMIT activated(m_keys.value(id));
+    if (!m_keys.contains(id))
+        return;
+    const QString key = m_keys.take(id);
+    m_keyOrder.removeOne(id);
+    if (action == QLatin1String("default"))
+        Q_EMIT activated(key);
+    else
+        qunsetenv("XDG_ACTIVATION_TOKEN");
 }
 
 void DesktopNotifications::onClosed(uint id, uint)
 {
-    m_keys.remove(id);
+    if (m_keys.remove(id))
+        m_keyOrder.removeOne(id);
 }

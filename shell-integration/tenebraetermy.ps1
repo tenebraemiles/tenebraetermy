@@ -7,18 +7,22 @@
 # between prompts (Ctrl+Shift+Up/Down), copying the last command's output (Ctrl+Shift+G),
 # "command finished" notifications and opening new tabs in the right folder.
 
-if ($global:__TenebraetermyLoaded -or $Host.Name -ne 'ConsoleHost') { return }
+if ((Test-Path variable:global:__TenebraetermyLoaded) -or $Host.Name -ne 'ConsoleHost') { return }
 $global:__TenebraetermyLoaded = $true
 
-$global:__TenebraetermyOriginalPrompt = $function:prompt
+$global:__TenebraetermyOriginalPrompt = if (Test-Path function:prompt) { $function:prompt } else { $null }
 # The command line that loads this script counts as already reported.
-$global:__TenebraetermyLastHistoryId = if ($MyInvocation.HistoryId -gt 0) { $MyInvocation.HistoryId } else { (Get-History -Count 1).Id }
-$global:__TenebraetermyLastError = if ($global:Error.Count) { $global:Error[0] }
+$__tenebraetermyHist = Get-History -Count 1
+$global:__TenebraetermyLastHistoryId = if ($MyInvocation.HistoryId -gt 0) { $MyInvocation.HistoryId } elseif ($__tenebraetermyHist) { $__tenebraetermyHist.Id } else { 0 }
+$global:__TenebraetermyLastError = if ($global:Error.Count) { $global:Error[0] } else { $null }
+$global:__TenebraetermyHostName = if ($env:COMPUTERNAME) { $env:COMPUTERNAME } elseif ($env:HOSTNAME) { $env:HOSTNAME } else { [System.Net.Dns]::GetHostName() }
 
 # The folder as a file:// URL path: C:\My Files -> /C:/My%20Files (UTF-8, percent-encoded).
 function global:__TenebraetermyUrlPath([string] $path) {
-    $out = [System.Text.StringBuilder]::new('/')
-    foreach ($byte in [System.Text.Encoding]::UTF8.GetBytes($path.Replace('\', '/'))) {
+    $normalized = $path.Replace('\', '/')
+    $prefix = if ($normalized.StartsWith('/')) { '' } else { '/' }
+    $out = [System.Text.StringBuilder]::new($prefix)
+    foreach ($byte in [System.Text.Encoding]::UTF8.GetBytes($normalized)) {
         $c = [char]$byte
         if ($byte -lt 128 -and $c -match '[A-Za-z0-9/._~:-]') { [void]$out.Append($c) }
         else { [void]$out.Append('%{0:X2}' -f $byte) }
@@ -29,16 +33,17 @@ function global:__TenebraetermyUrlPath([string] $path) {
 function global:prompt {
     # First, before anything changes them: how the last command went.
     $ok = $global:?
-    $exitCode = $global:LASTEXITCODE
+    $exitCode = if (Test-Path variable:global:LASTEXITCODE) { $global:LASTEXITCODE } else { $null }
     $e = [char]27; $bel = [char]7
     $marks = ''
 
     # A command ran if the history moved on (an empty line adds nothing). It failed with a
     # PowerShell error if there's a new one in $Error, otherwise with a program's exit code.
-    $lastError = if ($global:Error.Count) { $global:Error[0] }
+    $lastError = if ($global:Error.Count) { $global:Error[0] } else { $null }
     $newError = -not [object]::ReferenceEquals($lastError, $global:__TenebraetermyLastError)
     $global:__TenebraetermyLastError = $lastError
-    $historyId = (Get-History -Count 1).Id
+    $hist = Get-History -Count 1
+    $historyId = if ($hist) { $hist.Id } else { 0 }
     if ($historyId -ne $global:__TenebraetermyLastHistoryId) {
         $global:__TenebraetermyLastHistoryId = $historyId
         $status = if ($ok) { 0 } elseif (-not $newError -and $exitCode) { $exitCode } else { 1 }
@@ -48,14 +53,14 @@ function global:prompt {
     # The current folder, when it's one on this machine's drives (not a registry path or a share).
     $location = $executionContext.SessionState.Path.CurrentLocation
     if ($location.Provider.Name -eq 'FileSystem' -and -not $location.ProviderPath.StartsWith('\\')) {
-        $marks += "$e]7;file://$env:COMPUTERNAME$(__TenebraetermyUrlPath $location.ProviderPath)$bel"
+        $marks += "$e]7;file://$global:__TenebraetermyHostName$(__TenebraetermyUrlPath $location.ProviderPath)$bel"
     }
 
     # The original prompt (a theme's) sees the same $? and $LASTEXITCODE as without us.
-    $global:LASTEXITCODE = $exitCode
+    if ($null -ne $exitCode) { $global:LASTEXITCODE = $exitCode }
     if (-not $ok) { Write-Error '' -ErrorAction Ignore }
     $text = if ($global:__TenebraetermyOriginalPrompt) { & $global:__TenebraetermyOriginalPrompt } else { 'PS> ' }
-    $global:LASTEXITCODE = $exitCode
+    if ($null -ne $exitCode) { $global:LASTEXITCODE = $exitCode }
 
     "$marks$e]133;A$bel$(-join $text)$e]133;B$bel"
 }

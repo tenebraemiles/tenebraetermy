@@ -1,15 +1,13 @@
 // Desktop notifications through the freedesktop notification service (D-Bus), which KDE Plasma
-// and other desktops provide; on Windows, toasts from a tray icon. Clicking a notification emits
-// `activated` with the key it was sent with (e.g. a tab id).
+// and other desktops provide; on Windows, toasts from a single shared tray icon. Clicking a
+// notification emits `activated` with the key it was sent with (e.g. a tab id).
 #pragma once
 
 #include <QtCore/QHash>
 #include <QtCore/QObject>
+#include <QtCore/QQueue>
 #include <QtCore/QString>
 #include <QtQml/qqmlregistration.h>
-
-class QSystemTrayIcon;
-class QTimer;
 
 class DesktopNotifications : public QObject
 {
@@ -32,9 +30,5 @@ private Q_SLOTS:
 
 private:
     QHash<uint, QString> m_keys;
-#ifdef Q_OS_WIN
-    QSystemTrayIcon *m_tray = nullptr;
-    QTimer *m_hideTray = nullptr;
-    QString m_lastKey;
-#endif
+    QQueue<uint> m_keyOrder;
 };

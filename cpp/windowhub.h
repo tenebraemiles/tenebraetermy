@@ -30,16 +30,22 @@ public:
     Q_INVOKABLE QList<QObject *> windows() const;
     // Keep an object (a terminal being moved) alive until a new owner takes it.
     Q_INVOKABLE QObject *park(QObject *object);
+    // Delete a parked object that was never adopted (e.g. failed window open or early close).
+    Q_INVOKABLE void discardParked(QObject *object);
     // A session that never runs a shell, for the helpers every window uses (key sequences,
     // themes, profiles). Shared, so it outlives any window's terminals.
     Q_INVOKABLE TerminalSession *helperSession();
     // A window saved new settings: the others reload them.
     Q_INVOKABLE void announceSettingsChanged(QObject *source);
+    // A window saved SSH hosts: the others refresh only their SSH panel.
+    Q_INVOKABLE void announceSshHostsChanged(QObject *source);
 
 Q_SIGNALS:
     void settingsChanged(QObject *source);
+    void sshHostsChanged(QObject *source);
 
 private:
     QList<QPointer<QObject>> m_windows;
+    QList<QPointer<QObject>> m_parked;
     TerminalSession *m_helper = nullptr;
 };

@@ -12,18 +12,19 @@ use alacritty_terminal::grid::Dimensions;
 use alacritty_terminal::index::{Column, Direction, Line, Point};
 use alacritty_terminal::term::cell::Flags;
 use alacritty_terminal::term::search::{Match, RegexIter, RegexSearch};
-use alacritty_terminal::vte::ansi::{CursorShape, NamedColor, Rgb};
+use alacritty_terminal::vte::ansi::{Color, CursorShape, NamedColor, Rgb};
 
 use crate::atlas::{Atlas, AtlasFull};
 use crate::boxdraw;
 use crate::colors::{self, Palette};
 use cosmic_text::CacheKey;
 
-use crate::font::{CellMetrics, FontStyle, Fonts, ShapedGlyph};
+use crate::font::{CellMetrics, FontStyle, FontSystemGuard, Fonts, ShapedGlyph};
 
-const KIND_RECT: f32 = 0.0;
-const KIND_MASK: f32 = 1.0;
-const KIND_COLOR: f32 = 2.0;
+/// Encoded as UNormByte (0 -> 0.0, 128 -> ~0.5, 255 -> 1.0) in the shader.
+const KIND_RECT: u8 = 0;
+const KIND_MASK: u8 = 128;
+const KIND_COLOR: u8 = 255;
 
 /// Extra lines searched above and below the viewport, so matches that start off-screen (and wrap
 /// into view) are still highlighted.
@@ -31,27 +32,52 @@ const SEARCH_MARGIN_LINES: i32 = 50;
 /// Upper bound on highlighted matches per frame (e.g. a pattern matching every character).
 const MAX_VISIBLE_MATCHES: usize = 10_000;
 
-/// One quad. Must match the vertex layout in `terminalview.cpp` and `shaders/terminal.vert`.
+/// Exact conversion of an integer in `0..=2048` to IEEE 754 binary16 bits (for `Half4` UV attributes).
+#[inline]
+fn u16_to_f16(v: u16) -> u16 {
+    if v == 0 {
+        return 0;
+    }
+    let exp = 15 - v.leading_zeros() as u16;
+    let mantissa = if exp <= 10 {
+        (v << (10 - exp)) & 0x03ff
+    } else {
+        (v >> (exp - 10)) & 0x03ff
+    };
+    ((exp + 15) << 10) | mantissa
+}
+
+/// One quad (32 bytes, 16-byte aligned). Must match the vertex layout in `terminalview.cpp` and
+/// `shaders/terminal.vert`.
 #[repr(C)]
 #[derive(Clone, Copy)]
 pub(crate) struct Instance {
     pos: [f32; 2],
     size: [f32; 2],
-    uv_pos: [f32; 2],
-    uv_size: [f32; 2],
-    color: [f32; 4],
-    kind: f32,
+    /// `[uv_x, uv_y, uv_w, uv_h]` encoded as IEEE 754 binary16.
+    uv_rect: [u16; 4],
+    color: [u8; 4],
+    kind: u8,
+    _pad: [u8; 3],
 }
 
+const _: () = assert!(size_of::<Instance>() == 32);
+
 impl Instance {
+    #[inline]
     fn rect(x: f32, y: f32, w: f32, h: f32, color: Rgb) -> Self {
+        Self::rect_alpha(x, y, w, h, color, 255)
+    }
+
+    #[inline]
+    fn rect_alpha(x: f32, y: f32, w: f32, h: f32, color: Rgb, alpha: u8) -> Self {
         Self {
             pos: [x, y],
             size: [w, h],
-            uv_pos: [0.0; 2],
-            uv_size: [0.0; 2],
-            color: colors::to_f32(color),
+            uv_rect: [0; 4],
+            color: colors::to_rgba8(color, alpha),
             kind: KIND_RECT,
+            _pad: [0; 3],
         }
     }
 }
@@ -77,20 +103,23 @@ pub(crate) struct FrameBuilder {
     pub atlas: Atlas,
     pub clear_color: Rgb,
     /// Final instance list: backgrounds, then glyphs, then decorations and cursor.
-    /// While building it holds just the backgrounds (no separate buffer to copy from); the glyphs
-    /// and overlays are appended when the frame is done.
+    /// While building it holds just the backgrounds; glyphs and overlays are appended when done.
     pub instances: Vec<Instance>,
     glyphs: Vec<Instance>,
     overlays: Vec<Instance>,
     /// The current cell's glyphs, placed: atlas key and whole-pixel position (reused buffer).
     placed: Vec<(CacheKey, i32, i32)>,
-    /// Search matches in and around the viewport, in grid order.
+    /// Search matches intersecting the viewport, in grid order.
     matches: Vec<Match>,
     /// Draw ligatures (for fonts that have them, e.g. Fira Code): runs of symbols are shaped
     /// together.
     pub ligatures: bool,
-    /// This frame's ligature glyphs per visible cell (row, column), with their x offsets.
-    ligature_cells: HashMap<(i32, usize), Vec<(ShapedGlyph, f32)>>,
+    /// Scratch buffer for scanning symbol runs without allocating per punctuation character.
+    ligature_run: String,
+    /// Flat backing storage for this frame's ligature glyphs, indexed by `ligature_cells`.
+    ligature_glyphs: Vec<(ShapedGlyph, f32)>,
+    /// `(row, col) -> (start, len)` slice into `ligature_glyphs` (avoids per-cell `Vec` clones).
+    ligature_cells: HashMap<(i32, usize), (u32, u32)>,
 }
 
 impl FrameBuilder {
@@ -105,6 +134,8 @@ impl FrameBuilder {
             placed: Vec::new(),
             matches: Vec::new(),
             ligatures: false,
+            ligature_run: String::new(),
+            ligature_glyphs: Vec::new(),
             ligature_cells: HashMap::default(),
         }
     }
@@ -115,21 +146,40 @@ impl FrameBuilder {
 
     pub(crate) fn set_font_size(&mut self, px: f32) {
         self.fonts.set_size(px);
-        self.atlas.clear();
+        self.atlas.clear_and_shrink();
     }
 
     pub(crate) fn set_line_spacing(&mut self, px: f32) {
         self.fonts.set_line_spacing(px);
     }
 
-    pub(crate) fn set_font(&mut self, family: &str, px: f32) {
-        self.fonts.set_font(family, px);
-        self.atlas.clear();
+    /// Change font family and pixel size. Returns true if either changed.
+    pub(crate) fn set_font(&mut self, family: &str, px: f32) -> bool {
+        if self.fonts.set_font(family, px) {
+            self.atlas.clear_and_shrink();
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Release CPU frame buffers and atlas caches when a tab is hidden.
+    pub(crate) fn release_transient_memory(&mut self) {
+        self.instances = Vec::new();
+        self.glyphs = Vec::new();
+        self.overlays = Vec::new();
+        self.placed = Vec::new();
+        self.matches = Vec::new();
+        self.ligature_run = String::new();
+        self.ligature_glyphs = Vec::new();
+        self.ligature_cells = HashMap::default();
+        self.atlas.clear_and_shrink();
+        self.fonts.shrink_caches();
     }
 
     /// Raw bytes of the instance list, for upload to a GPU vertex buffer.
     pub(crate) fn instance_bytes(&self) -> &[u8] {
-        // SAFETY: Instance is repr(C) and made only of f32s, so it has no padding.
+        // SAFETY: Instance is repr(C) with all fields (including `_pad`) initialized.
         unsafe {
             std::slice::from_raw_parts(
                 self.instances.as_ptr().cast(),
@@ -139,59 +189,147 @@ impl FrameBuilder {
     }
 
     /// Build the frame from the terminal state. Call while holding the term lock.
-    pub(crate) fn build<T: EventListener>(&mut self, term: &Term<T>, palette: &Palette, options: FrameOptions<'_>) {
-        let FrameOptions { focused, padding, cursor_visible, search, search_focus, link } = options;
+    pub(crate) fn build<T: EventListener>(
+        &mut self,
+        term: &Term<T>,
+        palette: &Palette,
+        options: FrameOptions<'_>,
+    ) {
+        let FrameOptions {
+            focused,
+            padding,
+            cursor_visible,
+            search,
+            search_focus,
+            link,
+        } = options;
         self.atlas.clear_uploads();
         self.find_visible_matches(term, search);
-        if self.build_inner(term, palette, focused, padding, search_focus, cursor_visible, link).is_err() {
-            // Atlas overflowed: a bigger one if it can grow, and rebuild once.
-            self.atlas.grow_or_clear();
-            if self.build_inner(term, palette, focused, padding, search_focus, cursor_visible, link).is_err() {
-                log::warn!("glyph atlas too small for current frame");
+        // Take `matches` out once for the duration of `build()` and always restore it afterward,
+        // so an AtlasFull retry never loses search highlights.
+        let matches = std::mem::take(&mut self.matches);
+        let mut system_guard: Option<FontSystemGuard> = None;
+
+        // Up to 2 retries in case both the mask atlas and the color atlas overflow on one frame.
+        for attempt in 0..3 {
+            match self.build_inner(
+                term,
+                palette,
+                focused,
+                padding,
+                &matches,
+                search_focus,
+                cursor_visible,
+                link,
+                &mut system_guard,
+            ) {
+                Ok(()) => break,
+                Err(which) if attempt < 2 => {
+                    self.atlas.grow_or_clear(which);
+                }
+                Err(_) => {
+                    log::warn!("glyph atlas too small for current frame");
+                    break;
+                }
             }
         }
+        drop(system_guard);
+        self.matches = matches;
         self.instances.extend_from_slice(&self.glyphs);
         self.instances.extend_from_slice(&self.overlays);
     }
 
-    /// With ligatures on: find runs of two or more ASCII symbols in the visible rows (same style,
-    /// one cell each) and the cells the font draws ligatures for.
-    fn find_ligatures<T>(&mut self, term: &Term<T>, offset: i32) {
+    /// With ligatures on: find runs of two or more ASCII symbols in the visible rows with identical
+    /// visual attributes (style, colors, cursor/selection/search state) and record their glyphs.
+    #[allow(clippy::too_many_arguments)]
+    fn find_ligatures<T>(
+        &mut self,
+        term: &Term<T>,
+        offset: i32,
+        cursor_point: Point,
+        block_cursor_active: bool,
+        selection: Option<alacritty_terminal::selection::SelectionRange>,
+        matches: &[Match],
+        focus: Option<&Match>,
+        system_guard: &mut Option<FontSystemGuard>,
+    ) {
         self.ligature_cells.clear();
+        self.ligature_glyphs.clear();
         if !self.ligatures {
             return;
         }
         let grid = term.grid();
         let columns = grid.columns();
+        let mut next_match = 0usize;
+
         for row in 0..grid.screen_lines() as i32 {
-            let line = &grid[Line(row - offset)];
+            let line_idx = Line(row - offset);
+            let line = &grid[line_idx];
             let mut col = 0;
             while col < columns {
-                let symbol = |c: usize| {
+                let point = Point::new(line_idx, Column(col));
+                while next_match < matches.len() && *matches[next_match].end() < point {
+                    next_match += 1;
+                }
+
+                let cell_key = |c: usize, nm: usize| {
                     let cell = &line[Column(c)];
-                    (cell.c.is_ascii_punctuation()
-                        && cell.zerowidth().is_none()
-                        && !cell.flags.intersects(Flags::WIDE_CHAR | Flags::HIDDEN))
-                    .then(|| FontStyle::new(cell.flags.contains(Flags::BOLD), cell.flags.contains(Flags::ITALIC)))
+                    if !cell.c.is_ascii_punctuation()
+                        || cell.zerowidth().is_some()
+                        || cell.flags.intersects(Flags::WIDE_CHAR | Flags::HIDDEN)
+                    {
+                        return None;
+                    }
+                    let pt = Point::new(line_idx, Column(c));
+                    // Break ligature runs at block cursor so the cursor never hides/recolors
+                    // neighboring cells of a multi-cell ligature.
+                    if block_cursor_active && pt == cursor_point {
+                        return None;
+                    }
+                    let in_sel = selection.is_some_and(|s| s.contains(pt));
+                    let mut m_idx = nm;
+                    while m_idx < matches.len() && *matches[m_idx].end() < pt {
+                        m_idx += 1;
+                    }
+                    let in_match = m_idx < matches.len() && *matches[m_idx].start() <= pt;
+                    let in_focus = focus.is_some_and(|f| f.contains(&pt));
+                    let style = FontStyle::new(
+                        cell.flags.contains(Flags::BOLD),
+                        cell.flags.contains(Flags::ITALIC),
+                    );
+                    let attrs = cell.flags & (Flags::DIM | Flags::INVERSE);
+                    Some((style, cell.fg, cell.bg, attrs, in_sel, in_match, in_focus))
                 };
-                let Some(style) = symbol(col) else {
+
+                let Some(key) = cell_key(col, next_match) else {
                     col += 1;
                     continue;
                 };
+                // Fast check: skip single isolated punctuation characters without touching `ligature_run`.
+                if col + 1 >= columns || cell_key(col + 1, next_match) != Some(key) {
+                    col += 1;
+                    continue;
+                }
+
                 let start = col;
-                let mut run = String::new();
-                while col < columns && symbol(col) == Some(style) {
-                    run.push(line[Column(col)].c);
+                self.ligature_run.clear();
+                while col < columns && cell_key(col, next_match) == Some(key) {
+                    self.ligature_run.push(line[Column(col)].c);
                     col += 1;
                 }
-                if run.len() < 2 {
-                    continue;
-                }
-                if let Some(cells) = self.fonts.ligatures(&run, style) {
+
+                let style = key.0;
+                // Temporarily swap out `ligature_run` so we can borrow `self.fonts` mutably.
+                let run = std::mem::take(&mut self.ligature_run);
+                if let Some(cells) = self.fonts.ligatures(&run, style, system_guard) {
                     for (i, glyphs) in cells.iter().enumerate() {
-                        self.ligature_cells.insert((row, start + i), glyphs.clone());
+                        let base = self.ligature_glyphs.len() as u32;
+                        self.ligature_glyphs.extend_from_slice(glyphs);
+                        let len = glyphs.len() as u32;
+                        self.ligature_cells.insert((row, start + i), (base, len));
                     }
                 }
+                self.ligature_run = run;
             }
         }
     }
@@ -201,12 +339,19 @@ impl FrameBuilder {
         let Some(regex) = search else { return };
         let offset = term.grid().display_offset() as i32;
         let lines = term.screen_lines() as i32;
+        let view_start = Point::new(Line(-offset), Column(0));
+        let view_end = Point::new(Line(lines - 1 - offset), term.last_column());
         let top = Line(-offset - SEARCH_MARGIN_LINES).max(term.topmost_line());
         let bottom = Line(lines - 1 - offset + SEARCH_MARGIN_LINES).min(term.bottommost_line());
         let start = Point::new(top, Column(0));
         let end = Point::new(bottom, term.last_column());
-        self.matches
-            .extend(RegexIter::new(start, end, Direction::Right, term, regex).take(MAX_VISIBLE_MATCHES));
+        // Filter to matches that actually overlap the viewport before applying `MAX_VISIBLE_MATCHES`
+        // so dense off-screen matches in the top margin can never starve visible highlights.
+        self.matches.extend(
+            RegexIter::new(start, end, Direction::Right, term, regex)
+                .filter(|m| *m.end() >= view_start && *m.start() <= view_end)
+                .take(MAX_VISIBLE_MATCHES),
+        );
     }
 
     // The options of `FrameOptions`, unpacked (the search state is used before this).
@@ -217,15 +362,18 @@ impl FrameBuilder {
         palette: &Palette,
         focused: bool,
         pad: f32,
+        matches: &[Match],
         focus: Option<&Match>,
         cursor_visible: bool,
         link: Option<(Point, Point)>,
+        system_guard: &mut Option<FontSystemGuard>,
     ) -> Result<(), AtlasFull> {
         self.instances.clear();
         self.glyphs.clear();
         self.overlays.clear();
 
         let m = self.fonts.metrics;
+        let max_color_px = (m.height * 1.5).ceil().max(32.0) as u32;
         let content = term.renderable_content();
         let overrides = content.colors;
         let offset = content.display_offset as i32;
@@ -236,17 +384,35 @@ impl FrameBuilder {
         }
         let cursor_row = cursor.point.line.0 + offset;
         let cursor_col = cursor.point.column.0;
+        let block_cursor_active = focused && cursor.shape == CursorShape::Block;
         let selection = content.selection;
 
         let default_bg = palette.indexed(overrides, NamedColor::Background as usize);
+        let default_fg = palette.indexed(overrides, NamedColor::Foreground as usize);
         let cursor_color = palette.indexed(overrides, NamedColor::Cursor as usize);
         self.clear_color = default_bg;
 
-        self.find_ligatures(term, offset);
-        let mut placed = std::mem::take(&mut self.placed);
+        self.find_ligatures(
+            term,
+            offset,
+            cursor.point,
+            block_cursor_active,
+            selection,
+            matches,
+            focus,
+            system_guard,
+        );
+
         let mut cursor_width = m.width;
-        let matches = std::mem::take(&mut self.matches);
-        let mut next_match = 0;
+        let mut next_match = 0usize;
+        // Contiguous same-color background run on the current row: (row, start_x, end_x, color).
+        let mut bg_run: Option<(i32, f32, f32, Rgb)> = None;
+        let flush_bg = |run: &mut Option<(i32, f32, f32, Rgb)>, instances: &mut Vec<Instance>| {
+            if let Some((r, x0, x1, color)) = run.take() {
+                let y = pad + r as f32 * m.height;
+                instances.push(Instance::rect(x0, y, x1 - x0, m.height, color));
+            }
+        };
 
         for indexed in content.display_iter {
             let cell = indexed.cell;
@@ -255,11 +421,42 @@ impl FrameBuilder {
                 continue;
             }
 
-            let row = indexed.point.line.0 + offset;
-            let col = indexed.point.column.0;
+            let point = indexed.point;
+            let row = point.line.0 + offset;
+            let col = point.column.0;
+            let is_cursor = row == cursor_row && col == cursor_col;
+
+            while next_match < matches.len() && *matches[next_match].end() < point {
+                next_match += 1;
+            }
+            let in_match = next_match < matches.len() && *matches[next_match].start() <= point;
+            let is_focus = focus.is_some_and(|f| f.contains(&point));
+            let in_selection =
+                selection.is_some_and(|s| s.contains_cell(&indexed, cursor.point, cursor.shape));
+            let in_link = link.is_some_and(|(start, end)| start <= point && point <= end);
+
+            // Fast path for plain empty space cells (typically 60-90% of a terminal grid).
+            if cell.c == ' '
+                && cell.zerowidth().is_none()
+                && flags.is_empty()
+                && cell.bg == Color::Named(NamedColor::Background)
+                && !is_cursor
+                && !in_match
+                && !is_focus
+                && !in_selection
+                && !in_link
+            {
+                flush_bg(&mut bg_run, &mut self.instances);
+                continue;
+            }
+
             let x = pad + col as f32 * m.width;
             let y = pad + row as f32 * m.height;
-            let w = if flags.contains(Flags::WIDE_CHAR) { 2.0 * m.width } else { m.width };
+            let w = if flags.contains(Flags::WIDE_CHAR) {
+                2.0 * m.width
+            } else {
+                m.width
+            };
 
             let bold = flags.contains(Flags::BOLD);
             let italic = flags.contains(Flags::ITALIC);
@@ -269,48 +466,62 @@ impl FrameBuilder {
                 std::mem::swap(&mut fg, &mut bg);
             }
 
-            // Search highlights. Cells arrive in grid order, as do the matches.
-            let point = indexed.point;
-            while next_match < matches.len() && *matches[next_match].end() < point {
-                next_match += 1;
-            }
-            if next_match < matches.len() && *matches[next_match].start() <= point {
-                let is_focus = focus.is_some_and(|f| f.contains(&point));
-                bg = if is_focus { colors::SEARCH_FOCUS_BG } else { colors::SEARCH_MATCH_BG };
+            if is_focus {
+                bg = colors::SEARCH_FOCUS_BG;
+                fg = colors::SEARCH_FG;
+            } else if in_match {
+                bg = colors::SEARCH_MATCH_BG;
                 fg = colors::SEARCH_FG;
             }
 
-            if selection.is_some_and(|s| s.contains_cell(&indexed, cursor.point, cursor.shape)) {
+            if in_selection {
                 bg = palette.selection();
             }
 
-            let is_cursor = row == cursor_row && col == cursor_col;
             if is_cursor {
                 cursor_width = w;
-                if focused && cursor.shape == CursorShape::Block {
-                    fg = bg;
+                if block_cursor_active {
+                    // Avoid invisible text when the cell background already equals cursor_color.
+                    fg = if bg != cursor_color {
+                        bg
+                    } else if default_bg != cursor_color {
+                        default_bg
+                    } else {
+                        default_fg
+                    };
                     bg = cursor_color;
                 }
             }
 
             if bg != default_bg {
-                self.instances.push(Instance::rect(x, y, w, m.height, bg));
+                match bg_run {
+                    Some((r, x0, x1, c)) if r == row && c == bg && (x - x1).abs() <= 0.01 => {
+                        bg_run = Some((r, x0, x + w, c));
+                    }
+                    _ => {
+                        flush_bg(&mut bg_run, &mut self.instances);
+                        bg_run = Some((row, x, x + w, bg));
+                    }
+                }
+            } else {
+                flush_bg(&mut bg_run, &mut self.instances);
             }
 
             // Text decorations.
             if flags.intersects(Flags::ALL_UNDERLINES) {
-                let color = cell.underline_color().map_or(fg, |c| palette.resolve(overrides, c));
+                let color = cell
+                    .underline_color()
+                    .map_or(fg, |c| palette.resolve(overrides, c));
                 let uy = y + m.baseline + m.underline_offset;
-                self.overlays.push(Instance::rect(x, uy, w, m.stroke, color));
+                self.overlays
+                    .push(Instance::rect(x, uy, w, m.stroke, color));
                 if flags.contains(Flags::DOUBLE_UNDERLINE) {
                     let uy2 = (uy + 2.0 * m.stroke).min(y + m.height - m.stroke);
-                    self.overlays.push(Instance::rect(x, uy2, w, m.stroke, color));
+                    self.overlays
+                        .push(Instance::rect(x, uy2, w, m.stroke, color));
                 }
             }
-            // The link under the pointer.
-            if link.is_some_and(|(start, end)| start <= point && point <= end)
-                && !flags.intersects(Flags::ALL_UNDERLINES)
-            {
+            if in_link && !flags.intersects(Flags::ALL_UNDERLINES) {
                 let uy = y + m.baseline + m.underline_offset;
                 self.overlays.push(Instance::rect(x, uy, w, m.stroke, fg));
             }
@@ -319,17 +530,18 @@ impl FrameBuilder {
                 self.overlays.push(Instance::rect(x, sy, w, m.stroke, fg));
             }
 
-            if cell.c == ' ' || cell.c == '\t' || flags.contains(Flags::HIDDEN) {
+            let has_zw = cell.zerowidth().is_some_and(|zw| !zw.is_empty());
+            if ((cell.c == ' ' || cell.c == '\t') && !has_zw) || flags.contains(Flags::HIDDEN) {
                 continue;
             }
 
-            if cell.zerowidth().is_none() {
+            if !has_zw {
                 let glyphs = &mut self.glyphs;
-                let drawn = boxdraw::draw(cell.c, x, y, m.width, m.height, m.stroke, |rx, ry, rw, rh, a| {
-                    let mut r = Instance::rect(rx, ry, rw, rh, fg);
-                    r.color[3] = a;
-                    glyphs.push(r);
-                });
+                let drawn =
+                    boxdraw::draw(cell.c, x, y, w, m.height, m.stroke, |rx, ry, rw, rh, a| {
+                        let alpha = (a * 255.0).round().clamp(0.0, 255.0) as u8;
+                        glyphs.push(Instance::rect_alpha(rx, ry, rw, rh, fg, alpha));
+                    });
                 if drawn {
                     continue;
                 }
@@ -337,42 +549,64 @@ impl FrameBuilder {
 
             // Exact (fractional) pen positions: each glyph is rasterized for its sub-pixel offset
             // and lands on whole pixels, so it stays sharp. Placed straight from the caches.
-            placed.clear();
+            self.placed.clear();
             let baseline = y + m.baseline;
             match self.ligature_cells.get(&(row, col)) {
                 // Part of a ligature: this cell's share of the run's glyphs (maybe none).
-                Some(glyphs) => placed.extend(glyphs.iter().map(|(g, dx)| g.place(x + dx, baseline))),
-                None => placed.extend(
-                    self.fonts.shape(cell.c, cell.zerowidth(), FontStyle::new(bold, italic)).iter().map(|g| g.place(x, baseline)),
-                ),
+                Some(&(start, len)) => {
+                    let slice = &self.ligature_glyphs[start as usize..(start + len) as usize];
+                    self.placed
+                        .extend(slice.iter().map(|(g, dx)| g.place(x + dx, baseline)));
+                }
+                None => {
+                    let shaped = self.fonts.shape(
+                        cell.c,
+                        cell.zerowidth(),
+                        FontStyle::new(bold, italic),
+                        system_guard,
+                    );
+                    self.placed
+                        .extend(shaped.iter().map(|g| g.place(x, baseline)));
+                }
             }
 
-            for &(key, gx, gy) in &placed {
-                let Some(ag) = self.atlas.get(key, &mut self.fonts)? else {
+            for idx in 0..self.placed.len() {
+                let (key, gx, gy) = self.placed[idx];
+                let Some(ag) = self
+                    .atlas
+                    .get(key, &mut self.fonts, system_guard, max_color_px)?
+                else {
                     continue;
                 };
                 let mut pos = [gx as f32 + ag.left, gy as f32 - ag.top];
-                let mut size = ag.size;
+                let mut size = [ag.size[0] as f32, ag.size[1] as f32];
 
-                // Color bitmaps (emoji) often come in fixed large strikes: fit them to the cell.
+                // Fit color emoji bitmaps cleanly into the cell.
                 if ag.is_color && (size[0] > w + 1.0 || size[1] > m.height + 1.0) {
                     let s = (w / size[0]).min(m.height / size[1]);
                     size = [(size[0] * s).round(), (size[1] * s).round()];
-                    pos = [x + ((w - size[0]) / 2.0).round(), y + ((m.height - size[1]) / 2.0).round()];
+                    pos = [
+                        x + ((w - size[0]) / 2.0).round(),
+                        y + ((m.height - size[1]) / 2.0).round(),
+                    ];
                 }
 
                 self.glyphs.push(Instance {
                     pos,
                     size,
-                    uv_pos: ag.uv,
-                    uv_size: ag.size,
-                    color: colors::to_f32(fg),
+                    uv_rect: [
+                        u16_to_f16(ag.uv[0]),
+                        u16_to_f16(ag.uv[1]),
+                        u16_to_f16(ag.size[0]),
+                        u16_to_f16(ag.size[1]),
+                    ],
+                    color: colors::to_rgba8(fg, 255),
                     kind: if ag.is_color { KIND_COLOR } else { KIND_MASK },
+                    _pad: [0; 3],
                 });
             }
         }
-        self.placed = placed;
-        self.matches = matches;
+        flush_bg(&mut bg_run, &mut self.instances);
 
         // Non-block cursors are drawn on top.
         let screen_lines = term.grid().screen_lines() as i32;
@@ -380,15 +614,21 @@ impl FrameBuilder {
             let x = pad + cursor_col as f32 * m.width;
             let y = pad + cursor_row as f32 * m.height;
             let thick = (m.stroke * 2.0).max(2.0).min(m.width / 2.0).round();
-            let shape = if focused { cursor.shape } else { CursorShape::HollowBlock };
+            let shape = if focused {
+                cursor.shape
+            } else {
+                CursorShape::HollowBlock
+            };
             match shape {
                 CursorShape::Beam => {
-                    self.overlays.push(Instance::rect(x, y, thick, m.height, cursor_color));
-                },
+                    self.overlays
+                        .push(Instance::rect(x, y, thick, m.height, cursor_color));
+                }
                 CursorShape::Underline => {
-                    let r = Instance::rect(x, y + m.height - thick, cursor_width, thick, cursor_color);
+                    let r =
+                        Instance::rect(x, y + m.height - thick, cursor_width, thick, cursor_color);
                     self.overlays.push(r);
-                },
+                }
                 CursorShape::HollowBlock => {
                     let (w, h, t) = (cursor_width, m.height, m.stroke.max(1.0));
                     self.overlays.extend([
@@ -397,8 +637,8 @@ impl FrameBuilder {
                         Instance::rect(x, y, t, h, cursor_color),
                         Instance::rect(x + w - t, y, t, h, cursor_color),
                     ]);
-                },
-                CursorShape::Block | CursorShape::Hidden => {},
+                }
+                CursorShape::Block | CursorShape::Hidden => {}
             }
         }
 
@@ -416,9 +656,33 @@ mod tests {
 
     use crate::terminal::TermSize;
 
+    fn f16_to_f32(bits: u16) -> f32 {
+        let exp = ((bits >> 10) & 0x1f) as i32;
+        let mant = (bits & 0x03ff) as f32;
+        if exp == 0 {
+            mant * 2f32.powi(-24)
+        } else {
+            (1.0 + mant / 1024.0) * 2f32.powi(exp - 15)
+        }
+    }
+
+    #[test]
+    fn u16_to_f16_exact_for_atlas_range() {
+        for v in 0..=2048u16 {
+            assert_eq!(f16_to_f32(u16_to_f16(v)), v as f32, "mismatch for {v}");
+        }
+    }
+
     /// A full 200x60 screen of colored text.
     fn full_screen() -> Term<VoidListener> {
-        let mut term = Term::new(Config::default(), &TermSize { columns: 200, lines: 60 }, VoidListener);
+        let mut term = Term::new(
+            Config::default(),
+            &TermSize {
+                columns: 200,
+                lines: 60,
+            },
+            VoidListener,
+        );
         let mut parser: Processor = Processor::new();
         let line = "\x1b[32mfn\x1b[0m \x1b[1mmain\x1b[0m() -> Result<(), Error> { let x = a != b && c >= d; println!(\"{x}\"); } // \x1b[3mcomment\x1b[0m ";
         for _ in 0..60 {
@@ -454,7 +718,10 @@ mod tests {
                 frame.build(&term, &palette, options());
             }
             let per_frame = start.elapsed().as_secs_f64() * 1000.0 / frames as f64;
-            println!("frame build (200x60, ligatures {ligatures}): {per_frame:.3} ms, {} instances", frame.instances.len());
+            println!(
+                "frame build (200x60, ligatures {ligatures}): {per_frame:.3} ms, {} instances",
+                frame.instances.len()
+            );
         }
     }
 }

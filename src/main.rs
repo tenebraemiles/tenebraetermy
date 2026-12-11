@@ -36,6 +36,9 @@ mod wsl;
 fn main() {
     env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("warn")).init();
 
+    // Configure PTY environment variables (TERM, COLORTERM) once while single-threaded.
+    alacritty_terminal::tty::setup_env();
+
     // Scanning system fonts takes a moment; do it while Qt starts up.
     std::thread::spawn(font::preload);
 

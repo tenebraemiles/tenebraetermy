@@ -19,18 +19,18 @@ __tenebraetermy_precmd() {
         __tenebraetermy_running=
     fi
     # The folder as a file:// URL.
-    local LC_ALL=C url= c i
+    local LC_ALL=C url= c hex i
     for (( i = 1; i <= ${#PWD}; i++ )); do
         c=${PWD[i]}
         case $c in
             [A-Za-z0-9/._~-]) url+=$c ;;
-            *) url+=$(printf '%%%02X' "'$c") ;;
+            *) printf -v hex '%%%02X' "'$c"; url+=$hex ;;
         esac
     done
     print -n "\e]7;file://${HOST}${url}\a"
     # The prompt marks (again, if a prompt theme rewrote PS1).
     if [[ $PS1 != *'133;A'* ]]; then
-        PS1=$'%{\e]133;A\a%}'"$PS1"$'%{\e]133;B\a%}'
+        PS1=$'%{\e]133;A\a%\}'"$PS1"$'%{\e]133;B\a%\}'
     fi
 }
 

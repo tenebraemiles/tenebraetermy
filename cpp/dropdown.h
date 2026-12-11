@@ -35,8 +35,10 @@ Q_SIGNALS:
     void toggled();
 
 private:
-    // Windows: move the hidden window to the top of the screen with the mouse pointer.
+    // Windows: move the hidden/unfocused window to the top of the screen with the mouse pointer.
     void placeOnCurrentScreen();
+    // KDE Wayland: update layer-shell desired height for the current screen.
+    void updateLayerSize();
 
     QAction *m_action = nullptr;
     QPointer<QWindow> m_window;
@@ -44,5 +46,8 @@ private:
 #ifdef Q_OS_WIN
     class HotKeyFilter;
     HotKeyFilter *m_hotKeyFilter = nullptr;
+    bool m_hotKeyRegistered = false;
+    unsigned int m_hotKeyFlags = 0;
+    unsigned int m_hotKeyCode = 0;
 #endif
 };

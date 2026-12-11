@@ -4,7 +4,9 @@
 #include <QtCore/QString>
 #include <QtGui/QFont>
 #include <QtGui/QFontMetricsF>
+#include <QtGui/QGuiApplication>
 #include <QtGui/QKeySequence>
+#include <QtGui/QScreen>
 
 #include "rust/cxx.h"
 
@@ -12,7 +14,10 @@
 // and matched in; TerminalView produces the same text for real key presses.
 inline QString keySequenceText(int key, quint32 modifiers)
 {
-    const QKeyCombination combination(Qt::KeyboardModifiers::fromInt(int(modifiers)), Qt::Key(key));
+    const Qt::KeyboardModifiers mods =
+        Qt::KeyboardModifiers::fromInt(int(modifiers))
+        & ~(Qt::KeypadModifier | Qt::GroupSwitchModifier);
+    const QKeyCombination combination(mods, Qt::Key(key));
     return QKeySequence(combination).toString(QKeySequence::PortableText);
 }
 
@@ -34,7 +39,11 @@ inline bool qtFontMetrics(const QString &family, double pixelSize, rust::Slice<d
     if (out.size() < 4 || pixelSize < 1)
         return false;
     QFont font(family);
-    font.setPixelSize(qMax(1, qRound(pixelSize)));
+    // Preserve fractional pixel sizes (e.g. 1.25x DPR) so Qt metrics match cosmic-text rasterization.
+    if (QScreen *screen = QGuiApplication::primaryScreen(); screen && screen->logicalDotsPerInchY() > 0)
+        font.setPointSizeF(pixelSize * 72.0 / screen->logicalDotsPerInchY());
+    else
+        font.setPixelSize(qMax(1, qRound(pixelSize)));
     const QFontMetricsF metrics(font);
     out[0] = metrics.horizontalAdvance(QLatin1Char('M'));
     out[1] = metrics.ascent();
