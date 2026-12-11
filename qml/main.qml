@@ -5049,6 +5049,7 @@ ApplicationWindow {
                             id: fontPreviewFrame
                             Layout.columnSpan: 2
                             Layout.fillWidth: true
+                            Layout.preferredHeight: fontPreviewLoader.height + topPadding + bottomPadding
                             padding: 1
 
                             function schedulePreview() {
@@ -5059,12 +5060,12 @@ ApplicationWindow {
                             Loader {
                                 id: fontPreviewLoader
                                 width: parent.width
-                                implicitHeight: item ? item.neededHeight : 90
-                                height: implicitHeight
+                                height: item ? item.neededHeight : 90
                                 active: settingsDialog.visible && settingsDialog.currentPage === 4
 
                                 sourceComponent: TerminalView {
                                     id: fontPreview
+                                    implicitHeight: neededHeight
 
                                     // Sample text; the height fits all of it (long lines wrap with big
                                     // fonts), following the font and spacing.
