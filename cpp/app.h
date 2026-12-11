@@ -45,15 +45,15 @@ inline void openUrl(const QString &url)
 }
 
 // Make Qt Quick render with Vulkan when it works on this machine, otherwise keep Qt's default
-// (OpenGL). On Windows Qt's default (Direct3D 11) is kept. Must be called after the application
-// object exists and before any window does.
+// (OpenGL). On Windows (D3D11) and macOS (Metal) Qt's default is kept. Must be called after the
+// application object exists and before any window does.
 // An explicit QSG_RHI_BACKEND environment variable always wins.
 inline bool preferVulkan()
 {
     if (qEnvironmentVariableIsSet("QSG_RHI_BACKEND"))
         return false;
 
-#if QT_CONFIG(vulkan) && !defined(Q_OS_WIN)
+#if QT_CONFIG(vulkan) && !defined(Q_OS_WIN) && !defined(Q_OS_DARWIN)
     // Probe with a throwaway instance + QRhi: this catches missing drivers and unusable GPUs.
     QVulkanInstance instance;
     if (!instance.create())
@@ -74,8 +74,7 @@ inline bool preferVulkan()
 inline bool qmlModuleInstalled(const QString &relativePath)
 {
     QStringList paths = {QLibraryInfo::path(QLibraryInfo::QmlImportsPath)};
-    for (const char *var : {"QML_IMPORT_PATH", "QML2_IMPORT_PATH"})
-        paths += qEnvironmentVariable(var).split(QDir::listSeparator(), Qt::SkipEmptyParts);
+    paths += qEnvironmentVariable("QML_IMPORT_PATH").split(QDir::listSeparator(), Qt::SkipEmptyParts);
     for (const QString &path : paths) {
         if (QFileInfo::exists(path + QLatin1Char('/') + relativePath + QStringLiteral("/qmldir")))
             return true;
@@ -134,8 +133,13 @@ inline void useBundledIconTheme()
 {
 #if defined(TENEBRAETERMY_BUNDLED_ICONS) && !defined(Q_OS_WIN)
     QIcon::setThemeSearchPaths(QIcon::themeSearchPaths() << QStringLiteral(":/icon-themes"));
-    QIcon::setFallbackThemeName(QGuiApplication::styleHints()->colorScheme() == Qt::ColorScheme::Dark
-                                    ? QStringLiteral("breeze-dark") : QStringLiteral("breeze"));
+    const auto applyFallback = [](Qt::ColorScheme scheme) {
+        QIcon::setFallbackThemeName(scheme == Qt::ColorScheme::Dark ? QStringLiteral("breeze-dark")
+                                                                    : QStringLiteral("breeze"));
+    };
+    QStyleHints *hints = QGuiApplication::styleHints();
+    applyFallback(hints->colorScheme());
+    QObject::connect(hints, &QStyleHints::colorSchemeChanged, qApp, applyFallback);
 #endif
 #ifdef Q_OS_WIN
     QIcon::setThemeSearchPaths({QStringLiteral(":/icon-themes")});
@@ -222,7 +226,7 @@ inline int runApplication()
     QObject *hub = engine.singletonInstance<QObject *>(QStringLiteral("com.tenebrae.term"),
                                                        QStringLiteral("WindowHub"));
     QList<QObject *> windows;
-    if (!hub || !QMetaObject::invokeMethod(hub, "windows", Q_RETURN_ARG(QList<QObject *>, windows))
+    if (!hub || !QMetaObject::invokeMethod(hub, "windows", qReturnArg(windows))
             || windows.isEmpty())
         return 1;
     // WindowHub quits after the last window: a hidden drop-down window still counts.

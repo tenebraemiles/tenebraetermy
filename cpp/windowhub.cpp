@@ -1,8 +1,8 @@
 #include "windowhub.h"
 
 #include <QtCore/QCoreApplication>
-#include <QtCore/QTimer>
 #include <QtCore/QDebug>
+#include <QtCore/QTimer>
 #include <QtQml/QQmlComponent>
 #include <QtQml/QQmlContext>
 #include <QtQml/QQmlEngine>
@@ -68,8 +68,21 @@ QObject *WindowHub::park(QObject *object)
     if (object) {
         object->setParent(this);
         QQmlEngine::setObjectOwnership(object, QQmlEngine::CppOwnership);
+        m_parked.removeAll(nullptr);
+        if (!m_parked.contains(object))
+            m_parked.append(object);
     }
     return object;
+}
+
+void WindowHub::discardParked(QObject *object)
+{
+    if (!object)
+        return;
+    m_parked.removeAll(object);
+    m_parked.removeAll(nullptr);
+    if (object->parent() == this)
+        object->deleteLater();
 }
 
 TerminalSession *WindowHub::helperSession()
@@ -85,4 +98,9 @@ TerminalSession *WindowHub::helperSession()
 void WindowHub::announceSettingsChanged(QObject *source)
 {
     Q_EMIT settingsChanged(source);
+}
+
+void WindowHub::announceSshHostsChanged(QObject *source)
+{
+    Q_EMIT sshHostsChanged(source);
 }

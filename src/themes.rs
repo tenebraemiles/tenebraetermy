@@ -38,6 +38,7 @@ pub(crate) struct UserTheme {
 /// On-disk format of a theme file.
 #[derive(Debug, Serialize, Deserialize)]
 struct ThemeFile {
+    #[serde(default)]
     name: String,
     #[serde(default)]
     background: String,
@@ -95,17 +96,28 @@ fn default_colors() -> ThemeColors {
 /// Write one theme to a file in the readable format of the themes folder (for sharing).
 pub(crate) fn export(path: &Path, name: &str, colors: &[String]) -> io::Result<()> {
     let parsed: Vec<Option<u32>> = colors.iter().map(|c| colors::parse_hex(c)).collect();
-    let file = ThemeFile::from_colors(name.trim(), &ThemeColors::from_list(&parsed, &default_colors()));
-    fs::write(path, serde_json::to_string_pretty(&file).map_err(io::Error::other)? + "\n")
+    let file = ThemeFile::from_colors(
+        name.trim(),
+        &ThemeColors::from_list(&parsed, &default_colors()),
+    );
+    fs::write(
+        path,
+        serde_json::to_string_pretty(&file).map_err(io::Error::other)? + "\n",
+    )
 }
 
 /// The themes folder for a configuration file path.
 pub(crate) fn directory(config_file: &Path) -> PathBuf {
-    config_file.parent().unwrap_or(Path::new(".")).join("themes")
+    config_file
+        .parent()
+        .unwrap_or(Path::new("."))
+        .join("themes")
 }
 
 fn theme_files(dir: &Path) -> Vec<PathBuf> {
-    let Ok(entries) = fs::read_dir(dir) else { return Vec::new() };
+    let Ok(entries) = fs::read_dir(dir) else {
+        return Vec::new();
+    };
     let mut files: Vec<PathBuf> = entries
         .filter_map(|e| e.ok().map(|e| e.path()))
         .filter(|p| p.extension().is_some_and(|ext| ext == "json") && p.is_file())
@@ -122,32 +134,89 @@ fn read_theme(path: &Path) -> Option<UserTheme> {
         Err(e) => {
             log::warn!("ignoring theme file {}: {e}", path.display());
             return None;
-        },
+        }
     };
-    let name = if file.name.trim().is_empty() { id.clone() } else { file.name.trim().to_owned() };
-    let colors = file.colors().to_list().iter().map(|&c| colors::to_hex(c)).collect();
+    let name = if file.name.trim().is_empty() {
+        id.clone()
+    } else {
+        file.name.trim().to_owned()
+    };
+    let colors = file
+        .colors()
+        .to_list()
+        .iter()
+        .map(|&c| colors::to_hex(c))
+        .collect();
     Some(UserTheme { id, name, colors })
 }
 
 /// All readable themes in the folder, sorted by name.
 pub(crate) fn load(dir: &Path) -> Vec<UserTheme> {
-    let mut themes: Vec<UserTheme> = theme_files(dir).iter().filter_map(|p| read_theme(p)).collect();
+    let mut themes: Vec<UserTheme> = theme_files(dir)
+        .iter()
+        .filter_map(|p| read_theme(p))
+        .collect();
     themes.sort_by_key(|t| t.name.to_lowercase());
     themes
 }
 
-/// File name (without extension) for a theme name: lowercase letters, digits and dashes.
-pub(crate) fn slug(name: &str) -> String {
+fn is_windows_reserved_name(slug: &str) -> bool {
+    matches!(
+        slug,
+        "con"
+            | "prn"
+            | "aux"
+            | "nul"
+            | "com1"
+            | "com2"
+            | "com3"
+            | "com4"
+            | "com5"
+            | "com6"
+            | "com7"
+            | "com8"
+            | "com9"
+            | "lpt1"
+            | "lpt2"
+            | "lpt3"
+            | "lpt4"
+            | "lpt5"
+            | "lpt6"
+            | "lpt7"
+            | "lpt8"
+            | "lpt9"
+    )
+}
+
+/// File name (without extension) for a user-supplied name: lowercase letters, digits and dashes,
+/// bounded in length and avoiding Windows reserved device names.
+pub(crate) fn slug_with_fallback(name: &str, fallback: &str) -> String {
+    const MAX_LEN: usize = 120;
     let mut slug = String::new();
     for c in name.trim().chars().flat_map(char::to_lowercase) {
         if c.is_alphanumeric() {
+            if slug.len() + c.len_utf8() > MAX_LEN {
+                break;
+            }
             slug.push(c);
-        } else if !slug.ends_with('-') && !slug.is_empty() {
+        } else if !slug.ends_with('-') && !slug.is_empty() && slug.len() < MAX_LEN {
             slug.push('-');
         }
     }
-    let slug = slug.trim_end_matches('-').to_owned();
-    if slug.is_empty() { "theme".to_owned() } else { slug }
+    let slug = slug.trim_end_matches('-');
+    if slug.is_empty() {
+        fallback.to_owned()
+    } else if is_windows_reserved_name(slug) {
+        format!("{slug}-{fallback}")
+    } else {
+        slug.to_owned()
+    }
+}
+
+/// File name (without extension) for a theme name.
+#[cfg(test)]
+pub(crate) fn slug(name: &str) -> String {
+    slug_with_fallback(name, "theme")
 }
 
 /// Make the folder contain exactly these themes, one file each, named after the theme. Returns
@@ -155,42 +224,62 @@ pub(crate) fn slug(name: &str) -> String {
 /// list are deleted; files that aren't valid themes are left alone.
 pub(crate) fn save(dir: &Path, themes: &[UserTheme]) -> io::Result<Vec<UserTheme>> {
     fs::create_dir_all(dir)?;
-    let previous: HashSet<String> = load(dir).into_iter().map(|t| t.id).collect();
-    // Built-in theme ids are reserved, so a user theme never shadows one.
-    let mut taken: HashSet<String> = colors::THEMES.iter().map(|t| t.id.to_owned()).collect();
+    let previous: Vec<String> = load(dir).into_iter().map(|t| t.id).collect();
+    // Built-in theme ids are reserved so a user theme never shadows one, tracked separately from
+    // written user files so stale files matching a built-in id can still be cleaned up.
+    let mut reserved_lower: HashSet<String> =
+        colors::THEMES.iter().map(|t| t.id.to_lowercase()).collect();
+    let mut written_lower: HashSet<String> = HashSet::new();
 
     let mut saved = Vec::with_capacity(themes.len());
     for theme in themes {
-        let base = slug(&theme.name);
+        let name = match theme.name.trim() {
+            "" => "Theme",
+            n => n,
+        };
+        let base = slug_with_fallback(name, "theme");
         let mut id = base.clone();
         let mut n = 2;
-        while taken.contains(&id) {
+        while reserved_lower.contains(&id.to_lowercase()) {
             id = format!("{base}-{n}");
             n += 1;
         }
-        taken.insert(id.clone());
+        let lower = id.to_lowercase();
+        reserved_lower.insert(lower.clone());
+        written_lower.insert(lower);
 
         let parsed: Vec<Option<u32>> = theme.colors.iter().map(|c| colors::parse_hex(c)).collect();
         let colors = ThemeColors::from_list(&parsed, &default_colors());
-        let file = ThemeFile::from_colors(theme.name.trim(), &colors);
+        let file = ThemeFile::from_colors(name, &colors);
         let json = serde_json::to_string_pretty(&file).map_err(io::Error::other)? + "\n";
 
-        // Write to a temporary file first, so a crash never leaves a half-written theme.
         let path = dir.join(format!("{id}.json"));
-        let temporary = dir.join(format!(".{id}.json.tmp"));
-        fs::write(&temporary, json)?;
-        fs::rename(&temporary, &path)?;
+        if fs::read(&path).ok().as_deref() != Some(json.as_bytes()) {
+            // Write to a temporary file first, so a crash never leaves a half-written theme.
+            let temporary = dir.join(format!(".{id}.json.tmp"));
+            fs::write(&temporary, json)?;
+            fs::rename(&temporary, &path)?;
+        }
 
         saved.push(UserTheme {
             id,
             name: file.name,
-            colors: colors.to_list().iter().map(|&c| colors::to_hex(c)).collect(),
+            colors: colors
+                .to_list()
+                .iter()
+                .map(|&c| colors::to_hex(c))
+                .collect(),
         });
     }
 
-    // Remove themes that were deleted or renamed (their old file).
-    for id in previous.difference(&taken) {
-        fs::remove_file(dir.join(format!("{id}.json")))?;
+    // Remove themes that were deleted or renamed (case-insensitively safe on Windows/macOS).
+    for id in previous {
+        if !written_lower.contains(&id.to_lowercase())
+            && let Err(e) = fs::remove_file(dir.join(format!("{id}.json")))
+            && e.kind() != io::ErrorKind::NotFound
+        {
+            return Err(e);
+        }
     }
     Ok(saved)
 }
@@ -200,14 +289,22 @@ mod tests {
     use super::*;
 
     fn theme(id: &str, name: &str, background: &str) -> UserTheme {
-        let mut colors: Vec<String> =
-            default_colors().to_list().iter().map(|&c| colors::to_hex(c)).collect();
+        let mut colors: Vec<String> = default_colors()
+            .to_list()
+            .iter()
+            .map(|&c| colors::to_hex(c))
+            .collect();
         colors[0] = background.to_owned();
-        UserTheme { id: id.to_owned(), name: name.to_owned(), colors }
+        UserTheme {
+            id: id.to_owned(),
+            name: name.to_owned(),
+            colors,
+        }
     }
 
     fn temp_dir(tag: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!("tenebraetermy-themes-{tag}-{}", std::process::id()));
+        let dir =
+            std::env::temp_dir().join(format!("tenebraetermy-themes-{tag}-{}", std::process::id()));
         // Leftovers from an earlier run, if any.
         fs::remove_dir_all(&dir).ok();
         dir
@@ -219,6 +316,8 @@ mod tests {
         assert_eq!(slug("  Dark  Soldier!! "), "dark-soldier");
         assert_eq!(slug("Ünïcode Theme"), "ünïcode-theme");
         assert_eq!(slug("***"), "theme");
+        assert_eq!(slug("CON"), "con-theme");
+        assert_eq!(slug_with_fallback("nul", "profile"), "nul-profile");
     }
 
     #[test]
@@ -226,11 +325,14 @@ mod tests {
         let dir = temp_dir("roundtrip");
 
         // New themes get file names from their names; built-in ids and duplicates get a suffix.
-        let saved = save(&dir, &[
-            theme("custom-1", "My Ember", "#203040"),
-            theme("custom-2", "Ember", "#101010"),
-            theme("custom-3", "My Ember", "#303030"),
-        ])
+        let saved = save(
+            &dir,
+            &[
+                theme("custom-1", "My Ember", "#203040"),
+                theme("custom-2", "Ember", "#101010"),
+                theme("custom-3", "My Ember", "#303030"),
+            ],
+        )
         .unwrap();
         let ids: Vec<&str> = saved.iter().map(|t| t.id.as_str()).collect();
         assert_eq!(ids, ["my-ember", "ember-2", "my-ember-2"]);
@@ -244,7 +346,14 @@ mod tests {
         assert_eq!(mine.colors.len(), THEME_COLOR_COUNT);
 
         // Rename one and drop another: the files follow.
-        let saved = save(&dir, &[theme("my-ember", "Ember Night", "#203040"), saved[1].clone()]).unwrap();
+        let saved = save(
+            &dir,
+            &[
+                theme("my-ember", "Ember Night", "#203040"),
+                saved[1].clone(),
+            ],
+        )
+        .unwrap();
         assert_eq!(saved[0].id, "ember-night");
         assert!(dir.join("ember-night.json").is_file());
         assert!(!dir.join("my-ember.json").exists());
@@ -258,15 +367,19 @@ mod tests {
     fn hand_edited_files() {
         let dir = temp_dir("hand");
         fs::create_dir_all(&dir).unwrap();
-        // Only some colors given: the rest falls back to the default theme.
-        fs::write(dir.join("partial.json"), r##"{ "name": "Partial", "background": "#000000" }"##).unwrap();
+        // Only some colors given (and no `name` field): defaults apply.
+        fs::write(dir.join("partial.json"), r##"{ "background": "#000000" }"##).unwrap();
         // Not a theme: ignored, and never deleted by `save`.
         fs::write(dir.join("broken.json"), "{ not json").unwrap();
 
         let loaded = load(&dir);
         assert_eq!(loaded.len(), 1);
+        assert_eq!(loaded[0].name, "partial");
         assert_eq!(loaded[0].colors[0], "#000000");
-        assert_eq!(loaded[0].colors[1], colors::to_hex(default_colors().foreground));
+        assert_eq!(
+            loaded[0].colors[1],
+            colors::to_hex(default_colors().foreground)
+        );
 
         save(&dir, &[]).unwrap();
         assert!(!dir.join("partial.json").exists());

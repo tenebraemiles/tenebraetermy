@@ -14,7 +14,9 @@ use std::path::{Path, PathBuf};
 /// The start script: run by `sh` inside WSL, in the folder `wsl --cd` chose.
 const START: &str = r#"# Started by Tenebraetermy for a WSL tab: the login shell, with the shell integration.
 dir=$(dirname "$0")
-shell=$(getent passwd "$(id -un)" | cut -d: -f7)
+user=$(id -un)
+shell=$(getent passwd "$user" 2>/dev/null | cut -d: -f7)
+[ -n "$shell" ] || shell=$(awk -F: -v u="$user" '$1 == u { print $7; exit }' /etc/passwd 2>/dev/null)
 [ -x "$shell" ] || shell=/bin/sh
 export TERM_PROGRAM=tenebraetermy
 case "${shell##*/}" in
@@ -37,8 +39,14 @@ unset __tenebraetermy_file
 const FILES: [(&str, &str); 4] = [
     ("start.sh", START),
     ("bashrc", BASHRC),
-    ("tenebraetermy.bash", include_str!("../shell-integration/tenebraetermy.bash")),
-    ("tenebraetermy.fish", include_str!("../shell-integration/tenebraetermy.fish")),
+    (
+        "tenebraetermy.bash",
+        include_str!("../shell-integration/tenebraetermy.bash"),
+    ),
+    (
+        "tenebraetermy.fish",
+        include_str!("../shell-integration/tenebraetermy.fish"),
+    ),
 ];
 
 /// The command line for a WSL tab with the shell integration, starting in `directory` if that's a
@@ -46,38 +54,119 @@ const FILES: [(&str, &str); 4] = [
 /// scripts couldn't be written.
 pub(crate) fn with_integration(command: &str, directory: Option<&Path>) -> Option<String> {
     let words = shell_words(command)?;
-    let folder = directory.and_then(Path::to_str).filter(|d| d.starts_with('/') && !d.contains('"'));
-    let start = scripts_dir().and_then(|dir| write_scripts(&dir).ok().map(|()| dir.join("start.sh")));
-    let Some(start) = start.as_deref().and_then(Path::to_str).filter(|s| !s.contains(['\'', '"'])) else {
+    let folder = directory
+        .and_then(Path::to_str)
+        .filter(|d| d.starts_with('/') && !d.contains(['"', '\r', '\n']));
+    let start =
+        scripts_dir().and_then(|dir| write_scripts(&dir).ok().map(|()| dir.join("start.sh")));
+    let Some(start) = start
+        .as_deref()
+        .and_then(Path::to_str)
+        .filter(|s| !s.contains(['\'', '"', '\r', '\n']))
+    else {
         log::warn!("WSL shell integration: couldn't write its scripts");
         return None;
     };
     Some(build(&words, folder, start))
 }
 
+/// Split a Windows command line supporting double-quoted tokens (e.g. distro names with spaces).
+fn split_windows_words(command: &str) -> Option<Vec<String>> {
+    let mut words = Vec::new();
+    let mut current = String::new();
+    let mut in_quotes = false;
+    let mut has_token = false;
+    let mut chars = command.chars().peekable();
+    while let Some(ch) = chars.next() {
+        match ch {
+            '"' => {
+                in_quotes = !in_quotes;
+                has_token = true;
+            }
+            '\\' if in_quotes && chars.peek() == Some(&'"') => {
+                current.push('"');
+                chars.next();
+                has_token = true;
+            }
+            c if c.is_whitespace() && !in_quotes => {
+                if has_token {
+                    words.push(std::mem::take(&mut current));
+                    has_token = false;
+                }
+            }
+            c => {
+                current.push(c);
+                has_token = true;
+            }
+        }
+    }
+    if in_quotes {
+        return None;
+    }
+    if has_token {
+        words.push(current);
+    }
+    Some(words)
+}
+
+/// Quote a single argument for Windows `CreateProcess`, escaping `"` and any trailing backslashes.
+fn quote_win_arg(arg: &str) -> String {
+    if !arg.is_empty() && !arg.contains([' ', '\t', '"']) {
+        return arg.to_owned();
+    }
+    let mut out = String::with_capacity(arg.len() + 2);
+    out.push('"');
+    let mut backslashes = 0usize;
+    for ch in arg.chars() {
+        match ch {
+            '\\' => backslashes += 1,
+            '"' => {
+                for _ in 0..backslashes * 2 + 1 {
+                    out.push('\\');
+                }
+                backslashes = 0;
+                out.push('"');
+            }
+            _ => {
+                for _ in 0..backslashes {
+                    out.push('\\');
+                }
+                backslashes = 0;
+                out.push(ch);
+            }
+        }
+    }
+    for _ in 0..backslashes * 2 {
+        out.push('\\');
+    }
+    out.push('"');
+    out
+}
+
 /// The words of a command that starts WSL's shell: `wsl.exe` with only `-d/--distribution`,
 /// `--cd`, `-u/--user` and their values. `None` for anything else (`wsl -e top`, `wsl ls`, …).
-fn shell_words(command: &str) -> Option<Vec<&str>> {
-    let words: Vec<&str> = command.split_whitespace().collect();
-    let program = words.first()?.rsplit(['\\', '/']).next()?.to_ascii_lowercase();
+fn shell_words(command: &str) -> Option<Vec<String>> {
+    let words = split_windows_words(command)?;
+    let program = words
+        .first()?
+        .rsplit(['\\', '/'])
+        .next()?
+        .to_ascii_lowercase();
     if program != "wsl" && program != "wsl.exe" {
         return None;
     }
     let mut i = 1;
     while i < words.len() {
-        match words[i] {
+        match words[i].as_str() {
             "-d" | "--distribution" | "--cd" | "-u" | "--user" if i + 1 < words.len() => i += 2,
             _ => return None,
         }
-    }
-    if words.iter().any(|w| w.contains('"')) {
-        return None;
     }
     Some(words)
 }
 
 /// `wsl … --cd <folder> -e sh -c "exec sh \"$(wslpath '<start.sh>')\""`
-fn build(words: &[&str], folder: Option<&str>, start: &str) -> String {
+fn build(words: &[String], folder: Option<&str>, start: &str) -> String {
     let mut out: Vec<String> = Vec::new();
     let mut i = 0;
     while i < words.len() {
@@ -85,28 +174,41 @@ fn build(words: &[&str], folder: Option<&str>, start: &str) -> String {
             i += 2;
             continue;
         }
-        out.push(words[i].to_owned());
+        out.push(quote_win_arg(&words[i]));
         i += 1;
     }
     if let Some(folder) = folder {
-        out.insert(1, format!("\"{folder}\""));
+        out.insert(1, quote_win_arg(folder));
         out.insert(1, "--cd".to_owned());
     }
-    format!(r#"{} -e sh -c "exec sh \"$(wslpath '{start}')\"""#, out.join(" "))
+    format!(
+        r#"{} -e sh -c "exec sh \"$(wslpath '{start}')\"""#,
+        out.join(" ")
+    )
 }
 
 fn scripts_dir() -> Option<PathBuf> {
-    Some(PathBuf::from(std::env::var_os("LOCALAPPDATA")?).join("tenebraetermy").join("wsl"))
+    Some(
+        PathBuf::from(std::env::var_os("LOCALAPPDATA")?)
+            .join("tenebraetermy")
+            .join("wsl"),
+    )
 }
 
-/// Write the scripts (Unix line endings), leaving files that are already up to date alone.
+/// Write the scripts atomically (Unix line endings), leaving files that are already up to date alone.
 fn write_scripts(dir: &Path) -> std::io::Result<()> {
     std::fs::create_dir_all(dir)?;
+    let pid = std::process::id();
     for (name, text) in FILES {
         let text = text.replace("\r\n", "\n");
         let path = dir.join(name);
         if std::fs::read_to_string(&path).ok().as_deref() != Some(text.as_str()) {
-            std::fs::write(&path, text)?;
+            let tmp = dir.join(format!(".{name}.{pid}.tmp"));
+            std::fs::write(&tmp, text)?;
+            if let Err(err) = std::fs::rename(&tmp, &path) {
+                let _ = std::fs::remove_file(&tmp);
+                return Err(err);
+            }
         }
     }
     Ok(())
@@ -120,6 +222,7 @@ mod tests {
     fn recognizes_commands_that_start_the_shell() {
         assert!(shell_words("wsl").is_some());
         assert!(shell_words("wsl.exe -d archlinux --cd ~").is_some());
+        assert!(shell_words(r#"wsl.exe -d "Ubuntu 24.04" --cd ~"#).is_some());
         assert!(shell_words(r"C:\Windows\System32\wsl.exe -u root").is_some());
         assert!(shell_words("wsl -e top").is_none());
         assert!(shell_words("wsl ls -la").is_none());
@@ -136,7 +239,15 @@ mod tests {
             r#"wsl.exe -d archlinux --cd ~ -e sh -c "exec sh \"$(wslpath 'C:\Users\me\AppData\Local\tenebraetermy\wsl\start.sh')\"""#
         );
         // A new tab from a WSL tab starts in its folder.
-        assert!(build(&words, Some("/home/me/My Files"), start)
-            .starts_with(r#"wsl.exe --cd "/home/me/My Files" -d archlinux -e sh"#));
+        assert!(
+            build(&words, Some("/home/me/My Files"), start)
+                .starts_with(r#"wsl.exe --cd "/home/me/My Files" -d archlinux -e sh"#)
+        );
+        // Distro names with spaces stay quoted; trailing backslashes are escaped.
+        let spaced = shell_words(r#"wsl.exe -d "Ubuntu 24.04" --cd ~"#).unwrap();
+        assert!(
+            build(&spaced, None, start).starts_with(r#"wsl.exe -d "Ubuntu 24.04" --cd ~ -e sh"#)
+        );
+        assert_eq!(quote_win_arg(r"C:\My Folder\"), r#""C:\My Folder\\""#);
     }
 }

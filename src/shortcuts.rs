@@ -123,7 +123,7 @@ impl Action {
         Action::ALL.into_iter().find(|a| a.id() == id)
     }
 
-    /// Default shortcuts: the primary first, then an optional alternate.
+    /// Default shortcuts: the primary first, then optional alternates.
     pub(crate) fn defaults(self) -> &'static [&'static str] {
         match self {
             Action::NewTab => &["Ctrl+Shift+T"],
@@ -145,7 +145,7 @@ impl Action {
             Action::SaveOutput => &["Ctrl+Shift+S"],
             Action::Copy => &["Ctrl+Shift+C"],
             Action::Paste => &["Ctrl+Shift+V", "Shift+Ins"],
-            Action::ZoomIn => &["Ctrl+=", "Ctrl+Shift++"],
+            Action::ZoomIn => &["Ctrl+=", "Ctrl+Shift++", "Ctrl++"],
             Action::ZoomOut => &["Ctrl+-"],
             Action::ZoomReset => &["Ctrl+0"],
             Action::ScrollPageUp => &["Shift+PgUp"],
@@ -173,12 +173,15 @@ impl Action {
 }
 
 /// Key sequence (portable text) → action.
+#[derive(PartialEq, Eq)]
 pub(crate) struct Shortcuts(HashMap<String, Action>);
 
 impl Default for Shortcuts {
     fn default() -> Self {
         Self::from_bindings(
-            Action::ALL.iter().flat_map(|a| a.defaults().iter().map(move |seq| (a.id(), *seq))),
+            Action::ALL
+                .iter()
+                .flat_map(|a| a.defaults().iter().map(move |seq| (a.id(), *seq))),
         )
     }
 }
@@ -186,7 +189,9 @@ impl Default for Shortcuts {
 impl Shortcuts {
     /// Build from `(action id, key sequence)` pairs. Unknown ids and empty sequences are ignored;
     /// if a sequence is bound twice, the first binding wins.
-    pub(crate) fn from_bindings<'a>(bindings: impl IntoIterator<Item = (&'a str, &'a str)>) -> Self {
+    pub(crate) fn from_bindings<'a>(
+        bindings: impl IntoIterator<Item = (&'a str, &'a str)>,
+    ) -> Self {
         let mut map = HashMap::new();
         for (id, sequence) in bindings {
             if let (Some(action), false) = (Action::from_id(id), sequence.is_empty()) {
@@ -204,7 +209,11 @@ impl Shortcuts {
     pub(crate) fn default_entries() -> Vec<String> {
         Action::ALL
             .iter()
-            .flat_map(|a| a.defaults().iter().map(move |seq| format!("{}\t{seq}", a.id())))
+            .flat_map(|a| {
+                a.defaults()
+                    .iter()
+                    .map(move |seq| format!("{}\t{seq}", a.id()))
+            })
             .collect()
     }
 }
@@ -217,7 +226,11 @@ mod tests {
     fn defaults_cover_every_action_without_conflicts() {
         let shortcuts = Shortcuts::default();
         let total: usize = Action::ALL.iter().map(|a| a.defaults().len()).sum();
-        assert_eq!(shortcuts.0.len(), total, "two actions share a default shortcut");
+        assert_eq!(
+            shortcuts.0.len(),
+            total,
+            "two actions share a default shortcut"
+        );
         for action in Action::ALL {
             assert_eq!(Action::from_id(action.id()), Some(action));
             for seq in action.defaults() {
@@ -228,7 +241,8 @@ mod tests {
 
     #[test]
     fn custom_bindings_replace_defaults() {
-        let shortcuts = Shortcuts::from_bindings([("find", "Ctrl+F"), ("copy", ""), ("bogus", "F1")]);
+        let shortcuts =
+            Shortcuts::from_bindings([("find", "Ctrl+F"), ("copy", ""), ("bogus", "F1")]);
         assert_eq!(shortcuts.lookup("Ctrl+F"), Some(Action::Find));
         assert_eq!(shortcuts.lookup("Ctrl+Shift+F"), None);
         assert_eq!(shortcuts.lookup("F1"), None);

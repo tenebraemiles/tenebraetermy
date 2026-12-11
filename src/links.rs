@@ -11,12 +11,15 @@ use alacritty_terminal::term::search::{RegexIter, RegexSearch};
 pub(crate) const URL_PATTERN: &str = "(ipfs:|ipns:|magnet:|mailto:|gemini://|gopher://|https://|http://|news:|file:|git://|ssh:|ftp://)\
                                [^\u{0000}-\u{001F}\u{007F}-\u{009F}<>\"\\s{-}\\^⟨⟩`\\\\]+";
 
-/// Schemes that may be opened (with Ctrl+click or "Open Link"). Others, which programs could put
-/// in an OSC 8 hyperlink, can only be copied.
+/// Schemes that may be opened (with Ctrl+click or "Open Link"). Others (including `file:`), which
+/// programs could put in an OSC 8 hyperlink, can only be copied.
 const OPENABLE_SCHEMES: &[&str] = &[
-    "http:", "https:", "ftp:", "file:", "mailto:", "ssh:", "git:", "gemini:", "gopher:", "news:", "magnet:",
+    "http:", "https:", "ftp:", "mailto:", "ssh:", "git:", "gemini:", "gopher:", "news:", "magnet:",
     "ipfs:", "ipns:",
 ];
+
+/// Maximum lines above/below the hovered point to walk when expanding an OSC 8 hyperlink.
+const MAX_HYPERLINK_SPAN_LINES: i32 = 50;
 
 /// A link and the cells it covers (inclusive, grid coordinates).
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -28,8 +31,14 @@ pub(crate) struct Link {
 
 impl Link {
     pub(crate) fn openable(&self) -> bool {
-        let uri = self.uri.to_ascii_lowercase();
-        OPENABLE_SCHEMES.iter().any(|scheme| uri.starts_with(scheme))
+        if self.uri.bytes().any(|b| b < 0x20 || b == 0x7f) {
+            return false;
+        }
+        OPENABLE_SCHEMES.iter().any(|scheme| {
+            self.uri.len() > scheme.len()
+                && self.uri.is_char_boundary(scheme.len())
+                && self.uri[..scheme.len()].eq_ignore_ascii_case(scheme)
+        })
     }
 }
 
@@ -40,24 +49,29 @@ pub(crate) fn url_regex() -> RegexSearch {
 /// The link at a cell: an OSC 8 hyperlink if the program set one there, otherwise a URL in the text.
 pub(crate) fn link_at<T>(term: &Term<T>, regex: &mut RegexSearch, point: Point) -> Option<Link> {
     // The point may be from before a resize (the pointer resting on a terminal that got smaller).
-    if point.line < term.topmost_line() || point.line > term.bottommost_line() || point.column >= term.columns() {
+    if point.line < term.topmost_line()
+        || point.line > term.bottommost_line()
+        || point.column >= term.columns()
+    {
         return None;
     }
     hyperlink_at(term, point).or_else(|| url_at(term, regex, point))
 }
 
-/// An OSC 8 hyperlink: the run of cells (also across wrapped lines) with the same link.
+/// An OSC 8 hyperlink: the run of cells (also across wrapped lines) with the same link, bounded so
+/// an unclosed hyperlink can't walk the entire scrollback.
 fn hyperlink_at<T>(term: &Term<T>, point: Point) -> Option<Link> {
     // Prompt marks from shell integration aren't links.
-    let link = term
-        .grid()[point]
-        .hyperlink()
-        .filter(|l| !crate::shell_integration::is_prompt_mark(l.uri()) && !crate::images::is_image_mark(l.uri()))?;
+    let link = term.grid()[point].hyperlink().filter(|l| {
+        !crate::shell_integration::is_prompt_mark(l.uri()) && !crate::images::is_image_mark(l.uri())
+    })?;
+    let min_line = (point.line - MAX_HYPERLINK_SPAN_LINES).max(term.topmost_line());
+    let max_line = (point.line + MAX_HYPERLINK_SPAN_LINES).min(term.bottommost_line());
     let same = |p: Point| term.grid()[p].hyperlink().as_ref() == Some(&link);
     let mut start = point;
     loop {
         let previous = start.sub(term, Boundary::Grid, 1);
-        if previous == start || !same(previous) {
+        if previous == start || previous.line < min_line || !same(previous) {
             break;
         }
         start = previous;
@@ -65,12 +79,16 @@ fn hyperlink_at<T>(term: &Term<T>, point: Point) -> Option<Link> {
     let mut end = point;
     loop {
         let next = end.add(term, Boundary::Grid, 1);
-        if next == end || !same(next) {
+        if next == end || next.line > max_line || !same(next) {
             break;
         }
         end = next;
     }
-    Some(Link { uri: link.uri().to_owned(), start, end })
+    Some(Link {
+        uri: link.uri().to_owned(),
+        start,
+        end,
+    })
 }
 
 /// A URL in the text around the point (the whole line, including wrapped parts).
@@ -84,21 +102,42 @@ fn url_at<T>(term: &Term<T>, regex: &mut RegexSearch, point: Point) -> Option<Li
     // Punctuation after a URL usually ends the sentence, and a closing bracket without an opening
     // one in the URL belongs to the text around it: "(see https://example.com)."
     let mut uri = term.bounds_to_string(start, end);
-    loop {
-        let last = uri.chars().last()?;
-        let unbalanced = |open: char, close: char| {
-            last == close && uri.matches(close).count() > uri.matches(open).count()
+    let (mut open_paren, mut close_paren) = (0usize, 0usize);
+    let (mut open_bracket, mut close_bracket) = (0usize, 0usize);
+    for c in uri.chars() {
+        match c {
+            '(' => open_paren += 1,
+            ')' => close_paren += 1,
+            '[' => open_bracket += 1,
+            ']' => close_bracket += 1,
+            _ => {}
+        }
+    }
+    while let Some(last) = uri.chars().last() {
+        let trailing = match last {
+            '.' | ',' | ':' | ';' | '!' | '?' | '\'' => true,
+            ')' if close_paren > open_paren => {
+                close_paren -= 1;
+                true
+            }
+            ']' if close_bracket > open_bracket => {
+                close_bracket -= 1;
+                true
+            }
+            _ => false,
         };
-        let trailing = matches!(last, '.' | ',' | ':' | ';' | '!' | '?' | '\'')
-            || unbalanced('(', ')')
-            || unbalanced('[', ']');
         if !trailing {
             break;
         }
         uri.pop();
         end = end.sub(term, Boundary::Grid, 1);
     }
-    (start <= point && point <= end && uri.contains(':')).then_some(Link { uri, start, end })
+    let has_body = uri
+        .split_once("://")
+        .map(|(_, rest)| !rest.is_empty())
+        .or_else(|| uri.split_once(':').map(|(_, rest)| !rest.is_empty()))
+        .unwrap_or(false);
+    (start <= point && point <= end && has_body).then_some(Link { uri, start, end })
 }
 
 #[cfg(test)]
@@ -112,7 +151,11 @@ mod tests {
     use crate::terminal::TermSize;
 
     fn term(text: &str, columns: usize) -> Term<VoidListener> {
-        let mut term = Term::new(Config::default(), &TermSize { columns, lines: 5 }, VoidListener);
+        let mut term = Term::new(
+            Config::default(),
+            &TermSize { columns, lines: 5 },
+            VoidListener,
+        );
         let mut parser: Processor = Processor::new();
         parser.advance(&mut term, text.replace('\n', "\r\n").as_bytes());
         term
@@ -125,14 +168,22 @@ mod tests {
     #[test]
     fn urls_in_text() {
         let mut regex = url_regex();
-        let term = term("see https://example.com/a_(b) now\n(at http://x.org/p).", 60);
+        let term = term(
+            "see https://example.com/a_(b) now\n(at http://x.org/p).\njust https://.",
+            60,
+        );
         let link = link_at(&term, &mut regex, at(0, 10)).unwrap();
         assert_eq!(link.uri, "https://example.com/a_(b)");
         assert_eq!((link.start, link.end), (at(0, 4), at(0, 28)));
         assert!(link.openable());
         assert!(link_at(&term, &mut regex, at(0, 1)).is_none());
         // Brackets and the period around the URL are not part of it.
-        assert_eq!(link_at(&term, &mut regex, at(1, 8)).unwrap().uri, "http://x.org/p");
+        assert_eq!(
+            link_at(&term, &mut regex, at(1, 8)).unwrap().uri,
+            "http://x.org/p"
+        );
+        // Scheme-only matches after stripping trailing punctuation are rejected.
+        assert!(link_at(&term, &mut regex, at(2, 8)).is_none());
     }
 
     #[test]
@@ -155,13 +206,27 @@ mod tests {
     #[test]
     fn osc8_hyperlinks() {
         let mut regex = url_regex();
-        let term = term("ls: \x1b]8;;file:///etc/hosts\x1b\\hosts\x1b]8;;\x1b\\ done", 40);
+        let term = term(
+            "ls: \x1b]8;;file:///etc/hosts\x1b\\hosts\x1b]8;;\x1b\\ done",
+            40,
+        );
         let link = link_at(&term, &mut regex, at(0, 6)).unwrap();
         assert_eq!(link.uri, "file:///etc/hosts");
         assert_eq!((link.start, link.end), (at(0, 4), at(0, 8)));
+        assert!(!link.openable()); // file: links are copy-only
         assert!(link_at(&term, &mut regex, at(0, 10)).is_none());
 
-        let odd = Link { uri: "javascript:alert(1)".into(), start: at(0, 0), end: at(0, 0) };
+        let odd = Link {
+            uri: "javascript:alert(1)".into(),
+            start: at(0, 0),
+            end: at(0, 0),
+        };
         assert!(!odd.openable());
+        let ctl = Link {
+            uri: "https://example.com/\nfoo".into(),
+            start: at(0, 0),
+            end: at(0, 0),
+        };
+        assert!(!ctl.openable());
     }
 }

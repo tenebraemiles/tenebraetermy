@@ -219,8 +219,8 @@ ApplicationWindow {
         popup.topInset = 0;
         popup.rightInset = 0;
         popup.bottomInset = 0;
-        // Owned by the window (the popup reparents it into itself when it becomes the background).
-        popup.background = plainPopupBackground.createObject(window.contentItem);
+        // Owned by the popup so it is destroyed with it.
+        popup.background = plainPopupBackground.createObject(popup);
     }
     Component {
         id: plainPopupBackground
@@ -255,7 +255,7 @@ ApplicationWindow {
     // a moment after the first window opens (asking wsl.exe takes a little while).
     Timer {
         interval: 1500
-        running: Qt.platform.os === "windows" && window.initialized
+        running: Qt.platform.os === "windows" && window.primary && window.initialized
         onTriggered: window.addWslProfiles()
     }
     function addWslProfiles() {
@@ -302,12 +302,23 @@ ApplicationWindow {
         view.hidePointerWhileTyping = settings.hidePointerWhileTyping;
     }
 
-    // A local file path from a file:// URL. On Windows: file:///C:/My%20Files -> C:\My Files.
+    // A local file path from a file:// URL. On Windows: file:///C:/My%20Files -> C:\My Files,
+    // and file://server/share -> \\server\share.
     function urlToPath(url) {
-        const path = decodeURIComponent(url.toString().replace(/^file:\/\//, ""));
-        if (Qt.platform.os !== "windows" || !/^\/[A-Za-z]:/.test(path))
+        const raw = url.toString().replace(/^file:\/\//, "");
+        let path = raw;
+        try {
+            path = decodeURIComponent(raw);
+        } catch (e) {
+            path = raw;
+        }
+        if (Qt.platform.os !== "windows")
             return path;
-        return path.slice(1).replace(/\//g, "\\");
+        if (/^\/[A-Za-z]:/.test(path))
+            return path.slice(1).replace(/\//g, "\\");
+        if (!path.startsWith("/") && path.includes("/"))
+            return "\\\\" + path.replace(/\//g, "\\");
+        return path;
     }
 
     // Folder for the first tab (and new tabs when they don't follow the current tab).
@@ -336,6 +347,13 @@ ApplicationWindow {
                 names.push(name);
         }
         return names;
+    }
+
+    function tabIndexByUid(uid) {
+        for (let i = 0; i < tabs.count; ++i)
+            if (tabs.get(i).uid === uid)
+                return i;
+        return -1;
     }
 
     function pageForUid(uid) {
@@ -409,6 +427,8 @@ ApplicationWindow {
     // --- Zoom pane: one pane of a split fills the tab for a while (toggle back) ---------------
 
     function toggleZoom(pane) {
+        if (!pane || !pane.tabPage)
+            return;
         const page = pane.tabPage;
         if (page.zoomedPane)
             unzoom(page);
@@ -416,7 +436,8 @@ ApplicationWindow {
             page.zoomedPane = pane;
             applyZoom(page);
         }
-        pane.view.forceActiveFocus();
+        if (pane.view)
+            pane.view.forceActiveFocus();
     }
 
     function unzoom(page) {
@@ -470,12 +491,15 @@ ApplicationWindow {
             return any;
         };
         show(page.root);
-        tabs.setProperty(page.index, "zoomed", zoomed !== null);
+        if (page.index >= 0 && page.index < tabs.count)
+            tabs.setProperty(page.index, "zoomed", zoomed !== null);
     }
 
     // `directory` and `profileId` are for restoring a session; by default the new pane follows
     // the split one. Returns the new pane.
     function splitPane(pane, orientation, directory, profileId, session, command) {
+        if (!pane || !pane.tabPage)
+            return null;
         const page = pane.tabPage;
         unzoom(page);
         if (directory === undefined)
@@ -512,12 +536,14 @@ ApplicationWindow {
             equalizeSplit(split, area);
         }
         page.paneCount = page.panes().length;
-        Qt.callLater(() => newPane.view.forceActiveFocus());
+        Qt.callLater(() => { if (newPane && newPane.view) newPane.view.forceActiveFocus(); });
         return newPane;
     }
 
     // Close a pane on the user's request, asking first if a program is still running in it.
     function requestClosePane(pane) {
+        if (!pane || !pane.tabPage || !pane.view)
+            return;
         const program = settings.confirmClose ? pane.view.session.runningProgram() : "";
         if (program === "") {
             closePane(pane);
@@ -529,6 +555,8 @@ ApplicationWindow {
     }
 
     function closePane(pane) {
+        if (!pane || !pane.tabPage)
+            return;
         const page = pane.tabPage;
         unzoom(page);
         const owner = pane.ownerSplit;
@@ -567,12 +595,15 @@ ApplicationWindow {
         page.paneCount = left.length;
         if (wasActive && left.length > 0) {
             page.activePane = left[0];
-            Qt.callLater(() => { if (page.activePane) page.activePane.view.forceActiveFocus(); });
+            if (page === window.currentPage)
+                Qt.callLater(() => { if (page && page === window.currentPage && page.activePane && page.activePane.view) page.activePane.view.forceActiveFocus(); });
         }
     }
 
     // Move the focus to the nearest pane in a direction (dx, dy: -1, 0 or 1).
     function focusPane(pane, dx, dy) {
+        if (!pane || !pane.tabPage)
+            return;
         const page = pane.tabPage;
         // Moving to another pane leaves zoom (as in tmux).
         unzoom(page);
@@ -603,6 +634,8 @@ ApplicationWindow {
 
     // Shortcuts for interface actions, coming from a pane's session (ids in src/shortcuts.rs).
     function runAction(action, pane) {
+        if (!pane || !pane.tabPage)
+            return;
         switch (action) {
         case "new-tab": newTab(); break;
         case "new-window": openNewWindow(); break;
@@ -613,8 +646,8 @@ ApplicationWindow {
         case "move-tab-left": moveTab(tabBar.currentIndex, tabBar.currentIndex - 1); break;
         case "move-tab-right": moveTab(tabBar.currentIndex, tabBar.currentIndex + 1); break;
         // Later: the key press is still being handled by the session that moves.
-        case "move-tab-to-new-window": Qt.callLater(moveTabToNewWindow, pane.tabPage.index); break;
-        case "rename-tab": renameTab(pane.tabPage.index); break;
+        case "move-tab-to-new-window": Qt.callLater(moveTabToNewWindow, pane.tabPage.uid); break;
+        case "rename-tab": renameTab(pane.tabPage.uid); break;
         case "find": pane.openSearch(); break;
         case "clear-scrollback": pane.view.session.clearScrollback(); break;
         case "save-output": saveOutputDialog.saveFor(pane); break;
@@ -632,6 +665,8 @@ ApplicationWindow {
     // The terminal bell: sound, flash, and attention for tabs or windows in the background.
     property real lastBell: 0
     function ringBell(pane) {
+        if (!pane || !pane.tabPage || !pane.view)
+            return;
         const page = pane.tabPage;
         const now = Date.now();
         if (now - lastBell < 150)
@@ -644,7 +679,7 @@ ApplicationWindow {
         if (mode === "visual" || mode === "both")
             pane.flash();
         if (profile.bellAttention && mode !== "off") {
-            if (page !== currentPage)
+            if (page !== currentPage && page.index >= 0 && page.index < tabs.count)
                 tabs.setProperty(page.index, "bell", true);
             if (!window.active)
                 window.alert(0);
@@ -672,6 +707,10 @@ ApplicationWindow {
             if (source !== window)
                 window.reloadSettings(source.appSettings);
         }
+        function onSshHostsChanged(source) {
+            if (source !== window && sshPanel.open)
+                sshPanel.load();
+        }
     }
 
     // The settings object, for the other windows (see reloadSettings).
@@ -680,9 +719,11 @@ ApplicationWindow {
     // Take the settings another window saved (from its Settings object: they reach the settings
     // file only a moment later), and the profiles, themes and shortcuts.
     function reloadSettings(from) {
+        const perWindow = ["objectName", "category", "location",
+                           "windowWidth", "windowHeight", "windowMaximized", "sshPanelWidth"];
         for (const key of Object.keys(settings)) {
             const value = from[key];
-            if (key !== "objectName" && key !== "category" && key !== "location"
+            if (!perWindow.includes(key)
                     && ["boolean", "number", "string"].includes(typeof value) && settings[key] !== value)
                 settings[key] = value;
         }
@@ -770,6 +811,8 @@ ApplicationWindow {
 
     // Use another profile in a terminal. The command and start folder only matter for new ones.
     function setPaneProfile(pane, id) {
+        if (!pane || !pane.view)
+            return;
         pane.profileId = id;
         applySettingsTo(pane.view, profileById(id));
     }
@@ -801,11 +844,18 @@ ApplicationWindow {
 
     // User-made themes from their files: [{ id (= file name), name, colors }].
     property var userThemes: []
+    // Cached read-only list of built-in + user themes (avoids cloning color arrays per pane).
+    property var allThemesCache: []
+
+    function rebuildThemesCache() {
+        allThemesCache = builtinThemes().concat(userThemes);
+    }
 
     function loadUserThemes() {
         userThemes = parseJson(helperSession.loadUserThemes(), []);
         migrateCustomThemes();
         migrateThemeOverrides();
+        rebuildThemesCache();
     }
 
     // Write the user's themes to their files. Returns { oldId: newId } (file names follow theme
@@ -815,11 +865,13 @@ ApplicationWindow {
         if (!Array.isArray(reply.themes)) {
             console.warn("Saving themes failed:", reply.error);
             userThemes = themes;
+            rebuildThemesCache();
             return null;
         }
         const ids = {};
         themes.forEach((t, i) => ids[t.id] = reply.themes[i].id);
         userThemes = reply.themes;
+        rebuildThemesCache();
         return ids;
     }
 
@@ -878,7 +930,9 @@ ApplicationWindow {
     }
 
     function themeColorsFor(id, themes) {
-        const list = themes || savedThemes();
+        if (!themes && allThemesCache.length === 0)
+            rebuildThemesCache();
+        const list = themes || allThemesCache;
         const theme = list.find(t => t.id === id) || list[0];
         return theme ? theme.colors : [];
     }
@@ -1003,18 +1057,23 @@ ApplicationWindow {
     Timer {
         interval: 1000
         repeat: true
-        running: true
+        running: window.visible
         onTriggered: if (window.titleNeedsPolling()) window.updateTabTitles()
     }
+    onVisibleChanged: if (visible && titleNeedsPolling()) updateTabTitles()
 
-    function renameTab(index) {
-        if (index >= 0 && index < tabs.count)
-            renameDialog.ask(index);
+    function renameTab(uid) {
+        if (tabIndexByUid(uid) >= 0)
+            renameDialog.ask(uid);
     }
 
     function setCustomTitle(index, text) {
+        if (index < 0 || index >= tabs.count)
+            return;
         tabs.setProperty(index, "customTitle", text);
-        views.itemAt(index).updateTitle();
+        const page = views.itemAt(index);
+        if (page)
+            page.updateTitle();
     }
 
     // How the first panes of tabs being created start, by tab uid: { session, command } (the tab page takes it).
@@ -1113,11 +1172,32 @@ ApplicationWindow {
 
     property bool finished: false
 
+    function discardTreeSessions(node) {
+        if (!node)
+            return;
+        if (node.session) {
+            WindowHub.discardParked(node.session);
+            node.session = null;
+        }
+        if (Array.isArray(node.children)) {
+            for (const child of node.children)
+                discardTreeSessions(child);
+        }
+    }
+
     // Close the window for good (WindowHub deletes it, and quits after the last one).
     function finishClosing() {
         if (finished)
             return;
         finished = true;
+        for (const uid in pendingSessions) {
+            if (pendingSessions[uid] && pendingSessions[uid].session)
+                WindowHub.discardParked(pendingSessions[uid].session);
+        }
+        pendingSessions = {};
+        for (const layout of pendingLayouts)
+            discardTreeSessions(layout.tree);
+        pendingLayouts = [];
         hide();
         settings.sync();
         Qt.callLater(() => WindowHub.closeWindow(window));
@@ -1190,7 +1270,11 @@ ApplicationWindow {
         interval: 30000
         repeat: true
         running: settings.restoreSession
-        onTriggered: window.saveSession()
+        onTriggered: {
+            const list = WindowHub.windows();
+            if (list.length > 0 && list[0] === window)
+                window.saveSession();
+        }
     }
 
     function firstPaneOf(node) {
@@ -1225,8 +1309,14 @@ ApplicationWindow {
             const first = firstPaneOf(tab.tree);
             newTab(first.profile || "", first.directory || "", first.session || null, first.command || "");
             const index = tabs.count - 1;
-            if (tab.customTitle)
+            if (tab.customTitle) {
                 tabs.setProperty(index, "customTitle", String(tab.customTitle));
+                if (!tab.tree.children) {
+                    const page = views.itemAt(index);
+                    if (page)
+                        page.updateTitle();
+                }
+            }
             if (tab.tree.children)
                 layouts.push({ page: views.itemAt(index), tree: tab.tree });
         }
@@ -1240,19 +1330,33 @@ ApplicationWindow {
         id: layoutTimer
         interval: 50
         onTriggered: {
-            for (const layout of window.pendingLayouts) {
+            const layouts = window.pendingLayouts;
+            window.pendingLayouts = [];
+            for (const layout of layouts) {
+                if (!layout.page || !layout.page.root || !layout.page.parent) {
+                    window.discardTreeSessions(layout.tree);
+                    continue;
+                }
                 window.buildTree(layout.page.root, layout.tree);
                 // Tabs not shown yet have no size; every tab gets the size of the tab area.
                 const area = layout.page.parent;
                 window.sizeTree(layout.page.root, layout.tree, area.width, area.height);
                 // The first pane is the active one (splitting focused the newest).
-                layout.page.activePane = layout.page.panes()[0];
+                const panes = layout.page.panes();
+                if (panes.length > 0)
+                    layout.page.activePane = panes[0];
                 layout.page.updateTitle();
             }
-            window.pendingLayouts = [];
             // Building the splits moved the focus; give it back to the current tab's first pane.
-            if (window.currentPage)
-                Qt.callLater(() => window.currentPage.panes()[0].view.forceActiveFocus());
+            if (window.currentPage) {
+                Qt.callLater(() => {
+                    if (!window.currentPage)
+                        return;
+                    const panes = window.currentPage.panes();
+                    if (panes.length > 0 && panes[0].view)
+                        panes[0].view.forceActiveFocus();
+                });
+            }
         }
     }
 
@@ -1306,16 +1410,20 @@ ApplicationWindow {
 
     // Move a tab, with its splits and running programs, to a new window of the same size. The
     // terminal sessions move; the new window builds new panes around them.
-    function moveTabToNewWindow(index) {
+    function moveTabToNewWindow(uid) {
+        const index = tabIndexByUid(uid);
         if (index < 0 || index >= tabs.count || tabs.count < 2)
             return;
         const page = views.itemAt(index);
+        if (!page || !page.root)
+            return;
         const tab = { customTitle: tabs.get(index).customTitle, tree: paneTree(page.root, page, true) };
         // The window size, not its maximized state: a moved tab gets a window of its own.
         const size = visibility === Window.Windowed ? { w: width, h: height }
                                                     : { w: settings.windowWidth, h: settings.windowHeight };
         tabs.remove(index);
-        WindowHub.openWindow({ startTabs: [tab], startCurrent: 0, startWidth: size.w, startHeight: size.h });
+        if (!WindowHub.openWindow({ startTabs: [tab], startCurrent: 0, startWidth: size.w, startHeight: size.h }))
+            discardTreeSessions(tab.tree);
     }
 
     function cycleTab(step) {
@@ -1359,7 +1467,9 @@ ApplicationWindow {
                     break;
                 }
             }
-            if (window.visibility === Window.Minimized)
+            if (!window.visible)
+                window.show();
+            else if (window.visibility === Window.Minimized)
                 window.showNormal();
             window.raise();
             window.requestActivate();
@@ -1369,6 +1479,8 @@ ApplicationWindow {
     // Whether a pane is out of sight: another tab, another pane of a zoomed tab, or the window
     // isn't active.
     function paneHidden(pane) {
+        if (!pane || !pane.tabPage)
+            return true;
         const page = pane.tabPage;
         return !window.active || page !== currentPage || (page.zoomedPane !== null && page.zoomedPane !== pane);
     }
@@ -1376,7 +1488,11 @@ ApplicationWindow {
     // Tell the user about something in a pane: a desktop notification, and a mark on its tab
     // until the tab is looked at.
     function notifyFrom(pane, title, body) {
+        if (!pane || !pane.tabPage)
+            return;
         const page = pane.tabPage;
+        if (page.index < 0 || page.index >= tabs.count)
+            return;
         notifications.notify(String(page.uid), title, body + "\n" + tabs.get(page.index).title);
         if (page !== currentPage || !window.active)
             tabs.setProperty(page.index, "attention", true);
@@ -1455,13 +1571,14 @@ ApplicationWindow {
         }
     }
 
-    // Hide when another application gets the focus (not when one of our own dialogs does).
+    // Hide when another application or another terminal window gets the focus (not our dialogs).
     Timer {
         id: autoHideTimer
         interval: 250
         onTriggered: {
             if (window.dropDownMode && settings.dropDownAutoHide && window.visible
-                    && Qt.application.state !== Qt.ApplicationActive)
+                    && (Qt.application.state !== Qt.ApplicationActive
+                        || window.otherWindows().some(w => w.active)))
                 window.hide();
         }
     }
@@ -1470,6 +1587,9 @@ ApplicationWindow {
     // The KDE style shows "&" in texts as it is; other styles (Fusion, Fluent) take it for a
     // keyboard accelerator.
     readonly property bool kdeStyle: WindowHub.styleName() === "org.kde.desktop"
+    function escapeAmpersand(text) {
+        return kdeStyle ? text : text.replace(/&/g, "&&");
+    }
     // Every tab has the same width (logical pixels), chosen from these in Settings.
     readonly property var tabSizes: [
         { id: "extra-narrow", name: "Extra narrow", width: 140 },
@@ -1570,6 +1690,7 @@ ApplicationWindow {
                 // Tabs scrolled out of view must not draw over the arrows.
                 clip: true
 
+                FontMetrics { id: tabBarFont; font: tabBar.font }
                 readonly property ListView strip: contentItem as ListView
                 readonly property bool overflowing: strip !== null && strip.contentWidth > strip.width + 1
                 readonly property bool atStart: strip === null || strip.contentX <= strip.originX + 1
@@ -1688,10 +1809,9 @@ ApplicationWindow {
                             readonly property string prefix: (tab.bell ? "🔔 " : "") + (tab.attention ? "● " : "")
                                                              + (tab.zoomed ? "⤢ " : "")
                             // The longest title that fits; the shortest one is elided if needed.
-                            text: prefix + ([tab.title, tab.titleShort].find(t => tabFont.advanceWidth(prefix + t) <= width)
+                            text: prefix + ([tab.title, tab.titleShort].find(t => tabBarFont.advanceWidth(prefix + t) <= width)
                                             ?? tab.titleShortest)
                             elide: Text.ElideRight
-                            FontMetrics { id: tabFont; font: tabLabel.font }
                             horizontalAlignment: Text.AlignHCenter
                             opacity: tab.checked ? 1 : 0.75
                         }
@@ -1725,7 +1845,8 @@ ApplicationWindow {
                             ToolTip.text: window.tooltipWithShortcut("Close tab", "close-tab")
                         }
 
-                        ToolTip.visible: hovered && tab.title !== tab.titleShort
+                        ToolTip.visible: hovered && (tab.title !== tab.titleShort || tabLabel.truncated
+                                                     || tabLabel.text !== tabLabel.prefix + tab.title)
                         ToolTip.delay: 600
                         ToolTip.text: tab.title
 
@@ -1750,7 +1871,7 @@ ApplicationWindow {
                                     tabBar.currentIndex = tab.index;
                                 } else {
                                     if (detaching && startIndex >= 0)
-                                        Qt.callLater(window.moveTabToNewWindow, tab.index);
+                                        Qt.callLater(window.moveTabToNewWindow, tab.uid);
                                     startIndex = -1;
                                     detaching = false;
                                 }
@@ -1768,11 +1889,11 @@ ApplicationWindow {
                         // Double-click renames the tab.
                         TapHandler {
                             acceptedButtons: Qt.LeftButton
-                            onDoubleTapped: window.renameTab(tab.index)
+                            onDoubleTapped: window.renameTab(tab.uid)
                         }
                         TapHandler {
                             acceptedButtons: Qt.RightButton
-                            onTapped: (eventPoint, button) => tabMenu.openFor(tab.index, tab, eventPoint.position)
+                            onTapped: (eventPoint, button) => tabMenu.openFor(tab.uid, tab, eventPoint.position)
                         }
                     }
                 }
@@ -1861,7 +1982,7 @@ ApplicationWindow {
                         model: window.profiles
                         delegate: MenuItem {
                             required property var modelData
-                            text: modelData.name.replace(/&/g, "&&")
+                            text: window.escapeAmpersand(modelData.name)
                                   + (modelData.id === window.defaultProfileId ? "  (default)" : "")
                             icon.name: "utilities-terminal"
                             onTriggered: window.newTab(modelData.id)
@@ -1967,6 +2088,8 @@ ApplicationWindow {
                         const profile = window.profileById(pane.profileId);
                         pane.profileId = profile.id;
                         window.applySettingsTo(view, profile);
+                        if (session.hasExited())
+                            Qt.callLater(window.closePane, pane);
                         return;
                     }
                     window.initialize(session);
@@ -2017,28 +2140,65 @@ ApplicationWindow {
                     }
                 }
 
-                // Cursor blinking (the session only blinks when the cursor style asks for it).
+                // Cursor blinking (runs only while focused, active, and enabled in the profile).
                 Timer {
                     interval: 530
                     repeat: true
-                    running: view.activeFocus
+                    running: view.activeFocus && window.active && window.profileById(pane.profileId).cursorBlink
                     onTriggered: view.session.blinkTick()
                 }
 
                 // Images (Sixel, kitty graphics), over the text where programs placed them; they
-                // scroll with it.
+                // scroll with it. Updated in place so scrolling doesn't destroy/recreate delegates.
                 Item {
+                    id: imageLayer
                     anchors.fill: parent
                     clip: true
+
+                    ListModel { id: imageModel }
+
+                    function syncImages() {
+                        const list = window.parseJson(view.session.images, []);
+                        while (imageModel.count > list.length)
+                            imageModel.remove(imageModel.count - 1);
+                        for (let i = 0; i < list.length; ++i) {
+                            const item = {
+                                imageId: Number(list[i].id),
+                                xPos: Number(list[i].x),
+                                yPos: Number(list[i].y),
+                                wSize: Number(list[i].w),
+                                hSize: Number(list[i].h)
+                            };
+                            if (i < imageModel.count)
+                                imageModel.set(i, item);
+                            else
+                                imageModel.append(item);
+                        }
+                    }
+
+                    Component.onCompleted: syncImages()
+                    Connections {
+                        target: view.session
+                        function onImagesChanged() { imageLayer.syncImages() }
+                    }
+
                     Repeater {
-                        model: JSON.parse(view.session.images)
+                        model: imageModel
                         delegate: Image {
-                            required property var modelData
-                            x: modelData.x
-                            y: modelData.y
-                            width: modelData.w
-                            height: modelData.h
-                            source: "image://terminal/" + modelData.id
+                            required property int imageId
+                            required property real xPos
+                            required property real yPos
+                            required property real wSize
+                            required property real hSize
+                            readonly property real dpr: window.screen ? window.screen.devicePixelRatio : 1
+                            x: xPos
+                            y: yPos
+                            width: wSize
+                            height: hSize
+                            source: "image://terminal/" + imageId
+                            sourceSize: Qt.size(Math.max(1, Math.round(wSize * dpr)),
+                                                Math.max(1, Math.round(hSize * dpr)))
+                            cache: false
                             fillMode: Image.Stretch
                             smooth: true
                         }
@@ -2310,12 +2470,14 @@ ApplicationWindow {
             refresh();
         }
 
+        property var filteredHosts: []
+
         function save(list) {
             const error = window.helperSession.saveSshHosts(JSON.stringify({ hosts: list }));
             if (error !== "")
                 confirmDialog.ask("Couldn't Save the Servers", error, "OK", "dialog-ok", null, null);
             load();
-            WindowHub.announceSettingsChanged(window);
+            WindowHub.announceSshHostsChanged(window);
         }
 
         // The list shown: matching the search, by group (servers without one last), then by name.
@@ -2328,9 +2490,10 @@ ApplicationWindow {
             const key = h => (h.group ? "0" + h.group.toLowerCase() : "1") + "\u0000" + String(h.name).toLowerCase();
             matching.sort((a, b) => key(a) < key(b) ? -1 : key(a) > key(b) ? 1 : 0);
             const grouped = hosts.some(h => h.group);
+            filteredHosts = matching;
             hostModel.clear();
-            for (const h of matching)
-                hostModel.append({ host: JSON.stringify(h), name: String(h.name), section: grouped ? (h.group || "Other") : "" });
+            for (let i = 0; i < matching.length; ++i)
+                hostModel.append({ hostIndex: i, name: String(matching[i].name), section: grouped ? (matching[i].group || "Other") : "" });
         }
 
         function subtitle(h) {
@@ -2420,8 +2583,8 @@ ApplicationWindow {
                     placeholderText: "Search servers…"
                     onTextChanged: sshPanel.refresh()
                     Keys.onDownPressed: { hostList.forceActiveFocus(); hostList.currentIndex = Math.max(0, hostList.currentIndex); }
-                    Keys.onReturnPressed: if (hostModel.count > 0) sshPanel.connect(JSON.parse(hostModel.get(0).host), "tab")
-                    Keys.onEnterPressed: if (hostModel.count > 0) sshPanel.connect(JSON.parse(hostModel.get(0).host), "tab")
+                    Keys.onReturnPressed: if (sshPanel.filteredHosts.length > 0) sshPanel.connect(sshPanel.filteredHosts[0], "tab")
+                    Keys.onEnterPressed: if (sshPanel.filteredHosts.length > 0) sshPanel.connect(sshPanel.filteredHosts[0], "tab")
                     Keys.onEscapePressed: sshPanel.toggle()
                 }
 
@@ -2449,15 +2612,15 @@ ApplicationWindow {
                             opacity: 0.7
                         }
                     }
-                    Keys.onReturnPressed: if (currentIndex >= 0) sshPanel.connect(JSON.parse(hostModel.get(currentIndex).host), "tab")
-                    Keys.onEnterPressed: if (currentIndex >= 0) sshPanel.connect(JSON.parse(hostModel.get(currentIndex).host), "tab")
+                    Keys.onReturnPressed: if (currentIndex >= 0 && currentIndex < sshPanel.filteredHosts.length) sshPanel.connect(sshPanel.filteredHosts[currentIndex], "tab")
+                    Keys.onEnterPressed: if (currentIndex >= 0 && currentIndex < sshPanel.filteredHosts.length) sshPanel.connect(sshPanel.filteredHosts[currentIndex], "tab")
                     Keys.onEscapePressed: sshPanel.toggle()
 
                     delegate: ItemDelegate {
                         id: hostRow
                         required property int index
-                        required property string host
-                        readonly property var server: JSON.parse(host)
+                        required property int hostIndex
+                        readonly property var server: sshPanel.filteredHosts[hostIndex] || ({ name: "", host: "", description: "" })
                         width: ListView.view.width
                         highlighted: ListView.isCurrentItem
                         focusPolicy: Qt.NoFocus
@@ -2598,6 +2761,7 @@ ApplicationWindow {
         readonly property bool fromConfig: original !== null && original.fromSshConfig === true
 
         title: isNew ? "Add Server" : "Edit Server"
+        parent: Overlay.overlay
         modal: true
         anchors.centerIn: parent
         width: Math.min(520, window.width - 40)
@@ -2780,7 +2944,11 @@ ApplicationWindow {
                     // The full title, and shorter ones (with the folder path abbreviated) for the
                     // tab when the full one doesn't fit.
                     const lookups = {};
-                    const titles = [0, 1, 2].map(level => window.tabTitle(template, activePane, index + 1, level, lookups));
+                    const full = window.tabTitle(template, activePane, index + 1, 0, lookups);
+                    const titles = /%D/.test(template)
+                        ? [full, window.tabTitle(template, activePane, index + 1, 1, lookups),
+                           window.tabTitle(template, activePane, index + 1, 2, lookups)]
+                        : [full, full, full];
                     if (titles[0] !== displayTitle)
                         displayTitle = titles[0];
                     const roles = ["title", "titleShort", "titleShortest"];
@@ -2838,6 +3006,7 @@ ApplicationWindow {
         property string acceptIcon: ""
         property var acceptAction: null
         property var rejectAction: null
+        property bool showCancel: true
 
         function ask(heading, text, buttonText, buttonIcon, onAccept, onReject) {
             title = heading;
@@ -2846,6 +3015,7 @@ ApplicationWindow {
             acceptIcon = buttonIcon;
             acceptAction = onAccept;
             rejectAction = onReject;
+            showCancel = onAccept !== null || onReject !== null;
             open();
         }
 
@@ -2881,6 +3051,7 @@ ApplicationWindow {
             Button {
                 text: "Cancel"
                 icon.name: "dialog-cancel"
+                visible: confirmDialog.showCancel
                 DialogButtonBox.buttonRole: DialogButtonBox.RejectRole
             }
         }
@@ -2891,12 +3062,24 @@ ApplicationWindow {
         Component.onCompleted: window.usePlainPopupBackground(this)
         id: tabMenu
 
-        property int index: -1
+        property int tabUid: -1
         property bool renamed: false
+        property bool canMoveLeft: false
+        property bool canMoveRight: false
+        property bool monitoringActivity: false
+        property bool monitoringSilence: false
 
-        function openFor(index, item, position) {
-            tabMenu.index = index;
-            renamed = tabs.get(index).customTitle !== "";
+        function openFor(uid, item, position) {
+            const idx = window.tabIndexByUid(uid);
+            if (idx < 0)
+                return;
+            const page = views.itemAt(idx);
+            tabUid = uid;
+            renamed = tabs.get(idx).customTitle !== "";
+            canMoveLeft = idx > 0;
+            canMoveRight = idx < tabs.count - 1;
+            monitoringActivity = page ? page.monitorActivity : false;
+            monitoringSilence = page ? page.monitorSilence : false;
             popup(item, position.x, position.y);
         }
 
@@ -2905,22 +3088,28 @@ ApplicationWindow {
         MenuItem {
             text: "&Rename Tab…"
             icon.name: "edit-rename"
-            onTriggered: Qt.callLater(window.renameTab, tabMenu.index)
+            onTriggered: Qt.callLater(window.renameTab, tabMenu.tabUid)
         }
         MenuItem {
             text: "R&eset Title"
             icon.name: "edit-undo"
             enabled: tabMenu.renamed
-            onTriggered: window.setCustomTitle(tabMenu.index, "")
+            onTriggered: {
+                const idx = window.tabIndexByUid(tabMenu.tabUid);
+                if (idx >= 0)
+                    window.setCustomTitle(idx, "");
+            }
         }
         MenuSeparator {}
         MenuItem {
             text: "Monitor for &Activity"
             icon.name: "dialog-information"
             checkable: true
-            checked: tabMenu.index >= 0 && tabMenu.index < tabs.count && views.itemAt(tabMenu.index).monitorActivity
+            checked: tabMenu.monitoringActivity
             onTriggered: {
-                const page = views.itemAt(tabMenu.index);
+                const page = window.pageForUid(tabMenu.tabUid);
+                if (!page)
+                    return;
                 page.monitorActivity = !page.monitorActivity;
                 page.activityNotified = false;
             }
@@ -2929,9 +3118,11 @@ ApplicationWindow {
             text: "Monitor for &Silence"
             icon.name: "player-volume-muted"
             checkable: true
-            checked: tabMenu.index >= 0 && tabMenu.index < tabs.count && views.itemAt(tabMenu.index).monitorSilence
+            checked: tabMenu.monitoringSilence
             onTriggered: {
-                const page = views.itemAt(tabMenu.index);
+                const page = window.pageForUid(tabMenu.tabUid);
+                if (!page)
+                    return;
                 page.monitorSilence = !page.monitorSilence;
                 page.silenceArmed = false;
             }
@@ -2940,20 +3131,28 @@ ApplicationWindow {
         MenuItem {
             text: "Move Tab &Left"
             icon.name: "go-previous"
-            enabled: tabMenu.index > 0
-            onTriggered: window.moveTab(tabMenu.index, tabMenu.index - 1)
+            enabled: tabMenu.canMoveLeft
+            onTriggered: {
+                const idx = window.tabIndexByUid(tabMenu.tabUid);
+                if (idx > 0)
+                    window.moveTab(idx, idx - 1);
+            }
         }
         MenuItem {
             text: "Move Tab &Right"
             icon.name: "go-next"
-            enabled: tabMenu.index >= 0 && tabMenu.index < tabs.count - 1
-            onTriggered: window.moveTab(tabMenu.index, tabMenu.index + 1)
+            enabled: tabMenu.canMoveRight
+            onTriggered: {
+                const idx = window.tabIndexByUid(tabMenu.tabUid);
+                if (idx >= 0 && idx < tabs.count - 1)
+                    window.moveTab(idx, idx + 1);
+            }
         }
         MenuItem {
             text: "Move Tab to New &Window"
             icon.name: "window-new"
             enabled: tabs.count > 1
-            onTriggered: Qt.callLater(window.moveTabToNewWindow, tabMenu.index)
+            onTriggered: Qt.callLater(window.moveTabToNewWindow, tabMenu.tabUid)
         }
         MenuSeparator {}
         MenuItem {
@@ -2965,7 +3164,7 @@ ApplicationWindow {
         MenuItem {
             text: "&Close Tab"
             icon.name: "tab-close"
-            onTriggered: Qt.callLater(window.requestCloseTab, tabs.get(tabMenu.index).uid)
+            onTriggered: Qt.callLater(window.requestCloseTab, tabMenu.tabUid)
         }
     }
 
@@ -2973,12 +3172,15 @@ ApplicationWindow {
     Dialog {
         id: renameDialog
 
-        property int index: -1
+        property int tabUid: -1
 
-        function ask(index) {
-            renameDialog.index = index;
-            const custom = tabs.get(index).customTitle;
-            titleField.text = custom !== "" ? custom : tabs.get(index).title;
+        function ask(uid) {
+            const idx = window.tabIndexByUid(uid);
+            if (idx < 0)
+                return;
+            renameDialog.tabUid = uid;
+            const custom = tabs.get(idx).customTitle;
+            titleField.text = custom !== "" ? custom : tabs.get(idx).title;
             open();
             titleField.forceActiveFocus();
             titleField.selectAll();
@@ -2992,13 +3194,14 @@ ApplicationWindow {
         focus: true
 
         onAccepted: {
-            if (index < 0 || index >= tabs.count)
+            const idx = window.tabIndexByUid(tabUid);
+            if (idx < 0)
                 return;
             // Unchanged automatic title: keep it automatic.
             const text = titleField.text.trim();
-            const unchanged = tabs.get(index).customTitle === "" && text === tabs.get(index).title;
+            const unchanged = tabs.get(idx).customTitle === "" && text === tabs.get(idx).title;
             if (!unchanged)
-                window.setCustomTitle(index, text);
+                window.setCustomTitle(idx, text);
         }
         onClosed: if (window.currentView) window.currentView.forceActiveFocus()
 
@@ -3025,7 +3228,9 @@ ApplicationWindow {
         footer: DialogButtonBox {
             standardButtons: DialogButtonBox.Ok | DialogButtonBox.Cancel | DialogButtonBox.Reset
             onReset: {
-                window.setCustomTitle(renameDialog.index, "");
+                const idx = window.tabIndexByUid(renameDialog.tabUid);
+                if (idx >= 0)
+                    window.setCustomTitle(idx, "");
                 renameDialog.close();
             }
         }
@@ -3038,9 +3243,14 @@ ApplicationWindow {
         property Item pane: null
 
         function saveFor(target) {
+            if (!target)
+                return;
             pane = target;
+            const folder = (currentFolder && currentFolder.toString() !== "")
+                ? currentFolder.toString()
+                : StandardPaths.writableLocation(StandardPaths.HomeLocation).toString();
             const name = "terminal-output-" + Qt.formatDateTime(new Date(), "yyyy-MM-dd-HHmm") + ".txt";
-            selectedFile = currentFolder.toString().replace(/\/$/, "") + "/" + name;
+            selectedFile = folder.replace(/\/$/, "") + "/" + name;
             open();
         }
 
@@ -3050,11 +3260,13 @@ ApplicationWindow {
         defaultSuffix: "txt"
         currentFolder: StandardPaths.writableLocation(StandardPaths.DocumentsLocation)
         onAccepted: {
-            const error = pane ? pane.view.session.saveOutput(window.urlToPath(selectedFile)) : "";
+            const error = pane && pane.view ? pane.view.session.saveOutput(window.urlToPath(selectedFile)) : "";
             if (error !== "")
                 confirmDialog.ask("Couldn't Save the Output", error, "OK", "dialog-ok", null, null);
+            else if (pane && pane.view)
+                pane.view.forceActiveFocus();
         }
-        onRejected: if (pane) pane.view.forceActiveFocus()
+        onRejected: if (pane && pane.view) pane.view.forceActiveFocus()
     }
 
     FolderDialog {
@@ -3084,7 +3296,7 @@ ApplicationWindow {
             popup(pane.view, position.x, position.y);
         }
 
-        onClosed: if (target && !settingsDialog.visible && !confirmDialog.visible && !target.searchOpen)
+        onClosed: if (target && target.view && !settingsDialog.visible && !confirmDialog.visible && !target.searchOpen)
                       target.view.forceActiveFocus()
 
         // Right-clicked on a link: open or copy it.
@@ -3093,14 +3305,14 @@ ApplicationWindow {
             icon.name: "internet-services"
             visible: contextMenu.link !== ""
             height: visible ? implicitHeight : 0
-            onTriggered: contextMenu.target.view.session.openLink(contextMenu.link)
+            onTriggered: if (contextMenu.target && contextMenu.target.view) contextMenu.target.view.session.openLink(contextMenu.link)
         }
         MenuItem {
             text: "Copy &Link Address"
             icon.name: "edit-copy"
             visible: contextMenu.link !== ""
             height: visible ? implicitHeight : 0
-            onTriggered: contextMenu.target.view.session.copyText(contextMenu.link)
+            onTriggered: if (contextMenu.target && contextMenu.target.view) contextMenu.target.view.session.copyText(contextMenu.link)
         }
         MenuSeparator {
             visible: contextMenu.link !== ""
@@ -3115,14 +3327,14 @@ ApplicationWindow {
             icon.name: "edit-copy"
             shortcut: window.shortcutFor("copy")
             enabled: contextMenu.visible && contextMenu.hasSelection
-            onTriggered: contextMenu.target.view.session.copy()
+            onTriggered: if (contextMenu.target && contextMenu.target.view) contextMenu.target.view.session.copy()
         }
         Action {
             text: "&Paste"
             icon.name: "edit-paste"
             shortcut: window.shortcutFor("paste")
             enabled: contextMenu.visible
-            onTriggered: contextMenu.target.view.session.paste()
+            onTriggered: if (contextMenu.target && contextMenu.target.view) contextMenu.target.view.session.paste()
         }
         MenuSeparator {}
         Action {
@@ -3130,30 +3342,34 @@ ApplicationWindow {
             icon.name: "view-split-left-right"
             shortcut: window.shortcutFor("split-left-right")
             enabled: contextMenu.visible
-            onTriggered: window.splitPane(contextMenu.target, Qt.Horizontal)
+            onTriggered: if (contextMenu.target && contextMenu.target.tabPage) window.splitPane(contextMenu.target, Qt.Horizontal)
         }
         Action {
             text: "Split &Top / Bottom"
             icon.name: "view-split-top-bottom"
             shortcut: window.shortcutFor("split-top-bottom")
             enabled: contextMenu.visible
-            onTriggered: window.splitPane(contextMenu.target, Qt.Vertical)
+            onTriggered: if (contextMenu.target && contextMenu.target.tabPage) window.splitPane(contextMenu.target, Qt.Vertical)
         }
         Action {
             text: "&Zoom Pane"
             icon.name: "zoom-fit-best"
             shortcut: window.shortcutFor("zoom-pane")
             checkable: true
-            checked: contextMenu.target !== null && contextMenu.target.tabPage.zoomedPane === contextMenu.target
-            enabled: contextMenu.visible && contextMenu.target !== null && contextMenu.target.tabPage.paneCount > 1
-            onTriggered: window.toggleZoom(contextMenu.target)
+            checked: contextMenu.target !== null && contextMenu.target.tabPage !== null && contextMenu.target.tabPage.zoomedPane === contextMenu.target
+            enabled: contextMenu.visible && contextMenu.target !== null && contextMenu.target.tabPage !== null && contextMenu.target.tabPage.paneCount > 1
+            onTriggered: if (contextMenu.target && contextMenu.target.tabPage) window.toggleZoom(contextMenu.target)
         }
         Action {
             text: "Close P&ane"
             icon.name: "view-close"
             shortcut: window.shortcutFor("close-pane")
-            enabled: contextMenu.visible && contextMenu.target !== null && contextMenu.target.tabPage.paneCount > 1
-            onTriggered: Qt.callLater(window.requestClosePane, contextMenu.target)
+            enabled: contextMenu.visible && contextMenu.target !== null && contextMenu.target.tabPage !== null && contextMenu.target.tabPage.paneCount > 1
+            onTriggered: {
+                const t = contextMenu.target;
+                if (t && t.tabPage)
+                    Qt.callLater(window.requestClosePane, t);
+            }
         }
         MenuSeparator {}
         Action {
@@ -3161,7 +3377,10 @@ ApplicationWindow {
             icon.name: "edit-rename"
             shortcut: window.shortcutFor("rename-tab")
             enabled: contextMenu.visible
-            onTriggered: Qt.callLater(window.renameTab, contextMenu.target.tabPage.index)
+            onTriggered: {
+                if (contextMenu.target && contextMenu.target.tabPage)
+                    Qt.callLater(window.renameTab, contextMenu.target.tabPage.uid);
+            }
         }
         Action {
             text: "&Find…"
@@ -3169,28 +3388,36 @@ ApplicationWindow {
             shortcut: window.shortcutFor("find")
             enabled: contextMenu.visible
             // Open after the menu has closed, so its focus handling doesn't take focus back.
-            onTriggered: Qt.callLater(contextMenu.target.openSearch)
+            onTriggered: {
+                const t = contextMenu.target;
+                if (t)
+                    Qt.callLater(() => { if (t) t.openSearch(); });
+            }
         }
         Action {
             text: "Copy Last Command &Output"
             icon.name: "edit-copy"
             shortcut: window.shortcutFor("copy-last-output")
             enabled: contextMenu.visible && contextMenu.promptMarks
-            onTriggered: contextMenu.target.view.session.copyLastOutput()
+            onTriggered: if (contextMenu.target && contextMenu.target.view) contextMenu.target.view.session.copyLastOutput()
         }
         Action {
             text: "Clear Scroll&back"
             icon.name: "edit-clear-history"
             shortcut: window.shortcutFor("clear-scrollback")
             enabled: contextMenu.visible
-            onTriggered: contextMenu.target.view.session.clearScrollback()
+            onTriggered: if (contextMenu.target && contextMenu.target.view) contextMenu.target.view.session.clearScrollback()
         }
         Action {
             text: "Sa&ve Output As…"
             icon.name: "document-save-as"
             shortcut: window.shortcutFor("save-output")
             enabled: contextMenu.visible
-            onTriggered: Qt.callLater(saveOutputDialog.saveFor, contextMenu.target)
+            onTriggered: {
+                const t = contextMenu.target;
+                if (t)
+                    Qt.callLater(saveOutputDialog.saveFor, t);
+            }
         }
         // Switch this terminal to another profile.
         Menu {
@@ -3203,18 +3430,19 @@ ApplicationWindow {
                 model: window.profiles
                 delegate: MenuItem {
                     required property var modelData
-                    text: modelData.name.replace(/&/g, "&&")
+                    text: window.escapeAmpersand(modelData.name)
                     checkable: true
                     checked: contextMenu.target !== null && contextMenu.target.profileId === modelData.id
-                    onTriggered: window.setPaneProfile(contextMenu.target, modelData.id)
+                    onTriggered: if (contextMenu.target) window.setPaneProfile(contextMenu.target, modelData.id)
                 }
             }
         }
         Action {
             text: "&Settings…"
             icon.name: "configure"
+            enabled: contextMenu.visible
             // Opens with this terminal's profile ready to edit.
-            onTriggered: settingsDialog.openDialog(contextMenu.target.view, contextMenu.target.profileId)
+            onTriggered: settingsDialog.openDialog(contextMenu.target ? contextMenu.target.profileId : "")
         }
     }
 
@@ -3256,12 +3484,12 @@ ApplicationWindow {
         // Esc cancels (while recording a shortcut, the shortcut button takes Esc instead).
         Shortcut {
             sequence: "Escape"
-            enabled: settingsDialog.recordingId === "" && !resetConfirm.visible
+            enabled: settingsDialog.recordingId === "" && !resetConfirm.visible && !themeMessage.visible
             onActivated: settingsDialog.reject()
         }
 
         property var families: []
-        property var session: null
+        readonly property TerminalSession session: window.helperSession
         // Working copy of the shortcuts while the dialog is open.
         property var editShortcuts: ({})
         // The shortcut slot being recorded ("" when not recording).
@@ -3309,6 +3537,7 @@ ApplicationWindow {
         ]
         // The page shown on the right.
         property int currentPage: 0
+        onCurrentPageChanged: if (currentPage === 8) storeProfileControls()
         property string categoryFilter: ""
 
         // Sidebar rows: group headers plus the categories that match the search.
@@ -3341,9 +3570,8 @@ ApplicationWindow {
 
         // Opens Settings; the Terminal pages edit `profileId` (a terminal's profile), or the
         // default profile.
-        function openDialog(view, profileId) {
+        function openDialog(profileId) {
             categorySearch.text = "";
-            session = view ? view.session : null;
             families = session ? session.monospaceFamilies() : [];
             swapBox.checked = settings.swapMouseButtons;
             rememberRadio.checked = settings.windowStartup === "remember";
@@ -3374,6 +3602,7 @@ ApplicationWindow {
             wordSeparatorsField.text = settings.wordSeparators !== ""
                                        ? settings.wordSeparators : (session ? session.defaultWordSeparators() : "");
             resetPending = false;
+            resetProfileName = "";
             themeList = window.savedThemes();
             // Working copies of the profiles, and the one the Terminal pages show.
             profileList = window.profiles.length > 0 ? JSON.parse(JSON.stringify(window.profiles))
@@ -3386,6 +3615,7 @@ ApplicationWindow {
             stopRecording();
             shortcutMessage = "";
             savedState = state();
+            changed = false;
             open();
         }
 
@@ -3404,9 +3634,12 @@ ApplicationWindow {
 
         // Show a profile's settings in the Terminal pages.
         function loadProfileControls(profile) {
-            const family = profile.fontFamily !== "" ? profile.fontFamily
-                                                     : (session ? session.defaultFontFamily() : "");
-            fontBox.currentIndex = Math.max(0, families.indexOf(family));
+            const defaultFamily = session ? session.defaultFontFamily() : "";
+            const family = profile.fontFamily !== "" ? profile.fontFamily : defaultFamily;
+            let fontIdx = families.indexOf(family);
+            if (fontIdx < 0 && defaultFamily !== "")
+                fontIdx = families.indexOf(defaultFamily);
+            fontBox.currentIndex = Math.max(0, fontIdx);
             sizeBox.value = profile.fontSize;
             lineSpacingBox.value = profile.lineSpacing;
             paddingBox.value = profile.padding;
@@ -3535,6 +3768,7 @@ ApplicationWindow {
         // (previewed live; other profiles stay as they are). OK applies, Cancel keeps the current
         // settings.
         property bool resetPending: false
+        property string resetProfileName: ""
 
         function loadDefaults() {
             stopRecording();
@@ -3572,7 +3806,9 @@ ApplicationWindow {
             if (session)
                 editShortcuts = window.defaultShortcutMap(session);
             shortcutMessage = "";
+            resetProfileName = editProfileName;
             resetPending = true;
+            updateChanged();
         }
 
         function selectTheme(id) {
@@ -3692,6 +3928,7 @@ ApplicationWindow {
             if (!theme || theme.builtin)
                 return;
             updateThemes(list => list.splice(list.findIndex(t => t.id === id), 1));
+            profileList = profileList.map(p => p.theme === id ? Object.assign({}, p, { theme: "tenebrae" }) : p);
             if (selectedTheme === id)
                 selectTheme("tenebrae");
         }
@@ -3724,6 +3961,17 @@ ApplicationWindow {
             recordingSlot = -1;
         }
 
+        function normalizeShortcuts(map) {
+            const out = {};
+            for (const id in map) {
+                const list = (map[id] || []).slice();
+                while (list.length > 0 && list[list.length - 1] === "")
+                    list.pop();
+                out[id] = list;
+            }
+            return out;
+        }
+
         function setShortcut(id, slot, sequence) {
             const map = JSON.parse(JSON.stringify(editShortcuts));
             // A key combination can only do one thing: take it away from anything else.
@@ -3741,7 +3989,7 @@ ApplicationWindow {
             while (list.length <= slot) list.push("");
             list[slot] = sequence;
             map[id] = list;
-            editShortcuts = map;
+            editShortcuts = normalizeShortcuts(map);
         }
 
         function recordKey(event) {
@@ -3806,14 +4054,28 @@ ApplicationWindow {
             loadProfileControls(profileOf(editProfileId));
             editShortcuts = JSON.parse(JSON.stringify(window.shortcutMap));
             resetPending = false;
+            resetProfileName = "";
             shortcutMessage = "";
             savedState = state();
+            changed = false;
         }
 
         // Everything the pages can change, as text: compared with the state when Settings opened
-        // (or after Apply) to know whether there is anything to apply.
+        // (or after Apply) to know whether there is anything to apply. Polled lightly while open
+        // instead of binding every control to a JSON.stringify() call.
         property string savedState: ""
-        readonly property bool changed: visible && state() !== savedState
+        property bool changed: false
+
+        function updateChanged() {
+            changed = visible && state() !== savedState;
+        }
+
+        Timer {
+            interval: 80
+            repeat: true
+            running: settingsDialog.visible
+            onTriggered: settingsDialog.updateChanged()
+        }
 
         function state() {
             return JSON.stringify([
@@ -3885,8 +4147,9 @@ ApplicationWindow {
             }
             // Store "use the defaults" (empty) when nothing was customized, so a reset configuration
             // keeps following the built-in defaults.
-            const shortcutsJson = JSON.stringify(editShortcuts);
-            settings.shortcuts = shortcutsJson === JSON.stringify(window.defaultShortcutMap(session))
+            const normalized = normalizeShortcuts(editShortcuts);
+            const shortcutsJson = JSON.stringify(normalized);
+            settings.shortcuts = shortcutsJson === JSON.stringify(normalizeShortcuts(window.defaultShortcutMap(session)))
                                  ? "" : shortcutsJson;
             window.loadShortcuts(session);
             window.applySettingsToAll();
@@ -3897,8 +4160,11 @@ ApplicationWindow {
         // Cancel: undo the live previews (themes, opacity).
         onRejected: window.applySettingsToAll()
         onVisibleChanged: {
-            if (visible)
+            if (visible) {
+                updateChanged();
                 return;
+            }
+            changed = false;
             stopRecording();
             if (window.currentPane) {
                 if (window.currentPane.searchOpen) window.currentPane.openSearch();
@@ -4070,7 +4336,7 @@ ApplicationWindow {
                 Layout.topMargin: 6
                 visible: settingsDialog.resetPending
                 wrapMode: Text.WordWrap
-                text: "All application settings and the profile “" + settingsDialog.editProfileName
+                text: "All application settings and the profile “" + settingsDialog.resetProfileName
                       + "” were reset to their defaults. Press OK or Apply to use them, or Cancel to "
                       + "keep your current settings."
             }
@@ -4259,8 +4525,7 @@ ApplicationWindow {
                                 width: parent.width - x
                                 // "&&": an "&" in a name is shown, not a keyboard accelerator (Fluent,
                                 // Fusion). The KDE style shows the text as it is.
-                                text: window.kdeStyle ? categoryRow.modelData.name
-                                                      : categoryRow.modelData.name.replace(/&/g, "&&")
+                                text: window.escapeAmpersand(categoryRow.modelData.name)
                                 // Monochrome icons, as on Windows: there the bundled icons hold them
                                 // under these names (assets/icon-themes/README.md); the desktop's
                                 // theme has them under their own names.
@@ -4781,102 +5046,124 @@ ApplicationWindow {
                         // Preview: a real terminal view (no shell) showing sample output, so it is
                         // rendered exactly like the terminal. Follows the controls live.
                         Frame {
+                            id: fontPreviewFrame
                             Layout.columnSpan: 2
                             Layout.fillWidth: true
                             padding: 1
 
-                            TerminalView {
-                                id: fontPreview
+                            function schedulePreview() {
+                                if (fontPreviewLoader.item)
+                                    fontPreviewLoader.item.scheduleRefresh();
+                            }
 
-                                // Sample text; the height fits all of it (long lines wrap with big
-                                // fonts), following the font and spacing.
-                                readonly property string sampleText:
-                                    "\x1b[?25lThe quick brown fox jumps over the lazy dog  0O 1lI {}[] -> != =>\n"
-                                    + "\x1b[32muser@host\x1b[0m:\x1b[34m~/projects\x1b[0m$ ls --color\n"
-                                    + "\x1b[1;34msrc\x1b[0m  build.sh  \x1b[1mbold\x1b[0m  \x1b[3mitalic\x1b[0m  "
-                                    + "\x1b[31merror\x1b[0m  \x1b[33mwarning\x1b[0m  ┌─┬─┐ ░▒▓█\n"
-                                    + "\x1b[32muser@host\x1b[0m:\x1b[34m~/projects\x1b[0m$"
-                                property real neededHeight: 90
-
-                                // Terminal rows the sample takes at the current cell size.
-                                function rowsNeeded() {
-                                    const ten = session.gridPixelSize(10, 1);
-                                    const cell = (session.gridPixelSize(20, 1).width - ten.width) / 10;
-                                    if (!(cell > 0))
-                                        return 4;
-                                    const columns = Math.max(1, Math.floor((width - (ten.width - 10 * cell)) / cell));
-                                    return fontPreview.sampleText.replace(/\x1b\[[0-9;?]*[A-Za-z]/g, "").split("\n")
-                                        .reduce((rows, line) => rows + Math.max(1, Math.ceil(Array.from(line).length / columns)), 0);
-                                }
-
-                                // The Frame around it sizes itself from the implicit size.
+                            Loader {
+                                id: fontPreviewLoader
                                 width: parent.width
-                                implicitHeight: neededHeight
-                                height: neededHeight
-                                // Display only: no keyboard focus, no clicks.
-                                enabled: false
+                                implicitHeight: item ? item.neededHeight : 90
+                                height: implicitHeight
+                                active: settingsDialog.visible && settingsDialog.currentPage === 4
 
-                                function refresh() {
-                                    if (!settingsDialog.visible)
-                                        return;
-                                    session.applySettings(fontBox.currentText, sizeBox.value, false, 100);
-                                    session.setTextLayout(lineSpacingBox.value, paddingBox.value, boldBrightBox.checked);
-                                    session.setLigatures(ligaturesBox.checked);
-                                    session.setThemeColors(settingsDialog.themeColors(settingsDialog.selectedTheme));
-                                    // Always opaque: with a see-through background, the Settings window
-                                    // behind the preview would tint it (the terminal shows the desktop
-                                    // instead) and the text would look different. Opacity is previewed
-                                    // on the terminals themselves.
-                                    session.setBackgroundOpacity(1);
-                                    const size = session.gridPixelSize(10, rowsNeeded());
-                                    if (size.height > 0)
-                                        neededHeight = Math.ceil(size.height);
-                                }
+                                sourceComponent: TerminalView {
+                                    id: fontPreview
 
-                                Component.onCompleted: {
-                                    session.setCursorStyle(0, false);
-                                    session.setDisplayText(fontPreview.sampleText);
-                                    refresh();
-                                }
-                                onWidthChanged: refresh()
+                                    // Sample text; the height fits all of it (long lines wrap with big
+                                    // fonts), following the font and spacing.
+                                    readonly property string sampleText:
+                                        "\x1b[?25lThe quick brown fox jumps over the lazy dog  0O 1lI {}[] -> != =>\n"
+                                        + "\x1b[32muser@host\x1b[0m:\x1b[34m~/projects\x1b[0m$ ls --color\n"
+                                        + "\x1b[1;34msrc\x1b[0m  build.sh  \x1b[1mbold\x1b[0m  \x1b[3mitalic\x1b[0m  "
+                                        + "\x1b[31merror\x1b[0m  \x1b[33mwarning\x1b[0m  ┌─┬─┐ ░▒▓█\n"
+                                        + "\x1b[32muser@host\x1b[0m:\x1b[34m~/projects\x1b[0m$"
+                                    property real neededHeight: 90
+                                    property bool refreshQueued: false
 
-                                Connections {
-                                    target: fontPreview.session
-                                    // Cell size known (or changed): fit the preview's height to the rows.
-                                    function onScreenLinesChanged() { fontPreview.refresh() }
+                                    // Terminal rows the sample takes at the current cell size.
+                                    function rowsNeeded() {
+                                        const ten = session.gridPixelSize(10, 1);
+                                        const cell = (session.gridPixelSize(20, 1).width - ten.width) / 10;
+                                        if (!(cell > 0))
+                                            return 4;
+                                        const columns = Math.max(1, Math.floor((width - (ten.width - 10 * cell)) / cell));
+                                        return fontPreview.sampleText.replace(/\x1b\[[0-9;?]*[A-Za-z]/g, "").split("\n")
+                                            .reduce((rows, line) => rows + Math.max(1, Math.ceil(Array.from(line).length / columns)), 0);
+                                    }
+
+                                    anchors.fill: parent
+                                    // Display only: no keyboard focus, no clicks.
+                                    enabled: false
+
+                                    function scheduleRefresh() {
+                                        if (refreshQueued)
+                                            return;
+                                        refreshQueued = true;
+                                        Qt.callLater(() => {
+                                            refreshQueued = false;
+                                            refresh();
+                                        });
+                                    }
+
+                                    function refresh() {
+                                        if (!settingsDialog.visible)
+                                            return;
+                                        session.applySettings(fontBox.currentText, sizeBox.value, false, 100);
+                                        session.setTextLayout(lineSpacingBox.value, paddingBox.value, boldBrightBox.checked);
+                                        session.setLigatures(ligaturesBox.checked);
+                                        session.setThemeColors(settingsDialog.themeColors(settingsDialog.selectedTheme));
+                                        // Always opaque: with a see-through background, the Settings window
+                                        // behind the preview would tint it (the terminal shows the desktop
+                                        // instead) and the text would look different. Opacity is previewed
+                                        // on the terminals themselves.
+                                        session.setBackgroundOpacity(1);
+                                        const size = session.gridPixelSize(10, rowsNeeded());
+                                        if (size.height > 0)
+                                            neededHeight = Math.ceil(size.height);
+                                    }
+
+                                    Component.onCompleted: {
+                                        session.setCursorStyle(0, false);
+                                        session.setDisplayText(fontPreview.sampleText);
+                                        refresh();
+                                    }
+                                    onWidthChanged: scheduleRefresh()
+
+                                    Connections {
+                                        target: fontPreview.session
+                                        // Cell size known (or changed): fit the preview's height to the rows.
+                                        function onScreenLinesChanged() { fontPreview.scheduleRefresh() }
+                                    }
                                 }
                             }
 
                             // Everything the preview depends on.
                             Connections {
                                 target: fontBox
-                                function onCurrentTextChanged() { fontPreview.refresh() }
+                                function onCurrentTextChanged() { fontPreviewFrame.schedulePreview() }
                             }
                             Connections {
                                 target: sizeBox
-                                function onValueChanged() { fontPreview.refresh() }
+                                function onValueChanged() { fontPreviewFrame.schedulePreview() }
                             }
                             Connections {
                                 target: lineSpacingBox
-                                function onValueChanged() { fontPreview.refresh() }
+                                function onValueChanged() { fontPreviewFrame.schedulePreview() }
                             }
                             Connections {
                                 target: paddingBox
-                                function onValueChanged() { fontPreview.refresh() }
+                                function onValueChanged() { fontPreviewFrame.schedulePreview() }
                             }
                             Connections {
                                 target: boldBrightBox
-                                function onCheckedChanged() { fontPreview.refresh() }
+                                function onCheckedChanged() { fontPreviewFrame.schedulePreview() }
                             }
                             Connections {
                                 target: ligaturesBox
-                                function onCheckedChanged() { fontPreview.refresh() }
+                                function onCheckedChanged() { fontPreviewFrame.schedulePreview() }
                             }
                             Connections {
                                 target: settingsDialog
-                                function onSelectedThemeChanged() { fontPreview.refresh() }
-                                function onThemeListChanged() { fontPreview.refresh() }
-                                function onVisibleChanged() { fontPreview.refresh() }
+                                function onSelectedThemeChanged() { fontPreviewFrame.schedulePreview() }
+                                function onThemeListChanged() { fontPreviewFrame.schedulePreview() }
+                                function onVisibleChanged() { fontPreviewFrame.schedulePreview() }
                             }
                         }
                         SectionHeader { text: "Font" }
@@ -5241,7 +5528,7 @@ ApplicationWindow {
                             onClicked: {
                                 const mode = settingsDialog.bellModes[bellBox.currentIndex];
                                 if (mode === "sound" || mode === "both") settingsDialog.session.beep();
-                                if (mode === "visual" || mode === "both") window.currentPane.flash();
+                                if ((mode === "visual" || mode === "both") && window.currentPane) window.currentPane.flash();
                             }
                         }
                     }
@@ -5375,8 +5662,8 @@ ApplicationWindow {
                             id: profileView
                             anchors.fill: parent
                             clip: true
-                            // The edited profile shows its current page values.
-                            model: settingsDialog.currentProfiles()
+                            // Synced via storeProfileControls() when entering the Profiles page.
+                            model: settingsDialog.profileList
                             ScrollBar.vertical: ScrollBar {}
 
                             delegate: ItemDelegate {
@@ -5457,9 +5744,20 @@ ApplicationWindow {
                         TextField {
                             id: profileNameField
                             Layout.fillWidth: true
-                            text: settingsDialog.editProfileName
                             placeholderText: "Profile name"
                             onTextEdited: settingsDialog.renameProfile(text)
+                            Component.onCompleted: text = settingsDialog.editProfileName
+                            Connections {
+                                target: settingsDialog
+                                function onEditProfileIdChanged() {
+                                    if (profileNameField.text !== settingsDialog.editProfileName)
+                                        profileNameField.text = settingsDialog.editProfileName;
+                                }
+                                function onEditProfileNameChanged() {
+                                    if (!profileNameField.activeFocus && profileNameField.text !== settingsDialog.editProfileName)
+                                        profileNameField.text = settingsDialog.editProfileName;
+                                }
+                            }
                         }
                         Item { implicitWidth: 1 }
                         FieldHint {
@@ -5689,6 +5987,22 @@ ApplicationWindow {
 
                     function c(slot) { return themeEditor.colors[slot] || "white"; }
                     function span(slot, text) { return "<span style='color:" + c(slot) + "'>" + text + "</span>"; }
+                    function lineText(i) {
+                        switch (i) {
+                        case 0: return span(6, "user@host") + ":" + span(8, "~/projects") + "$ ls";
+                        case 1: return span(8, "<b>src</b>") + "  " + span(6, "build.sh") + "  README.md  "
+                                       + span(10, "link") + "  " + span(9, "archive.tar");
+                        case 2: return span(6, "user@host") + ":" + span(8, "~/projects") + "$ make";
+                        case 3: return span(5, "error:") + " file not found";
+                        case 4: return span(7, "warning:") + " option is deprecated";
+                        case 5: return span(20, "<b>bold text</b>") + "  " + span(9, "magenta")
+                                       + "  " + span(10, "cyan");
+                        case 6: return "<span style='background-color:" + c(3) + "'>selected text</span> and plain text";
+                        case 7: return span(6, "user@host") + ":" + span(8, "~/projects") + "$ "
+                                       + span(2, "█");
+                        default: return "";
+                        }
+                    }
 
                     ColumnLayout {
                         anchors.fill: parent
@@ -5696,28 +6010,16 @@ ApplicationWindow {
                         spacing: 4
 
                         Repeater {
-                            model: [
-                                sample.span(6, "user@host") + ":" + sample.span(8, "~/projects") + "$ ls",
-                                sample.span(8, "<b>src</b>") + "  " + sample.span(6, "build.sh") + "  README.md  "
-                                    + sample.span(10, "link") + "  " + sample.span(9, "archive.tar"),
-                                sample.span(6, "user@host") + ":" + sample.span(8, "~/projects") + "$ make",
-                                sample.span(5, "error:") + " file not found",
-                                sample.span(7, "warning:") + " option is deprecated",
-                                sample.span(20, "<b>bold text</b>") + "  " + sample.span(9, "magenta")
-                                    + "  " + sample.span(10, "cyan"),
-                                "<span style='background-color:" + sample.c(3) + "'>selected text</span> and plain text",
-                                sample.span(6, "user@host") + ":" + sample.span(8, "~/projects") + "$ "
-                                    + sample.span(2, "█")
-                            ]
+                            model: 8
                             delegate: Text {
-                                required property string modelData
+                                required property int index
                                 Layout.fillWidth: true
                                 textFormat: Text.RichText
                                 font.family: fontBox.currentText !== "" ? fontBox.currentText : "monospace"
                                 font.pointSize: 11
                                 color: sample.c(1)
                                 elide: Text.ElideRight
-                                text: modelData
+                                text: sample.lineText(index)
                             }
                         }
 

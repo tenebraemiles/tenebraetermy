@@ -55,10 +55,14 @@ __tenebraetermy_after_prompt() {
 # Runs before every command (DEBUG trap): the first one after a prompt is the user's command.
 # PROMPT_COMMAND's own commands run after an empty line too; those don't count.
 __tenebraetermy_debug() {
-    [[ -n $__tenebraetermy_at_prompt ]] || return 0
-    __tenebraetermy_at_prompt=
-    [[ $BASH_COMMAND == __tenebraetermy_before_prompt* ]] && return 0
-    __tenebraetermy_running=1
+    local status=$?
+    if [[ -n $__tenebraetermy_at_prompt ]]; then
+        __tenebraetermy_at_prompt=
+        if [[ $BASH_COMMAND != __tenebraetermy_before_prompt* ]]; then
+            __tenebraetermy_running=1
+        fi
+    fi
+    return $status
 }
 
 # PS0 is shown when a command starts.
@@ -74,5 +78,9 @@ trap -- "__tenebraetermy_debug${__tenebraetermy_previous_trap:+; $__tenebraeterm
 if [[ "$(declare -p PROMPT_COMMAND 2>/dev/null)" == "declare -a"* ]]; then
     PROMPT_COMMAND=(__tenebraetermy_before_prompt "${PROMPT_COMMAND[@]}" __tenebraetermy_after_prompt)
 else
-    PROMPT_COMMAND="__tenebraetermy_before_prompt${PROMPT_COMMAND:+; $PROMPT_COMMAND}; __tenebraetermy_after_prompt"
+    __tenebraetermy_pc=${PROMPT_COMMAND}
+    __tenebraetermy_pc=${__tenebraetermy_pc#"${__tenebraetermy_pc%%[![:space:];]*}"}
+    __tenebraetermy_pc=${__tenebraetermy_pc%"${__tenebraetermy_pc##*[![:space:];]}"}
+    PROMPT_COMMAND="__tenebraetermy_before_prompt${__tenebraetermy_pc:+; $__tenebraetermy_pc}; __tenebraetermy_after_prompt"
+    unset __tenebraetermy_pc
 fi
