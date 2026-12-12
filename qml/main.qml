@@ -3023,7 +3023,9 @@ ApplicationWindow {
         anchors.centerIn: parent
         width: Math.min(480, window.width - 40)
         modal: true
+        focus: true
 
+        onOpened: confirmAcceptButton.forceActiveFocus()
         onAccepted: {
             const action = acceptAction;
             acceptAction = rejectAction = null;
@@ -3044,15 +3046,25 @@ ApplicationWindow {
 
         footer: DialogButtonBox {
             Button {
+                id: confirmAcceptButton
                 text: confirmDialog.acceptText
                 icon.name: confirmDialog.acceptIcon
                 DialogButtonBox.buttonRole: DialogButtonBox.AcceptRole
+                Keys.onReturnPressed: confirmDialog.accept()
+                Keys.onEnterPressed: confirmDialog.accept()
+                Keys.onLeftPressed: if (confirmDialog.showCancel) confirmCancelButton.forceActiveFocus()
+                Keys.onRightPressed: if (confirmDialog.showCancel) confirmCancelButton.forceActiveFocus()
             }
             Button {
+                id: confirmCancelButton
                 text: "Cancel"
                 icon.name: "dialog-cancel"
                 visible: confirmDialog.showCancel
                 DialogButtonBox.buttonRole: DialogButtonBox.RejectRole
+                Keys.onReturnPressed: confirmDialog.reject()
+                Keys.onEnterPressed: confirmDialog.reject()
+                Keys.onLeftPressed: confirmAcceptButton.forceActiveFocus()
+                Keys.onRightPressed: confirmAcceptButton.forceActiveFocus()
             }
         }
     }
@@ -4385,11 +4397,22 @@ ApplicationWindow {
             anchors.centerIn: parent
             width: Math.min(460, settingsDialog.width - 40)
             modal: true
-            standardButtons: Dialog.Ok
+            focus: true
+            onOpened: themeMessageOkButton.forceActiveFocus()
             Label {
                 id: themeMessageLabel
                 width: parent.width
                 wrapMode: Text.WordWrap
+            }
+            footer: DialogButtonBox {
+                Button {
+                    id: themeMessageOkButton
+                    text: "OK"
+                    icon.name: "dialog-ok"
+                    DialogButtonBox.buttonRole: DialogButtonBox.AcceptRole
+                    Keys.onReturnPressed: themeMessage.accept()
+                    Keys.onEnterPressed: themeMessage.accept()
+                }
             }
         }
 
@@ -4400,6 +4423,7 @@ ApplicationWindow {
             anchors.centerIn: parent
             width: Math.min(460, settingsDialog.width - 40)
             modal: true
+            focus: true
 
             onAccepted: settingsDialog.loadDefaults()
             onOpened: keepButton.forceActiveFocus()
@@ -4416,15 +4440,24 @@ ApplicationWindow {
 
             footer: DialogButtonBox {
                 Button {
+                    id: restoreDefaultsButton
                     text: "Restore Defaults"
                     icon.name: "document-revert"
                     DialogButtonBox.buttonRole: DialogButtonBox.AcceptRole
+                    Keys.onReturnPressed: resetConfirm.accept()
+                    Keys.onEnterPressed: resetConfirm.accept()
+                    Keys.onLeftPressed: keepButton.forceActiveFocus()
+                    Keys.onRightPressed: keepButton.forceActiveFocus()
                 }
                 Button {
                     id: keepButton
                     text: "Cancel"
                     icon.name: "dialog-cancel"
                     DialogButtonBox.buttonRole: DialogButtonBox.RejectRole
+                    Keys.onReturnPressed: resetConfirm.reject()
+                    Keys.onEnterPressed: resetConfirm.reject()
+                    Keys.onLeftPressed: restoreDefaultsButton.forceActiveFocus()
+                    Keys.onRightPressed: restoreDefaultsButton.forceActiveFocus()
                 }
             }
         }
