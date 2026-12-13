@@ -39,6 +39,8 @@ public:
     Q_INVOKABLE void announceSettingsChanged(QObject *source);
     // A window saved SSH hosts: the others refresh only their SSH panel.
     Q_INVOKABLE void announceSshHostsChanged(QObject *source);
+    // Version and runtime environment info for the About dialog (computed on demand).
+    Q_INVOKABLE QVariantMap aboutInfo(QObject *window = nullptr) const;
 
 Q_SIGNALS:
     void settingsChanged(QObject *source);

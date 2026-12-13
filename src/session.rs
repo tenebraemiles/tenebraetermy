@@ -84,7 +84,7 @@ pub mod qobject {
         /// Create the Qt application (desktop style, Vulkan when available), load the QML
         /// interface and run the event loop. Returns the exit code.
         #[cxx_name = "runApplication"]
-        fn run_application() -> i32;
+        fn run_application(version: &QString) -> i32;
 
         include!("images.h");
         /// Store an image for display (see cpp/images.h): `format` 32 = RGBA, 24 = RGB, 100 =
