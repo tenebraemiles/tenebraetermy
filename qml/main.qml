@@ -809,14 +809,6 @@ ApplicationWindow {
         return ids;
     }
 
-    // Use another profile in a terminal. The command and start folder only matter for new ones.
-    function setPaneProfile(pane, id) {
-        if (!pane || !pane.view)
-            return;
-        pane.profileId = id;
-        applySettingsTo(pane.view, profileById(id));
-    }
-
     // --- Themes --------------------------------------------------------------------------------
     // A theme is { id, name, colors, builtin }. Built-in themes come from src/colors.rs and can't
     // be changed (copy one to make your own); user-made themes are stored one per file.
@@ -1652,263 +1644,332 @@ ApplicationWindow {
             anchors.fill: parent
             spacing: 0
 
-            // When the tabs don't fit, arrows scroll through them (hold to keep scrolling; the
-            // mouse wheel over the tabs works too).
-            ToolButton {
-                Layout.maximumHeight: window.header.contentHeight
-                icon.name: "go-previous"
-                text: "Scroll Tabs Left"
-                display: AbstractButton.IconOnly
-                focusPolicy: Qt.NoFocus
-                visible: tabBar.overflowing
-                enabled: !tabBar.atStart
-                autoRepeat: true
-                onClicked: tabBar.scrollTabs(-1)
-            }
-
-            TabBar {
-                id: tabBar
+            // Left area: scroll arrows (when overflowing), the tabs, and the New Tab button
+            // positioned directly to the right of the last tab.
+            Item {
+                id: tabStripArea
                 Layout.fillWidth: true
-                // The style's tabs can be taller than the bar: keep the tab bar within it.
-                Layout.maximumHeight: parent.height
-                // Never wider than the room left: the tabs scroll inside instead.
-                Layout.minimumWidth: 0
-                Layout.preferredWidth: 0
-                // The floating tabs sit in the middle of the bar and fill it (no padding), so they
-                // line up with the arrows and buttons; the bar's height follows the tab height
-                // from Settings.
-                Layout.alignment: Qt.AlignVCenter
-                contentHeight: parent.height
-                Component.onCompleted: {
-                    topPadding = 0;
-                    bottomPadding = 0;
-                    // The style's bar background (e.g. the KDE style's frame under attached tabs;
-                    // Windows keeps Fluent's, as it was).
-                    if (Qt.platform.os !== "windows" && background)
-                        background.visible = false;
-                }
-                // Tabs scrolled out of view must not draw over the arrows.
-                clip: true
+                Layout.fillHeight: true
 
-                FontMetrics { id: tabBarFont; font: tabBar.font }
-                readonly property ListView strip: contentItem as ListView
-                readonly property bool overflowing: strip !== null && strip.contentWidth > strip.width + 1
-                readonly property bool atStart: strip === null || strip.contentX <= strip.originX + 1
-                readonly property bool atEnd: strip === null
-                                              || strip.contentX + strip.width >= strip.originX + strip.contentWidth - 1
-
-                // Keep the current tab entirely in view, also when the strip gets narrower (the
-                // scroll arrows appear once the tabs overflow, e.g. right after a new tab opens).
-                function showCurrentTab() {
-                    if (strip && currentIndex >= 0)
-                        strip.positionViewAtIndex(currentIndex, ListView.Contain);
-                }
-                onCurrentIndexChanged: Qt.callLater(showCurrentTab)
-                onWidthChanged: Qt.callLater(showCurrentTab)
-                onCountChanged: Qt.callLater(showCurrentTab)
-
-                // Scroll by about one tab.
-                function scrollTabs(direction) {
-                    if (!strip)
-                        return;
-                    const max = strip.originX + strip.contentWidth - strip.width;
-                    strip.contentX = Math.max(strip.originX, Math.min(max, strip.contentX + direction * window.tabWidth));
+                // When the tabs don't fit, arrows scroll through them (hold to keep scrolling; the
+                // mouse wheel over the tabs works too).
+                ToolButton {
+                    id: scrollLeftButton
+                    anchors.left: parent.left
+                    anchors.verticalCenter: parent.verticalCenter
+                    height: Math.min(parent.height, implicitHeight)
+                    icon.name: "go-previous"
+                    text: "Scroll Tabs Left"
+                    display: AbstractButton.IconOnly
+                    focusPolicy: Qt.NoFocus
+                    visible: tabBar.overflowing
+                    enabled: !tabBar.atStart
+                    autoRepeat: true
+                    onClicked: tabBar.scrollTabs(-1)
                 }
 
-                WheelHandler {
-                    acceptedDevices: PointerDevice.Mouse | PointerDevice.TouchPad
-                    onWheel: event => {
-                        const delta = event.angleDelta.y !== 0 ? event.angleDelta.y : event.angleDelta.x;
-                        if (delta !== 0)
-                            tabBar.scrollTabs(delta > 0 ? -1 : 1);
+                TabBar {
+                    id: tabBar
+                    x: overflowing ? scrollLeftButton.width : 0
+                    anchors.verticalCenter: parent.verticalCenter
+                    height: parent.height
+                    width: overflowing
+                           ? Math.max(0, tabStripArea.width - scrollLeftButton.width - scrollRightButton.width - newTabButton.width)
+                           : neededWidth
+                    contentHeight: parent.height
+                    Component.onCompleted: {
+                        topPadding = 0;
+                        bottomPadding = 0;
+                        // The style's bar background (e.g. the KDE style's frame under attached tabs;
+                        // Windows keeps Fluent's, as it was).
+                        if (Qt.platform.os !== "windows" && background)
+                            background.visible = false;
                     }
-                }
+                    // Tabs scrolled out of view must not draw over the arrows or New Tab button.
+                    clip: true
 
-                Repeater {
-                    model: tabs
+                    FontMetrics { id: tabBarFont; font: tabBar.font }
+                    readonly property ListView strip: contentItem as ListView
+                    readonly property real neededWidth: tabs.count * window.tabWidth
+                                                        + Math.max(0, tabs.count - 1) * spacing
+                                                        + leftPadding + rightPadding
+                    readonly property bool overflowing: neededWidth > tabStripArea.width - newTabButton.width + 1
+                    readonly property bool atStart: strip === null || strip.contentX <= strip.originX + 1
+                    readonly property bool atEnd: strip === null
+                                                  || strip.contentX + strip.width >= strip.originX + strip.contentWidth - 1
 
-                    delegate: TabButton {
-                        id: tab
+                    // Keep the current tab entirely in view, also when the strip gets narrower (the
+                    // scroll arrows appear once the tabs overflow, e.g. right after a new tab opens).
+                    function showCurrentTab() {
+                        if (!strip)
+                            return;
+                        if (!overflowing)
+                            strip.contentX = strip.originX;
+                        else if (currentIndex >= 0)
+                            strip.positionViewAtIndex(currentIndex, ListView.Contain);
+                    }
+                    onCurrentIndexChanged: Qt.callLater(showCurrentTab)
+                    onWidthChanged: Qt.callLater(showCurrentTab)
+                    onCountChanged: Qt.callLater(showCurrentTab)
+                    onOverflowingChanged: Qt.callLater(showCurrentTab)
 
-                        required property int index
-                        required property int uid
-                        required property string title
-                        required property string titleShort
-                        required property string titleShortest
-                        required property bool bell
-                        required property bool zoomed
-                        required property bool attention
+                    // Scroll by about one tab.
+                    function scrollTabs(direction) {
+                        if (!strip)
+                            return;
+                        const max = strip.originX + strip.contentWidth - strip.width;
+                        strip.contentX = Math.max(strip.originX, Math.min(max, strip.contentX + direction * window.tabWidth));
+                    }
 
-                        // Tabs keep one size; titles that don't fit get a shorter folder path.
-                        width: window.tabWidth
-                        implicitHeight: tabBar.availableHeight
-                        focusPolicy: Qt.NoFocus
-                        hoverEnabled: true
-                        Accessible.name: title
-                        // Faded while dragged out of the bar: dropping it opens a new window.
-                        opacity: tabDrag.detaching ? 0.5 : 1
-
-                        // Tabs are drawn as floating pills, as in current browsers, the same with every
-                        // style (KDE, Fusion, Fluent on Windows): the current tab raised and lighter,
-                        // a soft pill on hover, short separators between the others. Kept inside the
-                        // tab bar.
-                        Item {
-                            id: tabShape
-                            anchors.fill: parent
-
-                            // The height the tab shows: never more than the bar's.
-                            readonly property real shownHeight: Math.min(tab.height, tabBar.height)
-                            // Opaque mixes of the window and text colors.
-                            function shade(amount) {
-                                const text = tab.palette.text;
-                                return Qt.tint(tab.palette.window, Qt.rgba(text.r, text.g, text.b, amount));
-                            }
-
-                            Rectangle {
-                                id: tabPill
-                                x: 2
-                                y: 3
-                                width: parent.width - 4
-                                height: tabShape.shownHeight - 6
-                                radius: 7
-                                color: tab.checked ? tabShape.shade(0.13)
-                                     : tab.hovered ? tabShape.shade(0.065) : "transparent"
-                                border.width: tab.checked ? 1 : 0
-                                border.color: tabShape.shade(0.2)
-                                Behavior on color { ColorAnimation { duration: 120 } }
-                            }
-                            Rectangle {
-                                // Between two tabs that have no pill.
-                                visible: !tab.checked && !tab.hovered && tab.index + 1 < tabBar.count
-                                         && tab.index + 1 !== tabBar.currentIndex
-                                x: parent.width - 1
-                                anchors.verticalCenter: tabPill.verticalCenter
-                                width: 1
-                                height: tabPill.height * 0.5
-                                color: tabShape.shade(0.22)
-                            }
+                    WheelHandler {
+                        acceptedDevices: PointerDevice.Mouse | PointerDevice.TouchPad
+                        onWheel: event => {
+                            const delta = event.angleDelta.y !== 0 ? event.angleDelta.y : event.angleDelta.x;
+                            if (delta !== 0)
+                                tabBar.scrollTabs(delta > 0 ? -1 : 1);
                         }
-                        Component.onCompleted: {
-                            // The style's own background (attached tab shapes, hover fills, Fluent's
-                            // short pill): the pill above replaces it.
-                            if (background)
-                                background.visible = false;
-                        }
+                    }
 
-                        // The title is drawn as a plain label rather than the button text: the KDE
-                        // style would add keyboard-accelerator underlines to shell-provided titles.
-                        Label {
-                            id: tabLabel
-                            anchors.left: parent.left
-                            anchors.right: closeButton.left
-                            anchors.leftMargin: closeButton.width + 8
-                            anchors.rightMargin: 4
-                            anchors.verticalCenter: parent.verticalCenter
-                            anchors.verticalCenterOffset: (tabShape.shownHeight - tab.height) / 2
-                            // A bell rang in this tab while it was in the background.
-                            readonly property string prefix: (tab.bell ? "🔔 " : "") + (tab.attention ? "● " : "")
-                                                             + (tab.zoomed ? "⤢ " : "")
-                            // The longest title that fits; the shortest one is elided if needed.
-                            text: prefix + ([tab.title, tab.titleShort].find(t => tabBarFont.advanceWidth(prefix + t) <= width)
-                                            ?? tab.titleShortest)
-                            elide: Text.ElideRight
-                            horizontalAlignment: Text.AlignHCenter
-                            opacity: tab.checked ? 1 : 0.75
-                        }
+                    Repeater {
+                        model: tabs
 
-                        ToolButton {
-                            id: closeButton
-                            anchors.right: parent.right
-                            anchors.rightMargin: 8
-                            anchors.verticalCenterOffset: (tabShape.shownHeight - tab.height) / 2
-                            anchors.verticalCenter: parent.verticalCenter
-                            width: height
-                            height: Math.min(tabShape.shownHeight - 10, 24)
-                            // Some styles' tool button padding (Fluent on Windows, Fusion) leaves no
-                            // room for the icon in a button this small. (They set each side's
-                            // padding, which wins over `padding`.)
-                            Component.onCompleted: {
-                                leftPadding = 2;
-                                rightPadding = 2;
-                                topPadding = 2;
-                                bottomPadding = 2;
-                            }
-                            icon.name: "tab-close"
-                            text: "Close Tab"
-                            display: AbstractButton.IconOnly
-                            flat: true
+                        delegate: TabButton {
+                            id: tab
+
+                            required property int index
+                            required property int uid
+                            required property string title
+                            required property string titleShort
+                            required property string titleShortest
+                            required property bool bell
+                            required property bool zoomed
+                            required property bool attention
+
+                            // Tabs keep one size; titles that don't fit get a shorter folder path.
+                            width: window.tabWidth
+                            implicitHeight: tabBar.availableHeight
                             focusPolicy: Qt.NoFocus
-                            visible: tab.hovered || tab.checked
-                            onClicked: window.requestCloseTab(tab.uid)
-                            ToolTip.visible: hovered
-                            ToolTip.delay: 600
-                            ToolTip.text: window.tooltipWithShortcut("Close tab", "close-tab")
-                        }
+                            hoverEnabled: true
+                            Accessible.name: title
+                            // Faded while dragged out of the bar: dropping it opens a new window.
+                            opacity: tabDrag.detaching ? 0.5 : 1
 
-                        ToolTip.visible: hovered && (tab.title !== tab.titleShort || tabLabel.truncated
-                                                     || tabLabel.text !== tabLabel.prefix + tab.title)
-                        ToolTip.delay: 600
-                        ToolTip.text: tab.title
+                            // Tabs are drawn as floating pills, as in current browsers, the same with every
+                            // style (KDE, Fusion, Fluent on Windows): the current tab raised and lighter,
+                            // a soft pill on hover, short separators between the others. Kept inside the
+                            // tab bar.
+                            Item {
+                                id: tabShape
+                                anchors.fill: parent
 
-                        // Middle click closes the tab, like in browsers.
-                        TapHandler {
-                            acceptedButtons: Qt.MiddleButton
-                            onTapped: window.requestCloseTab(tab.uid)
-                        }
-                        // Drag a tab along the bar to move it; it changes place when the pointer
-                        // passes the middle of a neighbor. Dropped well above or below the bar,
-                        // it moves to a new window.
-                        DragHandler {
-                            id: tabDrag
-                            target: null
-                            acceptedButtons: Qt.LeftButton
-                            property int startIndex: -1
-                            property bool detaching: false
-                            onActiveChanged: {
-                                if (active) {
-                                    startIndex = tab.index;
-                                    detaching = false;
-                                    tabBar.currentIndex = tab.index;
-                                } else {
-                                    if (detaching && startIndex >= 0)
-                                        Qt.callLater(window.moveTabToNewWindow, tab.uid);
-                                    startIndex = -1;
-                                    detaching = false;
+                                // The height the tab shows: never more than the bar's.
+                                readonly property real shownHeight: Math.min(tab.height, tabBar.height)
+                                // Opaque mixes of the window and text colors.
+                                function shade(amount) {
+                                    const text = tab.palette.text;
+                                    return Qt.tint(tab.palette.window, Qt.rgba(text.r, text.g, text.b, amount));
+                                }
+
+                                Rectangle {
+                                    id: tabPill
+                                    x: 2
+                                    y: 3
+                                    width: parent.width - 4
+                                    height: tabShape.shownHeight - 6
+                                    radius: 7
+                                    color: tab.checked ? tabShape.shade(0.13)
+                                         : tab.hovered ? tabShape.shade(0.065) : "transparent"
+                                    border.width: tab.checked ? 1 : 0
+                                    border.color: tabShape.shade(0.2)
+                                    Behavior on color { ColorAnimation { duration: 120 } }
+                                }
+                                Rectangle {
+                                    // Between two tabs that have no pill.
+                                    visible: !tab.checked && !tab.hovered && tab.index + 1 < tabBar.count
+                                             && tab.index + 1 !== tabBar.currentIndex
+                                    x: parent.width - 1
+                                    anchors.verticalCenter: tabPill.verticalCenter
+                                    width: 1
+                                    height: tabPill.height * 0.5
+                                    color: tabShape.shade(0.22)
                                 }
                             }
-                            onTranslationChanged: {
-                                if (startIndex < 0)
-                                    return;
-                                detaching = tabs.count > 1 && Math.abs(translation.y) > tab.height * 2.5;
-                                if (detaching)
-                                    return;
-                                const target = Math.floor(startIndex + 0.5 + translation.x / window.tabWidth);
-                                window.moveTab(tab.index, target);
+                            Component.onCompleted: {
+                                // The style's own background (attached tab shapes, hover fills, Fluent's
+                                // short pill): the pill above replaces it.
+                                if (background)
+                                    background.visible = false;
                             }
-                        }
-                        // Double-click renames the tab.
-                        TapHandler {
-                            acceptedButtons: Qt.LeftButton
-                            onDoubleTapped: window.renameTab(tab.uid)
-                        }
-                        TapHandler {
-                            acceptedButtons: Qt.RightButton
-                            onTapped: (eventPoint, button) => tabMenu.openFor(tab.uid, tab, eventPoint.position)
+
+                            // The title is drawn as a plain label rather than the button text: the KDE
+                            // style would add keyboard-accelerator underlines to shell-provided titles.
+                            Label {
+                                id: tabLabel
+                                anchors.left: parent.left
+                                anchors.right: closeButton.left
+                                anchors.leftMargin: closeButton.width + 8
+                                anchors.rightMargin: 4
+                                anchors.verticalCenter: parent.verticalCenter
+                                anchors.verticalCenterOffset: (tabShape.shownHeight - tab.height) / 2
+                                // A bell rang in this tab while it was in the background.
+                                readonly property string prefix: (tab.bell ? "🔔 " : "") + (tab.attention ? "● " : "")
+                                                                 + (tab.zoomed ? "⤢ " : "")
+                                // The longest title that fits; the shortest one is elided if needed.
+                                text: prefix + ([tab.title, tab.titleShort].find(t => tabBarFont.advanceWidth(prefix + t) <= width)
+                                                ?? tab.titleShortest)
+                                elide: Text.ElideRight
+                                horizontalAlignment: Text.AlignHCenter
+                                opacity: tab.checked ? 1 : 0.75
+                            }
+
+                            ToolButton {
+                                id: closeButton
+                                anchors.right: parent.right
+                                anchors.rightMargin: 8
+                                anchors.verticalCenterOffset: (tabShape.shownHeight - tab.height) / 2
+                                anchors.verticalCenter: parent.verticalCenter
+                                width: height
+                                height: Math.min(tabShape.shownHeight - 10, 24)
+                                // Some styles' tool button padding (Fluent on Windows, Fusion) leaves no
+                                // room for the icon in a button this small. (They set each side's
+                                // padding, which wins over `padding`.)
+                                Component.onCompleted: {
+                                    leftPadding = 2;
+                                    rightPadding = 2;
+                                    topPadding = 2;
+                                    bottomPadding = 2;
+                                }
+                                icon.name: "tab-close"
+                                text: "Close Tab"
+                                display: AbstractButton.IconOnly
+                                flat: true
+                                focusPolicy: Qt.NoFocus
+                                visible: tab.hovered || tab.checked
+                                onClicked: window.requestCloseTab(tab.uid)
+                                ToolTip.visible: hovered
+                                ToolTip.delay: 600
+                                ToolTip.text: window.tooltipWithShortcut("Close tab", "close-tab")
+                            }
+
+                            ToolTip.visible: hovered && (tab.title !== tab.titleShort || tabLabel.truncated
+                                                         || tabLabel.text !== tabLabel.prefix + tab.title)
+                            ToolTip.delay: 600
+                            ToolTip.text: tab.title
+
+                            // Middle click closes the tab, like in browsers.
+                            TapHandler {
+                                acceptedButtons: Qt.MiddleButton
+                                onTapped: window.requestCloseTab(tab.uid)
+                            }
+                            // Drag a tab along the bar to move it; it changes place when the pointer
+                            // passes the middle of a neighbor. Dropped well above or below the bar,
+                            // it moves to a new window.
+                            DragHandler {
+                                id: tabDrag
+                                target: null
+                                acceptedButtons: Qt.LeftButton
+                                property int startIndex: -1
+                                property bool detaching: false
+                                onActiveChanged: {
+                                    if (active) {
+                                        startIndex = tab.index;
+                                        detaching = false;
+                                        tabBar.currentIndex = tab.index;
+                                    } else {
+                                        if (detaching && startIndex >= 0)
+                                            Qt.callLater(window.moveTabToNewWindow, tab.uid);
+                                        startIndex = -1;
+                                        detaching = false;
+                                    }
+                                }
+                                onTranslationChanged: {
+                                    if (startIndex < 0)
+                                        return;
+                                    detaching = tabs.count > 1 && Math.abs(translation.y) > tab.height * 2.5;
+                                    if (detaching)
+                                        return;
+                                    const target = Math.floor(startIndex + 0.5 + translation.x / window.tabWidth);
+                                    window.moveTab(tab.index, target);
+                                }
+                            }
+                            // Double-click renames the tab.
+                            TapHandler {
+                                acceptedButtons: Qt.LeftButton
+                                onDoubleTapped: window.renameTab(tab.uid)
+                            }
+                            TapHandler {
+                                acceptedButtons: Qt.RightButton
+                                onTapped: (eventPoint, button) => tabMenu.openFor(tab.uid, tab, eventPoint.position)
+                            }
                         }
                     }
                 }
-            }
 
-            ToolButton {
-                Layout.maximumHeight: window.header.contentHeight
-                icon.name: "go-next"
-                text: "Scroll Tabs Right"
-                display: AbstractButton.IconOnly
-                focusPolicy: Qt.NoFocus
-                visible: tabBar.overflowing
-                enabled: !tabBar.atEnd
-                autoRepeat: true
-                onClicked: tabBar.scrollTabs(1)
+                ToolButton {
+                    id: scrollRightButton
+                    x: tabBar.x + tabBar.width
+                    anchors.verticalCenter: parent.verticalCenter
+                    height: Math.min(parent.height, implicitHeight)
+                    icon.name: "go-next"
+                    text: "Scroll Tabs Right"
+                    display: AbstractButton.IconOnly
+                    focusPolicy: Qt.NoFocus
+                    visible: tabBar.overflowing
+                    enabled: !tabBar.atEnd
+                    autoRepeat: true
+                    onClicked: tabBar.scrollTabs(1)
+                }
+
+                // Right after the last tab: left-click opens the default profile, right-click
+                // opens a drop-down menu to choose any profile.
+                ToolButton {
+                    id: newTabButton
+                    x: tabBar.overflowing ? scrollRightButton.x + scrollRightButton.width
+                                          : tabBar.x + tabBar.width
+                    anchors.verticalCenter: parent.verticalCenter
+                    height: Math.min(parent.height, implicitHeight)
+                    icon.name: "tab-new"
+                    text: "New Tab"
+                    display: AbstractButton.IconOnly
+                    focusPolicy: Qt.NoFocus
+                    onClicked: window.newTab()
+                    ToolTip.visible: hovered && !newTabMenu.visible
+                    ToolTip.delay: 600
+                    ToolTip.text: window.tooltipWithShortcut("New tab", "new-tab") + " (right-click for profiles)"
+
+                    TapHandler {
+                        acceptedButtons: Qt.RightButton
+                        onTapped: {
+                            newTabMenu.loaded = true;
+                            newTabMenu.popup(newTabButton, 0, newTabButton.height);
+                        }
+                    }
+
+                    Menu {
+                        Component.onCompleted: window.usePlainPopupBackground(this)
+                        id: newTabMenu
+                        property bool loaded: false
+                        onClosed: {
+                            if (window.currentView)
+                                window.currentView.forceActiveFocus();
+                            Qt.callLater(() => { if (!newTabMenu.visible) newTabMenu.loaded = false; });
+                        }
+
+                        Repeater {
+                            model: newTabMenu.loaded ? window.profiles : []
+                            delegate: MenuItem {
+                                required property var modelData
+                                text: window.escapeAmpersand(modelData.name)
+                                      + (modelData.id === window.defaultProfileId ? "  (default)" : "")
+                                icon.name: "utilities-terminal"
+                                onTriggered: {
+                                    const profileId = modelData.id;
+                                    Qt.callLater(window.newTab, profileId);
+                                }
+                            }
+                        }
+                    }
+                }
             }
 
             ToolButton {
@@ -1937,58 +1998,6 @@ ApplicationWindow {
                 ToolTip.visible: hovered
                 ToolTip.delay: 600
                 ToolTip.text: window.tooltipWithShortcut("SSH sessions", "ssh-panel")
-            }
-
-            ToolButton {
-                Layout.maximumHeight: window.header.contentHeight
-                icon.name: "tab-new"
-                text: "New Tab"
-                display: AbstractButton.IconOnly
-                focusPolicy: Qt.NoFocus
-                onClicked: window.newTab()
-                ToolTip.visible: hovered
-                ToolTip.delay: 600
-                ToolTip.text: window.tooltipWithShortcut("New tab", "new-tab")
-            }
-
-            // With several profiles: a menu to open a tab with any of them.
-            ToolButton {
-                Layout.maximumHeight: window.header.contentHeight
-                id: newTabMenuButton
-                icon.name: "arrow-down"
-                text: "New Tab with Profile"
-                display: AbstractButton.IconOnly
-                focusPolicy: Qt.NoFocus
-                visible: window.profiles.length > 1
-                implicitWidth: implicitHeight * 0.7
-                // The Fluent style's (Windows) side padding leaves no room for the icon here.
-                Component.onCompleted: {
-                    if (Qt.platform.os !== "windows")
-                        return;
-                    leftPadding = 2;
-                    rightPadding = 2;
-                }
-                onClicked: newTabMenu.popup(newTabMenuButton, 0, newTabMenuButton.height)
-                ToolTip.visible: hovered && !newTabMenu.visible
-                ToolTip.delay: 600
-                ToolTip.text: "New tab with profile"
-
-                Menu {
-                    Component.onCompleted: window.usePlainPopupBackground(this)
-                    id: newTabMenu
-                    onClosed: if (window.currentView) window.currentView.forceActiveFocus()
-
-                    Repeater {
-                        model: window.profiles
-                        delegate: MenuItem {
-                            required property var modelData
-                            text: window.escapeAmpersand(modelData.name)
-                                  + (modelData.id === window.defaultProfileId ? "  (default)" : "")
-                            icon.name: "utilities-terminal"
-                            onTriggered: window.newTab(modelData.id)
-                        }
-                    }
-                }
             }
         }
     }
@@ -3299,17 +3308,24 @@ ApplicationWindow {
         property string link: ""
         // Whether the shell marks its prompts (shell integration).
         property bool promptMarks: false
+        // Populate the New Tab profile submenu only while the context menu is open.
+        property bool loaded: false
 
         function openFor(pane, position) {
             target = pane;
             hasSelection = pane.view.session.hasSelection();
             link = pane.view.session.linkAt(position.x, position.y);
             promptMarks = pane.view.session.hasPromptMarks();
+            loaded = true;
             popup(pane.view, position.x, position.y);
         }
 
-        onClosed: if (target && target.view && !settingsDialog.visible && !confirmDialog.visible && !target.searchOpen)
-                      target.view.forceActiveFocus()
+        onClosed: {
+            if (target && target.view && target.tabPage === window.currentPage
+                    && !settingsDialog.visible && !confirmDialog.visible && !target.searchOpen)
+                target.view.forceActiveFocus();
+            Qt.callLater(() => { if (!contextMenu.visible) contextMenu.loaded = false; });
+        }
 
         // Right-clicked on a link: open or copy it.
         MenuItem {
@@ -3349,6 +3365,30 @@ ApplicationWindow {
             onTriggered: if (contextMenu.target && contextMenu.target.view) contextMenu.target.view.session.paste()
         }
         MenuSeparator {}
+        // Open a new tab with any profile (following this pane's folder when configured).
+        Menu {
+            Component.onCompleted: window.usePlainPopupBackground(this)
+            id: newTabContextMenu
+            title: "&New Tab"
+            icon.name: "tab-new"
+
+            Repeater {
+                model: contextMenu.loaded ? window.profiles : []
+                delegate: MenuItem {
+                    required property var modelData
+                    text: window.escapeAmpersand(modelData.name)
+                          + (modelData.id === window.defaultProfileId ? "  (default)" : "")
+                    icon.name: "utilities-terminal"
+                    onTriggered: {
+                        const profileId = modelData.id;
+                        const pane = contextMenu.target;
+                        const dir = settings.newTabsInCurrentDirectory && pane && pane.view
+                                    ? pane.view.session.currentDirectory() : "";
+                        Qt.callLater(window.newTab, profileId, dir);
+                    }
+                }
+            }
+        }
         Action {
             text: "Split &Left / Right"
             icon.name: "view-split-left-right"
@@ -3431,23 +3471,13 @@ ApplicationWindow {
                     Qt.callLater(saveOutputDialog.saveFor, t);
             }
         }
-        // Switch this terminal to another profile.
-        Menu {
-            Component.onCompleted: window.usePlainPopupBackground(this)
-            id: profileMenu
-            title: "Pro&file"
-            icon.name: "utilities-terminal"
-
-            Repeater {
-                model: window.profiles
-                delegate: MenuItem {
-                    required property var modelData
-                    text: window.escapeAmpersand(modelData.name)
-                    checkable: true
-                    checked: contextMenu.target !== null && contextMenu.target.profileId === modelData.id
-                    onTriggered: if (contextMenu.target) window.setPaneProfile(contextMenu.target, modelData.id)
-                }
-            }
+        MenuSeparator {}
+        Action {
+            text: "&Edit Current Profile…"
+            icon.name: "document-edit"
+            enabled: contextMenu.visible
+            // Opens Settings directly on this terminal's profile pages.
+            onTriggered: settingsDialog.openDialog(contextMenu.target ? contextMenu.target.profileId : "", 4)
         }
         Action {
             text: "&Settings…"
@@ -3581,8 +3611,8 @@ ApplicationWindow {
         readonly property var bellModes: ["sound", "visual", "both", "off"]
 
         // Opens Settings; the Terminal pages edit `profileId` (a terminal's profile), or the
-        // default profile.
-        function openDialog(profileId) {
+        // default profile. If `page` is given, jumps directly to that settings page.
+        function openDialog(profileId, page) {
             categorySearch.text = "";
             families = session ? session.monospaceFamilies() : [];
             swapBox.checked = settings.swapMouseButtons;
@@ -3626,6 +3656,8 @@ ApplicationWindow {
             editShortcuts = JSON.parse(JSON.stringify(window.shortcutMap));
             stopRecording();
             shortcutMessage = "";
+            if (page !== undefined)
+                currentPage = page;
             savedState = state();
             changed = false;
             open();
@@ -5678,10 +5710,9 @@ ApplicationWindow {
                     Hint {
                         text: "A profile is a set of terminal settings: appearance (text and cursor), "
                               + "colors, behavior (scrolling and bell) and command. New tabs use the default "
-                              + "profile. To use another one, open a tab with the arrow next to the New Tab "
-                              + "button, or switch a terminal with Profile in its right-click menu. Pick a "
-                              + "profile here, then change it on the pages below; double-click it to go to "
-                              + "its Appearance page."
+                              + "profile. To use another one, right-click the New Tab button or use New Tab "
+                              + "in a terminal's right-click menu. Pick a profile here, then change it on the "
+                              + "pages below; double-click it to go to its Appearance page."
                     }
 
                     // Not shown: the rows copy its text color, so they match the labels on the page.
