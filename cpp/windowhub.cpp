@@ -2,10 +2,16 @@
 
 #include <QtCore/QCoreApplication>
 #include <QtCore/QDebug>
+#include <QtCore/QFileInfo>
+#include <QtCore/QSettings>
+#include <QtCore/QSysInfo>
 #include <QtCore/QTimer>
+#include <QtGui/QGuiApplication>
 #include <QtQml/QQmlComponent>
 #include <QtQml/QQmlContext>
 #include <QtQml/QQmlEngine>
+#include <QtQuick/QQuickWindow>
+#include <QtQuick/QSGRendererInterface>
 #include <QtQuickControls2/QQuickStyle>
 
 WindowHub::WindowHub(QObject *parent)
@@ -103,4 +109,47 @@ void WindowHub::announceSettingsChanged(QObject *source)
 void WindowHub::announceSshHostsChanged(QObject *source)
 {
     Q_EMIT sshHostsChanged(source);
+}
+
+QVariantMap WindowHub::aboutInfo(QObject *window) const
+{
+    QSGRendererInterface::GraphicsApi api = QQuickWindow::graphicsApi();
+    if (auto *quickWindow = qobject_cast<QQuickWindow *>(window)) {
+        if (auto *iface = quickWindow->rendererInterface())
+            api = iface->graphicsApi();
+    }
+    QString graphicsApi;
+    switch (api) {
+    case QSGRendererInterface::Vulkan:
+        graphicsApi = QStringLiteral("Vulkan");
+        break;
+    case QSGRendererInterface::OpenGL:
+        graphicsApi = QStringLiteral("OpenGL");
+        break;
+    case QSGRendererInterface::Direct3D11:
+        graphicsApi = QStringLiteral("Direct3D 11");
+        break;
+    case QSGRendererInterface::Direct3D12:
+        graphicsApi = QStringLiteral("Direct3D 12");
+        break;
+    case QSGRendererInterface::Metal:
+        graphicsApi = QStringLiteral("Metal");
+        break;
+    case QSGRendererInterface::Software:
+        graphicsApi = QStringLiteral("Software");
+        break;
+    default:
+        graphicsApi = QStringLiteral("Default");
+        break;
+    }
+    return {
+        {QStringLiteral("version"), QCoreApplication::applicationVersion()},
+        {QStringLiteral("qtVersion"), QString::fromLatin1(qVersion())},
+        {QStringLiteral("platform"), QGuiApplication::platformName()},
+        {QStringLiteral("style"), QQuickStyle::name()},
+        {QStringLiteral("graphicsApi"), graphicsApi},
+        {QStringLiteral("os"), QSysInfo::prettyProductName()},
+        {QStringLiteral("arch"), QSysInfo::currentCpuArchitecture()},
+        {QStringLiteral("configDir"), QFileInfo(QSettings().fileName()).absolutePath()},
+    };
 }

@@ -42,5 +42,7 @@ fn main() {
     // Scanning system fonts takes a moment; do it while Qt starts up.
     std::thread::spawn(font::preload);
 
-    std::process::exit(session::qobject::run_application());
+    std::process::exit(session::qobject::run_application(
+        &cxx_qt_lib::QString::from(env!("CARGO_PKG_VERSION")),
+    ));
 }

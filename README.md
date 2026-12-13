@@ -113,8 +113,10 @@ What's different on Windows:
 Right click opens a menu with **Copy**, **Paste**, **New Tab** (choose a profile for the new tab),
 **Split** and **Close Pane**, **Rename Tab…**, **Find…**, **Clear Scrollback**, **Save Output As…**
 (all the text, scrollback included, to a text file), **Edit Current Profile…** (opens Settings
-directly on this terminal's profile) and **Settings…** (hold Shift in apps that use the mouse, like
-vim or htop). Middle click pastes from the clipboard.
+directly on this terminal's profile), **Settings…** and **About Tenebraetermy** (also available
+from the info button on the tab bar: version, graphics backend, Qt/OS details, links and a
+**Copy System Info** button). Hold Shift in apps that use the mouse, like vim or htop. Middle click
+pastes from the clipboard.
 
 **Links** are underlined when you point at them: web addresses (`https://`, `ftp://`, `mailto:`,
 `file:`…) in the text, and links programs set themselves (OSC 8 hyperlinks, e.g. from

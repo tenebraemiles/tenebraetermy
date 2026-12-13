@@ -182,7 +182,7 @@ inline void allowTranslucentWindows()
 #endif
 
 // Create the application, load the QML interface and run the event loop.
-inline int runApplication()
+inline int runApplication(const QString &version)
 {
     // QApplication (not QGuiApplication): the KDE Controls style draws through QStyle.
     static int argc = 1;
@@ -199,6 +199,7 @@ inline int runApplication()
     QApplication::setOrganizationName(QStringLiteral("tenebraetermy"));
     QApplication::setApplicationName(QStringLiteral("tenebraetermy"));
     QApplication::setApplicationDisplayName(QStringLiteral("Tenebraetermy"));
+    QApplication::setApplicationVersion(version);
     // Matches assets/tenebraetermy.desktop: on Wayland this is the app id the taskbar uses to find
     // the launcher entry (and its icon). Only claim it when the entry is installed
     // (scripts/install-user.sh): Qt registers the id with the desktop portal, which rejects ids

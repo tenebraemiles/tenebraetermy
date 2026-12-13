@@ -1999,6 +1999,18 @@ ApplicationWindow {
                 ToolTip.delay: 600
                 ToolTip.text: window.tooltipWithShortcut("SSH sessions", "ssh-panel")
             }
+
+            ToolButton {
+                Layout.maximumHeight: window.header.contentHeight
+                icon.name: "dialog-information"
+                text: "About Tenebraetermy"
+                display: AbstractButton.IconOnly
+                focusPolicy: Qt.NoFocus
+                onClicked: window.openAbout()
+                ToolTip.visible: hovered
+                ToolTip.delay: 600
+                ToolTip.text: "About Tenebraetermy"
+            }
         }
     }
 
@@ -3322,7 +3334,8 @@ ApplicationWindow {
 
         onClosed: {
             if (target && target.view && target.tabPage === window.currentPage
-                    && !settingsDialog.visible && !confirmDialog.visible && !target.searchOpen)
+                    && !settingsDialog.visible && !confirmDialog.visible
+                    && !aboutDialogLoader.active && !target.searchOpen)
                 target.view.forceActiveFocus();
             Qt.callLater(() => { if (!contextMenu.visible) contextMenu.loaded = false; });
         }
@@ -3485,6 +3498,228 @@ ApplicationWindow {
             enabled: contextMenu.visible
             // Opens with this terminal's profile ready to edit.
             onTriggered: settingsDialog.openDialog(contextMenu.target ? contextMenu.target.profileId : "")
+        }
+        Action {
+            text: "Abo&ut Tenebraetermy"
+            icon.name: "dialog-information"
+            enabled: contextMenu.visible
+            onTriggered: window.openAbout()
+        }
+    }
+
+    function openAbout() {
+        aboutDialogLoader.active = true;
+        if (aboutDialogLoader.item)
+            aboutDialogLoader.item.openAbout();
+    }
+
+    // About dialog: loaded lazily on demand and destroyed after closing so idle windows keep zero
+    // memory for its layout, icon texture, and diagnostic strings.
+    Loader {
+        id: aboutDialogLoader
+        active: false
+        sourceComponent: Dialog {
+            id: aboutDialog
+
+            property var info: ({})
+            property bool copied: false
+
+            function openAbout() {
+                info = WindowHub.aboutInfo(window);
+                copied = false;
+                open();
+            }
+
+            function systemInfoText() {
+                return "Tenebraetermy " + (info.version || "")
+                    + "\nOS: " + (info.os || "") + " (" + (info.arch || "") + ")"
+                    + "\nQt: " + (info.qtVersion || "") + " (" + (info.platform || "") + ", " + (info.style || "") + ")"
+                    + "\nGraphics: " + (info.graphicsApi || "");
+            }
+
+            title: "About Tenebraetermy"
+            parent: Overlay.overlay
+            anchors.centerIn: parent
+            width: Math.min(480, window.width - 40)
+            modal: true
+            focus: true
+
+            onOpened: aboutCloseButton.forceActiveFocus()
+            onClosed: {
+                if (window.currentView && !settingsDialog.visible && !confirmDialog.visible)
+                    window.currentView.forceActiveFocus();
+                Qt.callLater(() => { aboutDialogLoader.active = false; });
+            }
+
+            Timer {
+                id: copyFeedbackTimer
+                interval: 1800
+                onTriggered: aboutDialog.copied = false
+            }
+
+            ColumnLayout {
+                width: parent.width
+                spacing: 12
+
+                RowLayout {
+                    Layout.fillWidth: true
+                    spacing: 14
+
+                    Image {
+                        readonly property int px: Math.round(56 * (window.screen ? window.screen.devicePixelRatio : 1))
+                        source: "qrc:/icons/tenebraetermy.svg"
+                        sourceSize: Qt.size(px, px)
+                        cache: false
+                        Layout.preferredWidth: 56
+                        Layout.preferredHeight: 56
+                        fillMode: Image.PreserveAspectFit
+                        smooth: true
+                    }
+
+                    ColumnLayout {
+                        Layout.fillWidth: true
+                        spacing: 2
+
+                        Label {
+                            text: "Tenebraetermy"
+                            font.bold: true
+                            font.pointSize: Qt.application.font.pointSize + 4
+                        }
+                        Label {
+                            text: "Version " + (aboutDialog.info.version || "")
+                            opacity: 0.75
+                        }
+                        Label {
+                            Layout.fillWidth: true
+                            wrapMode: Text.WordWrap
+                            text: "GPU-accelerated terminal emulator"
+                            opacity: 0.85
+                        }
+                    }
+                }
+
+                Frame {
+                    Layout.fillWidth: true
+                    padding: 10
+
+                    GridLayout {
+                        anchors.fill: parent
+                        columns: 2
+                        columnSpacing: 12
+                        rowSpacing: 4
+
+                        Label { text: "Graphics:"; opacity: 0.7 }
+                        Label { Layout.fillWidth: true; elide: Text.ElideRight; text: aboutDialog.info.graphicsApi || "" }
+
+                        Label { text: "Qt:"; opacity: 0.7 }
+                        Label {
+                            Layout.fillWidth: true
+                            elide: Text.ElideRight
+                            text: (aboutDialog.info.qtVersion || "") + " (" + (aboutDialog.info.platform || "")
+                                  + ", " + (aboutDialog.info.style || "") + ")"
+                        }
+
+                        Label { text: "System:"; opacity: 0.7 }
+                        Label {
+                            Layout.fillWidth: true
+                            elide: Text.ElideRight
+                            text: (aboutDialog.info.os || "") + " (" + (aboutDialog.info.arch || "") + ")"
+                        }
+
+                        Label { text: "Config:"; opacity: 0.7 }
+                        Label {
+                            Layout.fillWidth: true
+                            elide: Text.ElideMiddle
+                            text: aboutDialog.info.configDir || ""
+                            ToolTip.visible: configHover.hovered && truncated
+                            ToolTip.text: text
+                            HoverHandler { id: configHover }
+                        }
+                    }
+                }
+
+                RowLayout {
+                    Layout.fillWidth: true
+                    spacing: 16
+
+                    Label {
+                        text: "<a href='https://github.com/tenebraemiles/tenebraetermy'>Source Code</a>"
+                        textFormat: Text.StyledText
+                        linkColor: palette.link
+                        onLinkActivated: url => window.helperSession.openLink(url)
+                        HoverHandler { cursorShape: Qt.PointingHandCursor }
+                    }
+                    Label {
+                        text: "<a href='https://github.com/tenebraemiles/tenebraetermy/releases'>Releases</a>"
+                        textFormat: Text.StyledText
+                        linkColor: palette.link
+                        onLinkActivated: url => window.helperSession.openLink(url)
+                        HoverHandler { cursorShape: Qt.PointingHandCursor }
+                    }
+                    Label {
+                        text: "<a href='https://github.com/tenebraemiles/tenebraetermy/issues'>Report an Issue</a>"
+                        textFormat: Text.StyledText
+                        linkColor: palette.link
+                        onLinkActivated: url => window.helperSession.openLink(url)
+                        HoverHandler { cursorShape: Qt.PointingHandCursor }
+                    }
+                }
+
+                ColumnLayout {
+                    Layout.fillWidth: true
+                    spacing: 4
+
+                    Label {
+                        Layout.fillWidth: true
+                        wrapMode: Text.WordWrap
+                        opacity: 0.75
+                        font.pointSize: Math.max(7, Qt.application.font.pointSize - 1)
+                        text: "Built with Rust, alacritty_terminal, cosmic-text, Qt 6, CXX-Qt, and Breeze Icons."
+                    }
+                    Label {
+                        Layout.fillWidth: true
+                        wrapMode: Text.WordWrap
+                        opacity: 0.75
+                        font.pointSize: Math.max(7, Qt.application.font.pointSize - 1)
+                        text: "Copyright © 2026 The Tenebraetermy contributors · Licensed under GPL-3.0-or-later."
+                    }
+                }
+            }
+
+            footer: RowLayout {
+                spacing: 0
+
+                Button {
+                    id: aboutCopyButton
+                    Layout.leftMargin: 12
+                    Layout.alignment: Qt.AlignVCenter
+                    text: aboutDialog.copied ? "Copied" : "Copy System Info"
+                    icon.name: "edit-copy"
+                    onClicked: {
+                        window.helperSession.copyText(aboutDialog.systemInfoText());
+                        aboutDialog.copied = true;
+                        copyFeedbackTimer.restart();
+                    }
+                    Keys.onReturnPressed: clicked()
+                    Keys.onEnterPressed: clicked()
+                    Keys.onRightPressed: aboutCloseButton.forceActiveFocus()
+                }
+
+                Item { Layout.fillWidth: true }
+
+                DialogButtonBox {
+                    onRejected: aboutDialog.close()
+                    Button {
+                        id: aboutCloseButton
+                        text: "Close"
+                        icon.name: "dialog-close"
+                        DialogButtonBox.buttonRole: DialogButtonBox.RejectRole
+                        Keys.onReturnPressed: aboutDialog.close()
+                        Keys.onEnterPressed: aboutDialog.close()
+                        Keys.onLeftPressed: aboutCopyButton.forceActiveFocus()
+                    }
+                }
+            }
         }
     }
 
