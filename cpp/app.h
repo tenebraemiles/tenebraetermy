@@ -174,8 +174,9 @@ inline QIcon appIcon()
 inline void allowTranslucentWindows()
 {
     const QByteArray backend = qgetenv("QSG_RHI_BACKEND").toLower();
+    const QByteArray quickBackend = qgetenv("QT_QUICK_BACKEND").toLower();
     const bool direct3d = (backend.isEmpty() || backend.startsWith("d3d"))
-        && qgetenv("QT_QUICK_BACKEND").toLower() != "software";
+        && (quickBackend.isEmpty() || quickBackend == "rhi");
     if (direct3d && !qEnvironmentVariableIsSet("QT_QPA_DISABLE_REDIRECTION_SURFACE"))
         qputenv("QT_QPA_DISABLE_REDIRECTION_SURFACE", "1");
 }
@@ -200,6 +201,7 @@ inline int runApplication(const QString &version)
     QApplication::setApplicationName(QStringLiteral("tenebraetermy"));
     QApplication::setApplicationDisplayName(QStringLiteral("Tenebraetermy"));
     QApplication::setApplicationVersion(version);
+#ifndef Q_OS_WIN
     // Matches assets/tenebraetermy.desktop: on Wayland this is the app id the taskbar uses to find
     // the launcher entry (and its icon). Only claim it when the entry is installed
     // (scripts/install-user.sh): Qt registers the id with the desktop portal, which rejects ids
@@ -207,6 +209,7 @@ inline int runApplication(const QString &version)
     const QString desktopFile = QStringLiteral("tenebraetermy.desktop");
     if (!QStandardPaths::locate(QStandardPaths::ApplicationsLocation, desktopFile).isEmpty())
         QApplication::setDesktopFileName(QStringLiteral("tenebraetermy"));
+#endif
     QApplication::setWindowIcon(appIcon());
     useWindowsAppId();
     useBundledIconTheme();

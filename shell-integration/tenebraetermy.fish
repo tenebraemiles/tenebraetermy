@@ -10,7 +10,11 @@ set -g __tenebraetermy_loaded 1
 
 function __tenebraetermy_folder --on-variable PWD
     set -l encoded (string replace -a '%2F' '/' -- (string escape --style=url -- $PWD))
-    printf '\e]7;file://%s%s\a' $hostname $encoded
+    set -l host $hostname
+    if set -q TENEBRAETERMY_OSC7_HOST; and test -n "$TENEBRAETERMY_OSC7_HOST"
+        set host $TENEBRAETERMY_OSC7_HOST
+    end
+    printf '\e]7;file://%s%s\a' $host $encoded
 end
 __tenebraetermy_folder
 

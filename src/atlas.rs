@@ -206,7 +206,9 @@ impl Atlas {
         }
 
         let Some(raster) = fonts.rasterize(key, system_guard, max_color_px) else {
-            self.glyphs.insert(key, None);
+            if self.glyphs.len() < 8192 {
+                self.glyphs.insert(key, None);
+            }
             return Ok(None);
         };
 
@@ -217,7 +219,9 @@ impl Atlas {
         };
         let extra = if border > 0 { border * 2 } else { PADDING };
         if raster.width + extra > MAX_ATLAS_SIZE || raster.height + extra > MAX_ATLAS_SIZE {
-            self.glyphs.insert(key, None);
+            if self.glyphs.len() < 8192 {
+                self.glyphs.insert(key, None);
+            }
             return Ok(None);
         }
 

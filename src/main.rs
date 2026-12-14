@@ -39,8 +39,11 @@ fn main() {
     // Configure PTY environment variables (TERM, COLORTERM) once while single-threaded.
     alacritty_terminal::tty::setup_env();
 
-    // Scanning system fonts takes a moment; do it while Qt starts up.
+    // Scanning system fonts and shells (especially WSL on Windows) takes a moment; do them in
+    // the background while Qt starts up so the GUI thread never stalls.
     std::thread::spawn(font::preload);
+    #[cfg(windows)]
+    std::thread::spawn(shells::preload);
 
     std::process::exit(session::qobject::run_application(
         &cxx_qt_lib::QString::from(env!("CARGO_PKG_VERSION")),

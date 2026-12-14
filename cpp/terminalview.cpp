@@ -2,6 +2,7 @@
 
 #include <QtCore/QFile>
 #include <QtGui/QGuiApplication>
+#include <QtGui/QInputMethod>
 #include <QtGui/QKeyEvent>
 #include <QtGui/QKeySequence>
 #include <QtGui/QMatrix4x4>
@@ -55,6 +56,37 @@ void shrinkStagingBuffer(std::vector<uint8_t> &buf)
         buf.clear();
 }
 
+void shrinkUploadIndexBuffer(std::vector<quint32> &buf)
+{
+    if (buf.capacity() > 16 * 1024)
+        std::vector<quint32>().swap(buf);
+    else
+        buf.clear();
+}
+
+template <typename SliceU32, typename SliceU8>
+void mergeUploads(std::vector<quint32> &dstUploads, std::vector<uint8_t> &dstData,
+                  const SliceU32 &srcUploads, const SliceU8 &srcData, bool replace)
+{
+    if (replace || dstUploads.empty()) {
+        dstUploads.assign(srcUploads.begin(), srcUploads.end());
+        dstData.assign(srcData.begin(), srcData.end());
+        return;
+    }
+    if (srcUploads.empty())
+        return;
+    const quint32 base = quint32(dstData.size());
+    dstData.insert(dstData.end(), srcData.begin(), srcData.end());
+    dstUploads.reserve(dstUploads.size() + srcUploads.size());
+    for (size_t i = 0; i + 5 <= srcUploads.size(); i += 5) {
+        dstUploads.push_back(srcUploads[i]);
+        dstUploads.push_back(srcUploads[i + 1]);
+        dstUploads.push_back(srcUploads[i + 2]);
+        dstUploads.push_back(srcUploads[i + 3]);
+        dstUploads.push_back(srcUploads[i + 4] + base);
+    }
+}
+
 class TerminalRenderer : public QQuickRhiItemRenderer
 {
 public:
@@ -62,51 +94,53 @@ public:
     {
         const bool rhiChanged = (m_rhi != nullptr && m_rhi != rhi());
         if (m_rhi != rhi()) {
-            m_pipeline.reset();
+            // Release all resources owned by the previous QRhi before switching (e.g. D3D11
+            // device loss / TDR, adapter change, or RDP reconnect).
+            resetRhiResources();
             m_rhi = rhi();
-            m_sampleCount = 0;
-            m_renderPassDescriptor = nullptr;
+            if (rhiChanged) {
+                m_atlasLost = true;
+                shrinkUploadIndexBuffer(m_maskUploads);
+                shrinkUploadIndexBuffer(m_colorUploads);
+                shrinkStagingBuffer(m_maskUploadData);
+                shrinkStagingBuffer(m_colorUploadData);
+            }
         }
 
         const int sampleCount = renderTarget()->sampleCount();
         QRhiRenderPassDescriptor *rpDesc = renderTarget()->renderPassDescriptor();
 
         if (!m_corners) {
+            auto failInit = [this](const char *what) {
+                qWarning("tenebraetermy: failed to create %s", what);
+                resetRhiResources();
+            };
+
             m_corners.reset(m_rhi->newBuffer(QRhiBuffer::Immutable, QRhiBuffer::VertexBuffer, 8 * sizeof(float)));
-            m_corners->create();
+            if (!m_corners->create()) { failInit("corner vertex buffer"); return; }
             m_cornersUploaded = false;
 
             m_instances.reset(m_rhi->newBuffer(QRhiBuffer::Dynamic, QRhiBuffer::VertexBuffer, 4096 * kInstanceStride));
-            m_instances->create();
+            if (!m_instances->create()) { failInit("instance vertex buffer"); return; }
 
             m_uniforms.reset(m_rhi->newBuffer(QRhiBuffer::Dynamic, QRhiBuffer::UniformBuffer, kUniformSize));
-            m_uniforms->create();
+            if (!m_uniforms->create()) { failInit("uniform buffer"); return; }
 
             m_maskAtlasSize = m_wantedMaskAtlasSize;
             m_maskAtlas.reset(m_rhi->newTexture(QRhiTexture::R8, QSize(m_maskAtlasSize, m_maskAtlasSize)));
-            m_maskAtlas->create();
+            if (!m_maskAtlas->create()) { failInit("mask atlas texture"); return; }
 
             m_colorAtlasSize = m_wantedColorAtlasSize;
             m_colorAtlas.reset(m_rhi->newTexture(QRhiTexture::RGBA8, QSize(m_colorAtlasSize, m_colorAtlasSize)));
-            m_colorAtlas->create();
-
-            // On first creation, synchronize() already ran resetAtlas() and populated this frame's
-            // uploads, so keep them! Only drop uploads on a mid-stream RHI swap.
-            if (rhiChanged) {
-                m_atlasLost = true;
-                m_maskUploads.clear();
-                m_colorUploads.clear();
-                shrinkStagingBuffer(m_maskUploadData);
-                shrinkStagingBuffer(m_colorUploadData);
-            }
+            if (!m_colorAtlas->create()) { failInit("color atlas texture"); return; }
 
             m_maskSampler.reset(m_rhi->newSampler(QRhiSampler::Nearest, QRhiSampler::Nearest, QRhiSampler::None,
                                                   QRhiSampler::ClampToEdge, QRhiSampler::ClampToEdge));
-            m_maskSampler->create();
+            if (!m_maskSampler->create()) { failInit("mask sampler"); return; }
 
             m_colorSampler.reset(m_rhi->newSampler(QRhiSampler::Linear, QRhiSampler::Linear, QRhiSampler::None,
                                                    QRhiSampler::ClampToEdge, QRhiSampler::ClampToEdge));
-            m_colorSampler->create();
+            if (!m_colorSampler->create()) { failInit("color sampler"); return; }
 
             m_srb.reset(m_rhi->newShaderResourceBindings());
             m_srb->setBindings({
@@ -116,7 +150,7 @@ public:
                 QRhiShaderResourceBinding::sampledTexture(2, QRhiShaderResourceBinding::FragmentStage,
                                                           m_colorAtlas.get(), m_colorSampler.get()),
             });
-            m_srb->create();
+            if (!m_srb->create()) { failInit("shader resource bindings"); return; }
         }
 
         if (m_pipeline && m_sampleCount == sampleCount && m_renderPassDescriptor == rpDesc)
@@ -166,11 +200,15 @@ public:
     void synchronize(QQuickRhiItem *item) override
     {
         TerminalSession *session = static_cast<TerminalView *>(item)->session();
-        if (m_atlasLost || session != m_lastSession) {
+        const bool resetUploads = (m_atlasLost || session != m_lastSession);
+        if (resetUploads) {
             session->resetAtlas();
             m_atlasLost = false;
             m_lastSession = session;
         }
+        const int prevMaskSize = m_wantedMaskAtlasSize;
+        const int prevColorSize = m_wantedColorAtlasSize;
+
         session->prepareFrame();
         m_wantedMaskAtlasSize = int(session->frameMaskAtlasSize());
         m_wantedColorAtlasSize = int(session->frameColorAtlasSize());
@@ -179,15 +217,17 @@ public:
         m_instanceData.assign(instances.begin(), instances.end());
         m_instanceCount = session->frameInstanceCount();
 
+        // Append rather than overwrite if an earlier synchronize() wasn't followed by render(),
+        // so glyph uploads queued by Rust are never silently dropped.
         auto maskUploads = session->frameMaskUploads();
-        m_maskUploads.assign(maskUploads.begin(), maskUploads.end());
         auto maskData = session->frameMaskUploadData();
-        m_maskUploadData.assign(maskData.begin(), maskData.end());
+        mergeUploads(m_maskUploads, m_maskUploadData, maskUploads, maskData,
+                     resetUploads || m_wantedMaskAtlasSize != prevMaskSize);
 
         auto colorUploads = session->frameColorUploads();
-        m_colorUploads.assign(colorUploads.begin(), colorUploads.end());
         auto colorData = session->frameColorUploadData();
-        m_colorUploadData.assign(colorData.begin(), colorData.end());
+        mergeUploads(m_colorUploads, m_colorUploadData, colorUploads, colorData,
+                     resetUploads || m_wantedColorAtlasSize != prevColorSize);
 
         // The render target holds premultiplied alpha (see the fragment shader), so the clear
         // color must be premultiplied too.
@@ -200,6 +240,12 @@ public:
 
     void render(QRhiCommandBuffer *cb) override
     {
+        if (!m_rhi || !m_corners || !m_instances || !m_uniforms || !m_maskAtlas || !m_colorAtlas || !m_srb) {
+            cb->beginPass(renderTarget(), m_clearColor, {1.0f, 0});
+            cb->endPass();
+            return;
+        }
+
         QRhiResourceUpdateBatch *batch = m_rhi->nextResourceUpdateBatch();
 
         if (!m_cornersUploaded) {
@@ -211,34 +257,66 @@ public:
         // Recreate textures when an atlas grows or shrinks, and refresh SRB bindings so Vulkan
         // descriptor sets point to the new image views.
         bool srbDirty = false;
+        bool resourcesOk = true;
         if (m_maskAtlasSize != m_wantedMaskAtlasSize) {
             m_maskAtlasSize = m_wantedMaskAtlasSize;
             m_maskAtlas->setPixelSize(QSize(m_maskAtlasSize, m_maskAtlasSize));
-            m_maskAtlas->create();
+            if (!m_maskAtlas->create()) {
+                qWarning("tenebraetermy: failed to resize mask atlas texture");
+                resourcesOk = false;
+            }
             srbDirty = true;
         }
         if (m_colorAtlasSize != m_wantedColorAtlasSize) {
             m_colorAtlasSize = m_wantedColorAtlasSize;
             m_colorAtlas->setPixelSize(QSize(m_colorAtlasSize, m_colorAtlasSize));
-            m_colorAtlas->create();
+            if (!m_colorAtlas->create()) {
+                qWarning("tenebraetermy: failed to resize color atlas texture");
+                resourcesOk = false;
+            }
             srbDirty = true;
         }
-        if (srbDirty)
-            m_srb->create();
+        if (srbDirty && resourcesOk && !m_srb->create()) {
+            qWarning("tenebraetermy: failed to update shader resource bindings");
+            resourcesOk = false;
+        }
 
-        uploadAtlas(batch, m_maskAtlas.get(), m_maskUploads, m_maskUploadData, 1);
-        uploadAtlas(batch, m_colorAtlas.get(), m_colorUploads, m_colorUploadData, 4);
+        if (resourcesOk) {
+            uploadAtlas(batch, m_maskAtlas.get(), m_maskUploads, m_maskUploadData, 1);
+            uploadAtlas(batch, m_colorAtlas.get(), m_colorUploads, m_colorUploadData, 4);
+        }
 
         const quint32 bytes = m_instanceCount * kInstanceStride;
+        constexpr quint32 kMinInstanceBufferBytes = 4096 * kInstanceStride;
         if (bytes > m_instances->size()) {
             m_instances->setSize(qNextPowerOfTwo(bytes));
-            m_instances->create();
+            if (!m_instances->create()) {
+                qWarning("tenebraetermy: failed to grow instance buffer");
+                resourcesOk = false;
+            }
+            m_smallInstanceFrames = 0;
+        } else if (m_instances->size() > kMinInstanceBufferBytes && bytes * 4 < m_instances->size()) {
+            if (++m_smallInstanceFrames >= 60) {
+                const quint32 targetSize = qMax(kMinInstanceBufferBytes, qNextPowerOfTwo(qMax(bytes, quint32(1))));
+                m_instances->setSize(targetSize);
+                if (!m_instances->create()) {
+                    qWarning("tenebraetermy: failed to shrink instance buffer");
+                    resourcesOk = false;
+                }
+                if (m_instanceData.capacity() > targetSize * 2) {
+                    std::vector<uint8_t> compact(m_instanceData.begin(), m_instanceData.end());
+                    m_instanceData.swap(compact);
+                }
+                m_smallInstanceFrames = 0;
+            }
+        } else {
+            m_smallInstanceFrames = 0;
         }
-        if (bytes)
+        if (resourcesOk && bytes)
             batch->updateDynamicBuffer(m_instances.get(), 0, bytes, m_instanceData.data());
 
         const QSize size = renderTarget()->pixelSize();
-        const bool canDraw = m_pipeline && !m_atlasLost && m_instanceCount > 0 && !size.isEmpty();
+        const bool canDraw = resourcesOk && m_pipeline && !m_atlasLost && m_instanceCount > 0 && !size.isEmpty();
         if (canDraw) {
             float uniforms[24] = {};
             const QMatrix4x4 clip = m_rhi->clipSpaceCorrMatrix();
@@ -267,6 +345,25 @@ public:
     }
 
 private:
+    void resetRhiResources()
+    {
+        m_pipeline.reset();
+        m_srb.reset();
+        m_corners.reset();
+        m_instances.reset();
+        m_uniforms.reset();
+        m_maskAtlas.reset();
+        m_colorAtlas.reset();
+        m_maskSampler.reset();
+        m_colorSampler.reset();
+        m_cornersUploaded = false;
+        m_maskAtlasSize = 0;
+        m_colorAtlasSize = 0;
+        m_sampleCount = 0;
+        m_renderPassDescriptor = nullptr;
+        m_smallInstanceFrames = 0;
+    }
+
     static void uploadAtlas(QRhiResourceUpdateBatch *batch, QRhiTexture *tex,
                             std::vector<quint32> &uploads, std::vector<uint8_t> &uploadData,
                             quint32 bytesPerPixel)
@@ -287,7 +384,7 @@ private:
         QRhiTextureUploadDescription upload;
         upload.setEntries(entries.cbegin(), entries.cend());
         batch->uploadTexture(tex, upload);
-        uploads.clear();
+        shrinkUploadIndexBuffer(uploads);
         shrinkStagingBuffer(uploadData);
     }
 
@@ -310,6 +407,7 @@ private:
     int m_wantedMaskAtlasSize = 1024;
     int m_colorAtlasSize = 0;
     int m_wantedColorAtlasSize = 16;
+    int m_smallInstanceFrames = 0;
 
     std::vector<uint8_t> m_instanceData;
     quint32 m_instanceCount = 0;
@@ -340,7 +438,12 @@ void TerminalView::attach(TerminalSession *session)
     m_session = session;
     session->setParent(this);
     QQmlEngine::setObjectOwnership(session, QQmlEngine::CppOwnership);
-    connect(session, &TerminalSession::redrawRequested, this, &QQuickItem::update);
+    connect(session, &TerminalSession::redrawRequested, this, [this] {
+        if (m_resourcesActive)
+            update();
+        if (hasActiveFocus())
+            updateInputMethodCursor();
+    });
     // Count double/triple clicks with the desktop's double-click speed, like the rest of Qt.
     session->setDoubleClickInterval(QGuiApplication::styleHints()->mouseDoubleClickInterval());
 }
@@ -428,13 +531,21 @@ void TerminalView::keyPressEvent(QKeyEvent *event)
 {
     if (event->key() == Qt::Key_Control)
         updateLinkPointer(event->modifiers() | Qt::ControlModifier);
+    // On Windows, AltGr reports Ctrl+Alt and produces printable text (e.g. Polish ś on AltGr+S).
+    // Don't let Ctrl+Alt+* shortcuts (like RenameTab = Ctrl+Alt+S) hijack AltGr character input.
+    const QString text = event->text();
+    const bool altGrPrintable =
+        (event->modifiers() & (Qt::ControlModifier | Qt::AltModifier)) == (Qt::ControlModifier | Qt::AltModifier)
+        && !text.isEmpty() && text.at(0).unicode() >= 0x20 && text.at(0).unicode() != 0x7f;
     // The key press as a portable key sequence ("Ctrl+Shift+T"), matched against the shortcuts.
-    const Qt::KeyboardModifiers seqMods = event->modifiers() & ~(Qt::KeypadModifier | Qt::GroupSwitchModifier);
-    const QString sequence =
-        QKeySequence(QKeyCombination(seqMods, Qt::Key(event->key()))).toString(QKeySequence::PortableText);
+    QString sequence;
+    if (!altGrPrintable) {
+        const Qt::KeyboardModifiers seqMods = event->modifiers() & ~(Qt::KeypadModifier | Qt::GroupSwitchModifier);
+        sequence = QKeySequence(QKeyCombination(seqMods, Qt::Key(event->key()))).toString(QKeySequence::PortableText);
+    }
     // Shortcuts for interface actions (tabs, panes, search) arrive as the session's
     // actionRequested signal; here we only learn whether the key was used.
-    if (m_session->keyPress(event->key(), modifiers(event->modifiers()), event->text(), sequence) == 0) {
+    if (m_session->keyPress(event->key(), modifiers(event->modifiers()), text, sequence) == 0) {
         event->ignore();
         return;
     }
@@ -447,8 +558,19 @@ void TerminalView::keyPressEvent(QKeyEvent *event)
 
 void TerminalView::inputMethodEvent(QInputMethodEvent *event)
 {
-    if (!event->commitString().isEmpty())
+    const QString preedit = event->preeditString();
+    if (m_preeditText != preedit) {
+        m_preeditText = preedit;
+        Q_EMIT preeditTextChanged();
+    }
+    if (!event->commitString().isEmpty()) {
         m_session->commitText(event->commitString());
+        if (!m_preeditText.isEmpty()) {
+            m_preeditText.clear();
+            Q_EMIT preeditTextChanged();
+        }
+    }
+    updateInputMethodCursor();
     event->accept();
 }
 
@@ -539,15 +661,31 @@ void TerminalView::wheelEvent(QWheelEvent *event)
     event->accept();
 }
 
+void TerminalView::updateInputMethodCursor()
+{
+    const QRectF rect = m_session ? m_session->cursorRect() : QRectF();
+    if (rect != m_lastCursorRect) {
+        m_lastCursorRect = rect;
+        Q_EMIT cursorRectChanged();
+        if (QInputMethod *im = QGuiApplication::inputMethod())
+            im->update(Qt::ImCursorRectangle);
+    }
+}
+
 void TerminalView::focusInEvent(QFocusEvent *event)
 {
     QQuickRhiItem::focusInEvent(event);
     m_session->setFocused(true);
+    updateInputMethodCursor();
 }
 
 void TerminalView::focusOutEvent(QFocusEvent *event)
 {
     QQuickRhiItem::focusOutEvent(event);
+    if (!m_preeditText.isEmpty()) {
+        m_preeditText.clear();
+        Q_EMIT preeditTextChanged();
+    }
     m_session->setFocused(false);
 }
 
@@ -557,32 +695,44 @@ void TerminalView::geometryChange(const QRectF &newGeometry, const QRectF &oldGe
     updateSessionSize();
 }
 
+void TerminalView::updateVisibilityResources()
+{
+    QQuickWindow *win = window();
+    const bool windowInactive = win && (!win->isVisible() || win->visibility() == QWindow::Minimized);
+    const bool shouldRender = isVisible() && !windowInactive;
+    if (shouldRender) {
+        m_hasBeenVisible = true;
+        if (!m_resourcesActive) {
+            m_resourcesActive = true;
+            setFlag(ItemHasContents, true);
+            update();
+        }
+    } else if (m_resourcesActive && (m_hasBeenVisible || !isVisible())) {
+        // Hidden tab, minimized window, or hidden drop-down window: give back GPU render targets,
+        // glyph atlases, and Rust frame caches (tens of MB on large screens).
+        m_resourcesActive = false;
+        QQuickRhiItem::releaseResources();
+        update();
+        setFlag(ItemHasContents, false);
+        m_session->releaseFrameMemory();
+    }
+}
+
 void TerminalView::itemChange(ItemChange change, const ItemChangeData &value)
 {
     QQuickRhiItem::itemChange(change, value);
     if (change == ItemSceneChange) {
         disconnect(m_screenConn);
-        if (QQuickWindow *win = value.window)
+        disconnect(m_visibilityConn);
+        if (QQuickWindow *win = value.window) {
             m_screenConn = connect(win, &QWindow::screenChanged, this, &TerminalView::updateSessionSize);
+            m_visibilityConn = connect(win, &QWindow::visibilityChanged, this, &TerminalView::updateVisibilityResources);
+        }
         updateSessionSize();
+        updateVisibilityResources();
     } else if (change == ItemDevicePixelRatioHasChanged) {
         updateSessionSize();
-    }
-    // A hidden view (a tab in the background) gives back its GPU and transient CPU memory: its
-    // render target is the size of the view (tens of MB on a large screen) and it has glyph atlases.
-    // Without content Qt Quick drops the item's node, and with it the renderer; showing the view
-    // makes a new one, which uploads the glyphs again.
-    if (change == ItemVisibleHasChanged) {
-        if (value.boolValue) {
-            setFlag(ItemHasContents, true);
-            update();
-        } else {
-            // Let go of the node first (as when the item leaves the scene), or the item would
-            // keep a pointer to the node Qt Quick is about to delete.
-            QQuickRhiItem::releaseResources();
-            update();
-            setFlag(ItemHasContents, false);
-            m_session->releaseFrameMemory();
-        }
+    } else if (change == ItemVisibleHasChanged) {
+        updateVisibilityResources();
     }
 }

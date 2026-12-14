@@ -27,20 +27,17 @@ use serde_json::{Map, Value, json};
 #[cfg(not(windows))]
 use crate::input::shell_quote;
 
-/// The user's home folder (Windows: `%USERPROFILE%`, where OpenSSH keeps `.ssh`).
+/// The user's home folder (Windows: `%USERPROFILE%`, where Windows OpenSSH keeps `.ssh`,
+/// falling back to `HOME` so POSIX `HOME=/c/Users/...` from Git Bash/MSYS2 doesn't break lookup).
 fn home() -> Option<String> {
-    std::env::var("HOME")
-        .ok()
-        .filter(|home| !home.is_empty())
-        .or_else(|| {
-            if cfg!(windows) {
-                std::env::var("USERPROFILE")
-                    .ok()
-                    .filter(|home| !home.is_empty())
-            } else {
-                None
-            }
-        })
+    if cfg!(windows) {
+        std::env::var("USERPROFILE")
+            .ok()
+            .filter(|home| !home.is_empty())
+            .or_else(|| std::env::var("HOME").ok().filter(|home| !home.is_empty()))
+    } else {
+        std::env::var("HOME").ok().filter(|home| !home.is_empty())
+    }
 }
 
 /// Quote one argument of the ssh command line. On Windows the line goes to ssh.exe as it is
@@ -208,7 +205,7 @@ fn ssh_config_path() -> Option<PathBuf> {
 /// (`"fromSshConfig": true`, with their notes), then the servers added here.
 pub(crate) fn load(store: &Path) -> Value {
     let saved: Value = match fs::read_to_string(store) {
-        Ok(text) => match serde_json::from_str(&text) {
+        Ok(text) => match serde_json::from_str(crate::themes::strip_bom(&text)) {
             Ok(val) => val,
             Err(e) => {
                 log::warn!("corrupt SSH hosts file {}: {e}", store.display());
@@ -235,7 +232,7 @@ pub(crate) fn load(store: &Path) -> Value {
         .and_then(|p| fs::read_to_string(p).ok())
         .unwrap_or_default();
 
-    let mut hosts: Vec<Value> = parse_config(&config_text)
+    let mut hosts: Vec<Value> = parse_config(crate::themes::strip_bom(&config_text))
         .into_iter()
         .map(|h| {
             let note = notes.get(&h.alias).and_then(Value::as_object);
@@ -322,10 +319,8 @@ pub(crate) fn save(store: &Path, list: &Value) -> io::Result<()> {
     if let Some(dir) = store.parent() {
         fs::create_dir_all(dir)?;
     }
-    let text = serde_json::to_string_pretty(&json!({ "hosts": own, "notes": notes }))?;
-    let temporary = store.with_extension("json.tmp");
-    fs::write(&temporary, text + "\n")?;
-    fs::rename(&temporary, store)
+    let text = serde_json::to_string_pretty(&json!({ "hosts": own, "notes": notes }))? + "\n";
+    crate::themes::write_atomic(store, text.as_bytes())
 }
 
 /// `~/` (or `~\` on Windows) at the start of a path, as ssh understands it.

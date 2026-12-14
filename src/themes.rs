@@ -93,6 +93,58 @@ fn default_colors() -> ThemeColors {
     ThemeColors::from(colors::theme(colors::DEFAULT_THEME))
 }
 
+/// Strip a leading UTF-8 BOM (`\u{feff}`), common in files edited with Windows Notepad / PowerShell 5.1.
+pub(crate) fn strip_bom(text: &str) -> &str {
+    text.strip_prefix('\u{feff}').unwrap_or(text)
+}
+
+/// Write `bytes` to `path` atomically via a unique sibling temp file, retrying brief Windows
+/// sharing violations (Defender real-time scan, Search Indexer, OneDrive, or another window) and
+/// removing the temp file if rename fails.
+pub(crate) fn write_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+
+    let dir = path.parent().unwrap_or(Path::new("."));
+    let name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("file");
+    let pid = std::process::id();
+    let seq = COUNTER.fetch_add(1, Ordering::Relaxed);
+    let tmp = dir.join(format!(".{name}.{pid}.{seq}.tmp"));
+    fs::write(&tmp, bytes)?;
+
+    #[cfg(windows)]
+    {
+        for attempt in 0..5u64 {
+            match fs::rename(&tmp, path) {
+                Ok(()) => return Ok(()),
+                Err(e) => {
+                    let transient = matches!(e.raw_os_error(), Some(5 | 32))
+                        || e.kind() == io::ErrorKind::PermissionDenied;
+                    if transient && attempt + 1 < 5 {
+                        std::thread::sleep(std::time::Duration::from_millis(15 * (attempt + 1)));
+                        continue;
+                    }
+                    let _ = fs::remove_file(&tmp);
+                    return Err(e);
+                }
+            }
+        }
+        let _ = fs::remove_file(&tmp);
+        Err(io::Error::other("rename failed"))
+    }
+    #[cfg(not(windows))]
+    {
+        if let Err(e) = fs::rename(&tmp, path) {
+            let _ = fs::remove_file(&tmp);
+            return Err(e);
+        }
+        Ok(())
+    }
+}
+
 /// Write one theme to a file in the readable format of the themes folder (for sharing).
 pub(crate) fn export(path: &Path, name: &str, colors: &[String]) -> io::Result<()> {
     let parsed: Vec<Option<u32>> = colors.iter().map(|c| colors::parse_hex(c)).collect();
@@ -100,10 +152,8 @@ pub(crate) fn export(path: &Path, name: &str, colors: &[String]) -> io::Result<(
         name.trim(),
         &ThemeColors::from_list(&parsed, &default_colors()),
     );
-    fs::write(
-        path,
-        serde_json::to_string_pretty(&file).map_err(io::Error::other)? + "\n",
-    )
+    let json = serde_json::to_string_pretty(&file).map_err(io::Error::other)? + "\n";
+    write_atomic(path, json.as_bytes())
 }
 
 /// The themes folder for a configuration file path.
@@ -129,7 +179,7 @@ fn theme_files(dir: &Path) -> Vec<PathBuf> {
 fn read_theme(path: &Path) -> Option<UserTheme> {
     let id = path.file_stem()?.to_str()?.to_owned();
     let text = fs::read_to_string(path).ok()?;
-    let file: ThemeFile = match serde_json::from_str(&text) {
+    let file: ThemeFile = match serde_json::from_str(strip_bom(&text)) {
         Ok(file) => file,
         Err(e) => {
             log::warn!("ignoring theme file {}: {e}", path.display());
@@ -255,10 +305,7 @@ pub(crate) fn save(dir: &Path, themes: &[UserTheme]) -> io::Result<Vec<UserTheme
 
         let path = dir.join(format!("{id}.json"));
         if fs::read(&path).ok().as_deref() != Some(json.as_bytes()) {
-            // Write to a temporary file first, so a crash never leaves a half-written theme.
-            let temporary = dir.join(format!(".{id}.json.tmp"));
-            fs::write(&temporary, json)?;
-            fs::rename(&temporary, &path)?;
+            write_atomic(&path, json.as_bytes())?;
         }
 
         saved.push(UserTheme {

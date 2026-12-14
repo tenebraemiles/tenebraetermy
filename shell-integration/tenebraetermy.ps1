@@ -15,6 +15,7 @@ $global:__TenebraetermyOriginalPrompt = if (Test-Path function:prompt) { $functi
 $__tenebraetermyHist = Get-History -Count 1
 $global:__TenebraetermyLastHistoryId = if ($MyInvocation.HistoryId -gt 0) { $MyInvocation.HistoryId } elseif ($__tenebraetermyHist) { $__tenebraetermyHist.Id } else { 0 }
 $global:__TenebraetermyLastError = if ($global:Error.Count) { $global:Error[0] } else { $null }
+$global:__TenebraetermyCommandRunning = $false
 $global:__TenebraetermyHostName = if ($env:COMPUTERNAME) { $env:COMPUTERNAME } elseif ($env:HOSTNAME) { $env:HOSTNAME } else { [System.Net.Dns]::GetHostName() }
 
 # The folder as a file:// URL path: C:\My Files -> /C:/My%20Files (UTF-8, percent-encoded).
@@ -37,15 +38,17 @@ function global:prompt {
     $e = [char]27; $bel = [char]7
     $marks = ''
 
-    # A command ran if the history moved on (an empty line adds nothing). It failed with a
-    # PowerShell error if there's a new one in $Error, otherwise with a program's exit code.
+    # A command ran if PSConsoleHostReadLine emitted 133;C (covers syntax errors and commands
+    # skipped from history, and avoids spurious 133;D after Clear-History) or if history moved on.
     $lastError = if ($global:Error.Count) { $global:Error[0] } else { $null }
     $newError = -not [object]::ReferenceEquals($lastError, $global:__TenebraetermyLastError)
     $global:__TenebraetermyLastError = $lastError
     $hist = Get-History -Count 1
     $historyId = if ($hist) { $hist.Id } else { 0 }
-    if ($historyId -ne $global:__TenebraetermyLastHistoryId) {
-        $global:__TenebraetermyLastHistoryId = $historyId
+    $ran = $global:__TenebraetermyCommandRunning -or ($historyId -gt $global:__TenebraetermyLastHistoryId)
+    $global:__TenebraetermyCommandRunning = $false
+    $global:__TenebraetermyLastHistoryId = $historyId
+    if ($ran) {
         $status = if ($ok) { 0 } elseif (-not $newError -and $exitCode) { $exitCode } else { 1 }
         $marks += "$e]133;D;$status$bel"
     }
@@ -71,6 +74,7 @@ if (Get-Command PSConsoleHostReadLine -ErrorAction Ignore) {
     function global:PSConsoleHostReadLine {
         $line = & $global:__TenebraetermyOriginalReadLine
         if (-not [string]::IsNullOrWhiteSpace($line)) {
+            $global:__TenebraetermyCommandRunning = $true
             [Console]::Write("$([char]27)]133;C$([char]7)")
         }
         $line

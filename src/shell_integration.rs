@@ -65,6 +65,9 @@ pub(crate) struct ShellState {
     pub images_changed: AtomicBool,
     /// The most rows an image covers (the session looks that far above the screen for one).
     pub image_rows: AtomicU32,
+    /// Set once at least one OSC 133 prompt mark has been emitted, avoiding full-scrollback scans
+    /// on right-click in shells without shell integration.
+    pub has_prompts: AtomicBool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -714,6 +717,9 @@ impl ScanReader {
             out.clear();
             let mut events = Vec::new();
             self.scanner.process(&buf[start..n], &mut out, &mut events);
+            if self.scanner.prompts > 0 {
+                self.state.has_prompts.store(true, Ordering::Relaxed);
+            }
             self.report(events);
             if std::mem::take(&mut self.scanner.placed_image) {
                 self.state
@@ -744,8 +750,13 @@ impl ScanReader {
         while !self.scanner.replies.is_empty() {
             match sink.write(&self.scanner.replies) {
                 Ok(0) => {
-                    log::warn!("couldn't answer a graphics command: write returned 0");
-                    self.scanner.replies.clear();
+                    // On Windows, alacritty_terminal's UnblockedWriter returns Ok(0) when the
+                    // conin pipe is temporarily full (Poll::Pending). Keep replies to retry on the
+                    // next poll cycle, capping size if permanently wedged.
+                    if self.scanner.replies.len() > 64 * 1024 {
+                        log::warn!("dropping queued graphics replies: conin pipe remained full");
+                        self.scanner.replies.clear();
+                    }
                     break;
                 }
                 Ok(n) => {
@@ -810,6 +821,21 @@ impl IntegratedPty {
             pty,
             reader: ScanReader::new(scanner, state),
         })
+    }
+}
+
+#[cfg(windows)]
+impl Drop for IntegratedPty {
+    fn drop(&mut self) {
+        // Drain buffered ConPTY output before `Pty` drops and calls `ClosePseudoConsole()`,
+        // preventing an AB-BA deadlock when the 1 MiB `piper` pipe is full at tab close.
+        let mut scratch = [0u8; 8192];
+        for _ in 0..256 {
+            match self.pty.reader().read(&mut scratch) {
+                Ok(0) | Err(_) => break,
+                Ok(_) => {}
+            }
+        }
     }
 }
 
