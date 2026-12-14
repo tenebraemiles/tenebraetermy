@@ -24,20 +24,23 @@ QObject *WindowHub::openWindow(const QVariantMap &properties)
     QQmlEngine *engine = qmlEngine(this);
     if (!engine)
         return nullptr;
-    QQmlComponent component(engine, QUrl(QStringLiteral("qrc:/qt/qml/com/tenebrae/term/qml/main.qml")));
+    if (!m_windowComponent) {
+        m_windowComponent = new QQmlComponent(
+            engine, QUrl(QStringLiteral("qrc:/qt/qml/com/tenebrae/term/qml/main.qml")), this);
+    }
     // Listed before it completes: a window can open others while it starts (restoring a
     // session), and the list keeps them in order.
-    QObject *window = component.beginCreate(engine->rootContext());
+    QObject *window = m_windowComponent->beginCreate(engine->rootContext());
     if (!window) {
-        qWarning().noquote() << "Couldn't open a window:" << component.errorString();
+        qWarning().noquote() << "Couldn't open a window:" << m_windowComponent->errorString();
         return nullptr;
     }
     QQmlEngine::setObjectOwnership(window, QQmlEngine::CppOwnership);
-    component.setInitialProperties(window, properties);
+    m_windowComponent->setInitialProperties(window, properties);
     m_windows.append(window);
-    component.completeCreate();
-    if (component.isError()) {
-        qWarning().noquote() << "Couldn't open a window:" << component.errorString();
+    m_windowComponent->completeCreate();
+    if (m_windowComponent->isError()) {
+        qWarning().noquote() << "Couldn't open a window:" << m_windowComponent->errorString();
         m_windows.removeAll(window);
         window->deleteLater();
         return nullptr;

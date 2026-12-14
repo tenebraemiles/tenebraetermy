@@ -18,7 +18,7 @@ use std::path::{Path, PathBuf};
 
 use serde_json::{Map, Value};
 
-use crate::themes::slug_with_fallback;
+use crate::themes::{slug_with_fallback, strip_bom, write_atomic};
 
 /// A profile as exchanged with the interface: `{"id": ..., "name": ..., <settings>}`.
 pub(crate) type Profile = Map<String, Value>;
@@ -46,7 +46,7 @@ fn profile_files(dir: &Path) -> Vec<PathBuf> {
 fn read_profile(path: &Path) -> Option<Profile> {
     let id = path.file_stem()?.to_str()?.to_owned();
     let text = fs::read_to_string(path).ok()?;
-    let mut profile = match serde_json::from_str::<Value>(&text) {
+    let mut profile = match serde_json::from_str::<Value>(strip_bom(&text)) {
         Ok(Value::Object(map)) => map,
         Ok(_) => {
             log::warn!(
@@ -126,10 +126,7 @@ pub(crate) fn save(dir: &Path, profiles: &[Profile]) -> io::Result<Vec<Profile>>
 
         let path = dir.join(format!("{id}.json"));
         if fs::read(&path).ok().as_deref() != Some(json.as_bytes()) {
-            // Write to a temporary file first, so a crash never leaves a half-written profile.
-            let temporary = dir.join(format!(".{id}.json.tmp"));
-            fs::write(&temporary, json)?;
-            fs::rename(&temporary, &path)?;
+            write_atomic(&path, json.as_bytes())?;
         }
 
         file.insert("id".to_owned(), Value::String(id));

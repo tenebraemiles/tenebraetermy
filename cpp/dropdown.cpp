@@ -13,17 +13,19 @@
 #endif
 
 #ifdef Q_OS_WIN
-#include <QtCore/QAbstractEventDispatcher>
-#include <QtCore/QAbstractNativeEventFilter>
+#include <QtCore/QMetaObject>
+#include <QtCore/QTimer>
 #include <windows.h>
 
 namespace {
 // Id of the hot key registered with RegisterHotKey (one per application).
 constexpr int hotKeyId = 0x7454;
 
-// The virtual-key code for a Qt key, 0 if it has none here.
-UINT virtualKey(int key)
+// The virtual-key code for a Qt key, 0 if it has none here. For punctuation keys, queries the
+// active Windows keyboard layout via VkKeyScanExW so non-US layouts work properly.
+UINT virtualKey(int key, UINT &extraMods)
 {
+    extraMods = 0;
     if ((key >= Qt::Key_A && key <= Qt::Key_Z) || (key >= Qt::Key_0 && key <= Qt::Key_9))
         return UINT(key); // the same codes as the characters
     if (key >= Qt::Key_F1 && key <= Qt::Key_F24)
@@ -50,6 +52,22 @@ UINT virtualKey(int key)
     case Qt::Key_ScrollLock: return VK_SCROLL;
     case Qt::Key_CapsLock: return VK_CAPITAL;
     case Qt::Key_NumLock: return VK_NUMLOCK;
+    default: break;
+    }
+    if (key > 0x20 && key <= 0x7e) {
+        const SHORT scanned = VkKeyScanExW(WCHAR(key), GetKeyboardLayout(0));
+        if (scanned != -1) {
+            const BYTE shiftState = HIBYTE(scanned);
+            if (shiftState & 1)
+                extraMods |= MOD_SHIFT;
+            if (shiftState & 2)
+                extraMods |= MOD_CONTROL;
+            if (shiftState & 4)
+                extraMods |= MOD_ALT;
+            return UINT(LOBYTE(scanned));
+        }
+    }
+    switch (key) {
     case Qt::Key_QuoteLeft:
     case Qt::Key_AsciiTilde: return VK_OEM_3; // the key left of 1 on US keyboards
     case Qt::Key_Minus:
@@ -75,28 +93,18 @@ UINT virtualKey(int key)
     }
     return 0;
 }
-}
 
-// Passes WM_HOTKEY (posted to the GUI thread, as the hot key has no window) on as `toggled`.
-class DropDownController::HotKeyFilter : public QAbstractNativeEventFilter
+LRESULT CALLBACK hotKeyWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
 {
-public:
-    explicit HotKeyFilter(DropDownController *controller) : m_controller(controller) {}
-
-    bool nativeEventFilter(const QByteArray &type, void *message, qintptr *) override
-    {
-        const MSG *msg = static_cast<const MSG *>(message);
-        if (type == "windows_generic_MSG" && msg->message == WM_HOTKEY && int(msg->wParam) == hotKeyId) {
-            m_controller->placeOnCurrentScreen();
-            Q_EMIT m_controller->toggled();
-            return true;
-        }
-        return false;
+    if (msg == WM_HOTKEY && int(wParam) == hotKeyId) {
+        auto *controller = reinterpret_cast<DropDownController *>(GetWindowLongPtrW(hwnd, GWLP_USERDATA));
+        if (controller)
+            controller->dispatchHotKey();
+        return 0;
     }
-
-private:
-    DropDownController *m_controller;
-};
+    return DefWindowProcW(hwnd, msg, wParam, lParam);
+}
+}
 #endif
 
 DropDownController::DropDownController(QObject *parent)
@@ -107,15 +115,55 @@ DropDownController::DropDownController(QObject *parent)
 DropDownController::~DropDownController()
 {
 #ifdef Q_OS_WIN
+    HWND hwnd = static_cast<HWND>(m_hotKeyHwnd);
     if (m_hotKeyRegistered)
-        UnregisterHotKey(nullptr, hotKeyId);
-    if (m_hotKeyFilter) {
-        if (auto *dispatcher = QAbstractEventDispatcher::instance())
-            dispatcher->removeNativeEventFilter(m_hotKeyFilter);
-        delete m_hotKeyFilter;
+        UnregisterHotKey(hwnd, hotKeyId);
+    if (hwnd) {
+        SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
+        DestroyWindow(hwnd);
+        m_hotKeyHwnd = nullptr;
     }
 #endif
 }
+
+#ifdef Q_OS_WIN
+void DropDownController::dispatchHotKey()
+{
+    // Queue onto the Qt event loop rather than calling show()/setGeometry() re-entrantly
+    // inside Win32 message dispatch.
+    QPointer<DropDownController> self(this);
+    QMetaObject::invokeMethod(this, [self] {
+        if (!self)
+            return;
+        self->placeOnCurrentScreen();
+        Q_EMIT self->toggled();
+    }, Qt::QueuedConnection);
+}
+
+void DropDownController::ensureHotKeyWindow()
+{
+    if (m_hotKeyHwnd)
+        return;
+    static const wchar_t *kClassName = L"TenebraetermyHotKeyMessageWindow";
+    static bool registered = false;
+    HINSTANCE hInstance = GetModuleHandleW(nullptr);
+    if (!registered) {
+        WNDCLASSW wc = {};
+        wc.lpfnWndProc = hotKeyWndProc;
+        wc.hInstance = hInstance;
+        wc.lpszClassName = kClassName;
+        if (RegisterClassW(&wc) || GetLastError() == ERROR_CLASS_ALREADY_EXISTS)
+            registered = true;
+    }
+    // Message-only window so WM_HOTKEY is dispatched even during Win32 modal loops (window
+    // drag/resize, native file dialogs, system menus), unlike RegisterHotKey(nullptr, ...).
+    HWND hwnd = CreateWindowExW(0, kClassName, L"", 0, 0, 0, 0, 0, HWND_MESSAGE, nullptr, hInstance, nullptr);
+    if (hwnd) {
+        SetWindowLongPtrW(hwnd, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(this));
+        m_hotKeyHwnd = hwnd;
+    }
+}
+#endif
 
 bool DropDownController::available() const
 {
@@ -189,6 +237,55 @@ void DropDownController::placeOnCurrentScreen()
 {
     if (!m_window || (m_window->isVisible() && m_window->isActive()))
         return;
+#ifdef Q_OS_WIN
+    // Use physical Win32 monitor coordinates directly so mixed-DPI multi-monitor setups (e.g.
+    // 150% laptop + 100% external) don't suffer logical rounding gaps or WM_DPICHANGED rescale drift.
+    POINT cursorPt = {};
+    if (GetCursorPos(&cursorPt)) {
+        HMONITOR mon = MonitorFromPoint(cursorPt, MONITOR_DEFAULTTONEAREST);
+        MONITORINFOEXW mi = {};
+        mi.cbSize = sizeof(mi);
+        if (mon && GetMonitorInfoW(mon, &mi)) {
+            QScreen *matched = nullptr;
+            const QString deviceName = QString::fromWCharArray(mi.szDevice);
+            for (QScreen *s : QGuiApplication::screens()) {
+                if (s->name() == deviceName) {
+                    matched = s;
+                    break;
+                }
+            }
+            if (!matched)
+                matched = QGuiApplication::screenAt(QCursor::pos());
+            if (!matched)
+                matched = QGuiApplication::primaryScreen();
+            if (matched) {
+                m_window->setScreen(matched);
+                const QRect area = matched->availableGeometry();
+                const int logicalH = qMax(120, area.height() * m_heightPercent / 100);
+                m_window->setGeometry(area.x(), area.y(), area.width(), logicalH);
+            }
+            const int workW = mi.rcWork.right - mi.rcWork.left;
+            const int workH = mi.rcWork.bottom - mi.rcWork.top;
+            const int minPx = qRound(120.0 * (matched ? matched->devicePixelRatio() : 1.0));
+            const int heightPx = qMax(minPx, workH * m_heightPercent / 100);
+            const RECT target = {mi.rcWork.left, mi.rcWork.top, mi.rcWork.left + workW, mi.rcWork.top + heightPx};
+            auto applyPhysical = [win = m_window, target]() {
+                if (!win)
+                    return;
+                HWND hwnd = reinterpret_cast<HWND>(win->winId());
+                if (hwnd) {
+                    SetWindowPos(hwnd, HWND_TOPMOST, target.left, target.top,
+                                 target.right - target.left, target.bottom - target.top,
+                                 SWP_NOACTIVATE);
+                }
+            };
+            applyPhysical();
+            // Re-apply once after the event loop processes any deferred WM_DPICHANGED on show().
+            QTimer::singleShot(0, this, applyPhysical);
+            return;
+        }
+    }
+#endif
     // The screen with the mouse pointer: where the user is working.
     QScreen *screen = QGuiApplication::screenAt(QCursor::pos());
     if (!screen)
@@ -224,11 +321,12 @@ bool DropDownController::setShortcut(const QString &sequence)
     if (keys.isEmpty())
         return false;
     const QKeyCombination combination = keys[0];
-    const UINT key = virtualKey(combination.key());
+    UINT extraMods = 0;
+    const UINT key = virtualKey(combination.key(), extraMods);
     if (!key)
         return false;
     const Qt::KeyboardModifiers modifiers = combination.keyboardModifiers();
-    UINT flags = MOD_NOREPEAT;
+    UINT flags = MOD_NOREPEAT | extraMods;
     if (modifiers & Qt::ControlModifier)
         flags |= MOD_CONTROL;
     if (modifiers & Qt::AltModifier)
@@ -238,28 +336,25 @@ bool DropDownController::setShortcut(const QString &sequence)
     if (modifiers & Qt::MetaModifier)
         flags |= MOD_WIN;
 
-    if (!m_hotKeyFilter) {
-        auto *dispatcher = QAbstractEventDispatcher::instance();
-        if (!dispatcher)
-            return false;
-        m_hotKeyFilter = new HotKeyFilter(this);
-        dispatcher->installNativeEventFilter(m_hotKeyFilter);
-    }
+    ensureHotKeyWindow();
+    HWND hwnd = static_cast<HWND>(m_hotKeyHwnd);
+    if (!hwnd)
+        return false;
 
     const bool hadPrevious = m_hotKeyRegistered;
     const UINT prevFlags = m_hotKeyFlags;
     const UINT prevCode = m_hotKeyCode;
     if (hadPrevious)
-        UnregisterHotKey(nullptr, hotKeyId);
+        UnregisterHotKey(hwnd, hotKeyId);
 
     // Fails if another application has the same shortcut; restore the previous one if so.
-    if (RegisterHotKey(nullptr, hotKeyId, flags, key)) {
+    if (RegisterHotKey(hwnd, hotKeyId, flags, key)) {
         m_hotKeyRegistered = true;
         m_hotKeyFlags = flags;
         m_hotKeyCode = key;
         return true;
     }
-    m_hotKeyRegistered = hadPrevious && RegisterHotKey(nullptr, hotKeyId, prevFlags, prevCode);
+    m_hotKeyRegistered = hadPrevious && RegisterHotKey(hwnd, hotKeyId, prevFlags, prevCode);
     return false;
 #else
     Q_UNUSED(sequence)

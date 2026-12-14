@@ -209,28 +209,70 @@ ApplicationWindow {
         return sequence && helperSession ? helperSession.keySequenceDisplay(sequence) : "";
     }
 
+    // Qt's Quick Controls Menu (FluentWinUI3, Windows, Fusion, Basic) gives its ListView no
+    // implicitWidth, so menus stay fixed at the background's 200 px and clip wider items or
+    // shortcuts. Size each menu to its widest visible item right before it opens.
+    function fitMenuWidth(menu) {
+        if (!menu)
+            return;
+        let maxItem = 0;
+        let maxTextPad = 0;
+        for (let i = 0; i < menu.count; i++) {
+            const item = menu.itemAt(i);
+            if (!item || !item.visible)
+                continue;
+            if (item.implicitTextPadding !== undefined)
+                maxTextPad = Math.max(maxTextPad, item.implicitTextPadding);
+        }
+        for (let i = 0; i < menu.count; i++) {
+            const item = menu.itemAt(i);
+            if (!item || !item.visible)
+                continue;
+            const extraPad = item.textPadding !== undefined ? Math.max(0, maxTextPad - item.textPadding) : 0;
+            // MenuItemIconLabel leaves only `spacing` between label and shortcut; add breathing room.
+            const shortcutGap = (item.action && item.action.shortcut) ? 16 : 0;
+            maxItem = Math.max(maxItem, item.implicitWidth + extraPad + shortcutGap);
+        }
+        if (maxItem <= 0)
+            return;
+        const needed = Math.ceil(maxItem) + menu.leftPadding + menu.rightPadding;
+        const limit = window.width > 0 ? Math.max(menu.implicitWidth, window.width - 16) : needed;
+        menu.width = Math.min(Math.max(needed, menu.implicitWidth), limit);
+    }
+
+    readonly property bool isFluentWinUI3: WindowHub.styleName() === "FluentWinUI3"
+
     // Qt's Windows 11 style (FluentWinUI3) draws menus and drop-down lists over an image with a
     // noise texture, its stand-in for acrylic, which looks grainy: give them a plain panel there.
     // Other styles keep their own background.
     function usePlainPopupBackground(popup) {
-        if (Qt.platform.os !== "windows" || !popup)
+        if (!isFluentWinUI3 || !popup)
             return;
         popup.leftInset = 0;
         popup.topInset = 0;
         popup.rightInset = 0;
         popup.bottomInset = 0;
+        const previous = popup.background;
         // Owned by the popup so it is destroyed with it.
         popup.background = plainPopupBackground.createObject(popup);
+        // Qt Quick Controls does not destroy a replaced background; free the old StyleImage tree.
+        if (previous)
+            previous.destroy();
     }
     Component {
         id: plainPopupBackground
         Rectangle {
+            readonly property bool highContrast:
+                Application.styleHints.accessibility.contrastPreference === Qt.HighContrast
             implicitWidth: 200
             implicitHeight: 30
             radius: 8
-            // The colors of Windows 11's own menus.
-            color: Application.styleHints.colorScheme === Qt.Dark ? "#2c2c2c" : "#f9f9f9"
-            border.color: Application.styleHints.colorScheme === Qt.Dark ? "#474747" : "#d4d4d4"
+            // The colors of Windows 11's own menus, respecting High Contrast mode.
+            color: highContrast ? palette.window
+                                : (Application.styleHints.colorScheme === Qt.Dark ? "#2c2c2c" : "#f9f9f9")
+            border.color: highContrast ? palette.text
+                                       : (Application.styleHints.colorScheme === Qt.Dark ? "#474747" : "#d4d4d4")
+            border.width: highContrast ? 2 : 1
         }
     }
 
@@ -290,6 +332,7 @@ ApplicationWindow {
         view.session.applySettings(profile.fontFamily, profile.fontSize, settings.swapMouseButtons,
                                    profile.unlimitedHistory ? -1 : profile.historyLines);
         view.session.setBackgroundOpacity(profile.backgroundOpacity / 100);
+        view.alphaBlending = profile.backgroundOpacity < 100;
         view.session.setThemeColors(themeColorsFor(profile.theme));
         view.session.setShortcuts(shortcutBindings(shortcutMap));
         view.session.setCursorStyle(profile.cursorShape, profile.cursorBlink);
@@ -938,9 +981,12 @@ ApplicationWindow {
 
     // Live preview of the background opacity (percent) on every tab, without saving it.
     function previewBackgroundOpacity(percent, profileId) {
-        for (const pane of allPanes())
-            if (!profileId || pane.profileId === profileId)
+        for (const pane of allPanes()) {
+            if (!profileId || pane.profileId === profileId) {
                 pane.view.session.setBackgroundOpacity(percent / 100);
+                pane.view.alphaBlending = percent < 100;
+            }
+        }
     }
 
     // --- Tab titles -----------------------------------------------------------------------------
@@ -1046,13 +1092,22 @@ ApplicationWindow {
             views.itemAt(i).updateTitle();
     }
 
+    // Bumped whenever custom tab titles change so `titlePollingNeeded` stays reactive.
+    property int tabTitleEpoch: 0
+    readonly property bool titlePollingNeeded: {
+        void tabTitleEpoch;
+        void tabs.count;
+        void settings.tabTitleFormat;
+        return titleNeedsPolling();
+    }
+
     Timer {
         interval: 1000
         repeat: true
-        running: window.visible
-        onTriggered: if (window.titleNeedsPolling()) window.updateTabTitles()
+        running: window.visible && window.visibility !== Window.Minimized && window.titlePollingNeeded
+        onTriggered: window.updateTabTitles()
     }
-    onVisibleChanged: if (visible && titleNeedsPolling()) updateTabTitles()
+    onVisibleChanged: if (visible && visibility !== Window.Minimized && titlePollingNeeded) updateTabTitles()
 
     function renameTab(uid) {
         if (tabIndexByUid(uid) >= 0)
@@ -1063,6 +1118,7 @@ ApplicationWindow {
         if (index < 0 || index >= tabs.count)
             return;
         tabs.setProperty(index, "customTitle", text);
+        tabTitleEpoch++;
         const page = views.itemAt(index);
         if (page)
             page.updateTitle();
@@ -1133,7 +1189,10 @@ ApplicationWindow {
     }
     onWidthChanged: if (trackGeometry) geometrySaver.restart()
     onHeightChanged: if (trackGeometry) geometrySaver.restart()
-    onVisibilityChanged: if (trackGeometry) geometrySaver.restart()
+    onVisibilityChanged: {
+        if (trackGeometry) geometrySaver.restart();
+        if (visible && visibility !== Window.Minimized && titlePollingNeeded) updateTabTitles();
+    }
     // Closing the window asks first if programs are still running.
     property bool closeConfirmed: false
     onClosing: close => {
@@ -1261,7 +1320,7 @@ ApplicationWindow {
     Timer {
         interval: 30000
         repeat: true
-        running: settings.restoreSession
+        running: settings.restoreSession && !window.sessionEnded
         onTriggered: {
             const list = WindowHub.windows();
             if (list.length > 0 && list[0] === window)
@@ -1626,17 +1685,19 @@ ApplicationWindow {
         // Nothing in the bar may draw over the terminal below it (the style's tabs can be taller
         // than its tool bar).
         clip: true
+        topPadding: window.isFluentWinUI3 && window.tabHeightChange < 0 ? 4 : undefined
+        bottomPadding: window.isFluentWinUI3 && window.tabHeightChange < 0 ? 4 : undefined
         contentHeight: window.tabBarHeight - topPadding - bottomPadding
 
         // The window is transparent (for the background opacity) and FluentWinUI3 leaves tool bars
-        // unpainted, so on Windows the bar gets an opaque backdrop, behind the style's background
+        // unpainted, so on Windows 11 the bar gets an opaque backdrop, behind the style's background
         // (which Controls stacks at z -1).
         Rectangle {
             parent: headerBar
             anchors.fill: parent
             z: -2
             color: window.palette.window
-            visible: Qt.platform.os === "windows"
+            visible: window.isFluentWinUI3
         }
         visible: settings.tabBar === "always" || tabs.count > 1
 
@@ -1658,6 +1719,8 @@ ApplicationWindow {
                     anchors.left: parent.left
                     anchors.verticalCenter: parent.verticalCenter
                     height: Math.min(parent.height, implicitHeight)
+                    topPadding: window.isFluentWinUI3 && window.tabHeightChange < 0 ? 2 : undefined
+                    bottomPadding: window.isFluentWinUI3 && window.tabHeightChange < 0 ? 2 : undefined
                     icon.name: "go-previous"
                     text: "Scroll Tabs Left"
                     display: AbstractButton.IconOnly
@@ -1910,6 +1973,8 @@ ApplicationWindow {
                     x: tabBar.x + tabBar.width
                     anchors.verticalCenter: parent.verticalCenter
                     height: Math.min(parent.height, implicitHeight)
+                    topPadding: window.isFluentWinUI3 && window.tabHeightChange < 0 ? 2 : undefined
+                    bottomPadding: window.isFluentWinUI3 && window.tabHeightChange < 0 ? 2 : undefined
                     icon.name: "go-next"
                     text: "Scroll Tabs Right"
                     display: AbstractButton.IconOnly
@@ -1928,6 +1993,8 @@ ApplicationWindow {
                                           : tabBar.x + tabBar.width
                     anchors.verticalCenter: parent.verticalCenter
                     height: Math.min(parent.height, implicitHeight)
+                    topPadding: window.isFluentWinUI3 && window.tabHeightChange < 0 ? 2 : undefined
+                    bottomPadding: window.isFluentWinUI3 && window.tabHeightChange < 0 ? 2 : undefined
                     icon.name: "tab-new"
                     text: "New Tab"
                     display: AbstractButton.IconOnly
@@ -1949,6 +2016,7 @@ ApplicationWindow {
                         Component.onCompleted: window.usePlainPopupBackground(this)
                         id: newTabMenu
                         property bool loaded: false
+                        onAboutToShow: window.fitMenuWidth(this)
                         onClosed: {
                             if (window.currentView)
                                 window.currentView.forceActiveFocus();
@@ -1974,6 +2042,8 @@ ApplicationWindow {
 
             ToolButton {
                 Layout.maximumHeight: window.header.contentHeight
+                topPadding: window.isFluentWinUI3 && window.tabHeightChange < 0 ? 2 : undefined
+                bottomPadding: window.isFluentWinUI3 && window.tabHeightChange < 0 ? 2 : undefined
                 icon.name: "edit-find"
                 text: "Find"
                 display: AbstractButton.IconOnly
@@ -1988,6 +2058,8 @@ ApplicationWindow {
 
             ToolButton {
                 Layout.maximumHeight: window.header.contentHeight
+                topPadding: window.isFluentWinUI3 && window.tabHeightChange < 0 ? 2 : undefined
+                bottomPadding: window.isFluentWinUI3 && window.tabHeightChange < 0 ? 2 : undefined
                 icon.name: "network-server"
                 text: "SSH Sessions"
                 display: AbstractButton.IconOnly
@@ -2002,6 +2074,8 @@ ApplicationWindow {
 
             ToolButton {
                 Layout.maximumHeight: window.header.contentHeight
+                topPadding: window.isFluentWinUI3 && window.tabHeightChange < 0 ? 2 : undefined
+                bottomPadding: window.isFluentWinUI3 && window.tabHeightChange < 0 ? 2 : undefined
                 icon.name: "dialog-information"
                 text: "About Tenebraetermy"
                 display: AbstractButton.IconOnly
@@ -2226,6 +2300,28 @@ ApplicationWindow {
                     }
                 }
 
+                // Active IME composition (preedit) text positioned at the terminal cursor.
+                Rectangle {
+                    visible: view.preeditText !== ""
+                    x: Math.max(0, Math.min(view.cursorRect.x, view.width - width))
+                    y: Math.max(0, Math.min(view.cursorRect.y, view.height - height))
+                    width: preeditLabel.implicitWidth + 8
+                    height: Math.max(view.cursorRect.height, preeditLabel.implicitHeight + 4)
+                    radius: 3
+                    color: window.palette.base
+                    border.width: 1
+                    border.color: window.palette.highlight
+                    z: 2
+
+                    Label {
+                        id: preeditLabel
+                        anchors.centerIn: parent
+                        text: view.preeditText
+                        color: window.palette.text
+                        font.underline: true
+                    }
+                }
+
                 // With several panes in a tab, the inactive ones are slightly dimmed.
                 Rectangle {
                     anchors.fill: parent
@@ -2381,9 +2477,19 @@ ApplicationWindow {
 
         // Search bar (Ctrl+Shift+F). Up/Down or Shift+Enter/Enter move between matches.
         ToolBar {
+            id: searchBar
             Layout.fillWidth: true
             position: ToolBar.Footer
             visible: pane.searchOpen
+
+            // FluentWinUI3's footer ToolBar has no background image, and the window is transparent.
+            Rectangle {
+                parent: searchBar
+                anchors.fill: parent
+                z: -2
+                color: window.palette.window
+                visible: window.isFluentWinUI3
+            }
 
             RowLayout {
                 anchors.fill: parent
@@ -2727,6 +2833,7 @@ ApplicationWindow {
         Component.onCompleted: window.usePlainPopupBackground(this)
         id: hostMenu
         property var host: ({})
+        onAboutToShow: window.fitMenuWidth(this)
         MenuItem {
             text: "Open in New &Tab"
             icon.name: "tab-new"
@@ -2786,6 +2893,7 @@ ApplicationWindow {
         modal: true
         anchors.centerIn: parent
         width: Math.min(520, window.width - 40)
+        height: Math.min(implicitHeight, Math.max(200, window.height - 40))
         standardButtons: Dialog.Save | Dialog.Cancel
 
         function edit(h, copy) {
@@ -2829,53 +2937,97 @@ ApplicationWindow {
         }
         onClosed: if (sshPanel.open) searchBox.forceActiveFocus()
 
-        GridLayout {
+        ScrollView {
+            id: hostEditorScroll
             anchors.fill: parent
-            columns: 2
-            columnSpacing: 8
-            rowSpacing: 6
+            clip: true
+            contentWidth: availableWidth
+            implicitHeight: hostEditorGrid.implicitHeight
 
-            Label { text: "Name:" }
-            TextField { id: hostNameField; Layout.fillWidth: true; readOnly: hostEditor.fromConfig; placeholderText: "Same as the host" }
-            Label { text: "Host:" }
-            TextField { id: hostField; Layout.fillWidth: true; readOnly: hostEditor.fromConfig; placeholderText: "server.example.com or an IP address" }
-            Label { text: "User:" }
-            TextField { id: userField; Layout.fillWidth: true; readOnly: hostEditor.fromConfig; placeholderText: "Your local user name" }
-            Label { text: "Port:" }
-            SpinBox { id: portBox; from: 1; to: 65535; editable: true; enabled: !hostEditor.fromConfig
-                      textFromValue: (value, locale) => String(value)
-                      valueFromText: (text, locale) => parseInt(text) || 22 }
-            Label { text: "Key file:" }
-            RowLayout {
-                Layout.fillWidth: true
-                TextField { id: keyField; Layout.fillWidth: true; readOnly: hostEditor.fromConfig; placeholderText: "Default keys or ssh-agent" }
-                Button {
-                    text: "Browse…"
-                    enabled: !hostEditor.fromConfig
-                    onClicked: keyDialog.open()
+            GridLayout {
+                id: hostEditorGrid
+                width: hostEditorScroll.availableWidth
+                       - (hostEditorScroll.ScrollBar.vertical.visible ? hostEditorScroll.ScrollBar.vertical.width + 4 : 0)
+                columns: 2
+                columnSpacing: 8
+                rowSpacing: 6
+
+                Label { text: "Name:" }
+                TextField {
+                    id: hostNameField; Layout.fillWidth: true; readOnly: hostEditor.fromConfig
+                    placeholderText: "Same as the host"
+                    onAccepted: if (hostField.text.trim() !== "") hostEditor.accept()
                 }
-            }
-            Label { text: "Jump host:" }
-            TextField { id: jumpField; Layout.fillWidth: true; readOnly: hostEditor.fromConfig; placeholderText: "Optional: user@gateway" }
-            Label { text: "Group:" }
-            TextField { id: groupField; Layout.fillWidth: true; placeholderText: "Optional: e.g. Production" }
-            Label { text: "Profile:" }
-            ComboBox {
-                Component.onCompleted: window.usePlainPopupBackground(popup)
-                id: profileBox
-                Layout.fillWidth: true
-                model: ["Default profile"].concat(window.profiles.map(p => p.name))
-            }
-            Label { text: "Description:"; Layout.alignment: Qt.AlignTop }
-            TextArea { id: descriptionField; Layout.fillWidth: true; Layout.preferredHeight: 70; wrapMode: TextEdit.Wrap }
-            Label {
-                Layout.columnSpan: 2
-                Layout.fillWidth: true
-                wrapMode: Text.Wrap
-                opacity: 0.7
-                text: hostEditor.fromConfig
-                      ? "From ~/.ssh/config: change the connection there. The group, profile and description are kept here."
-                      : "Passwords and passphrases are never stored: ssh asks for them, or uses your ssh-agent."
+                Label { text: "Host:" }
+                TextField {
+                    id: hostField; Layout.fillWidth: true; readOnly: hostEditor.fromConfig
+                    placeholderText: "server.example.com or an IP address"
+                    onAccepted: if (hostField.text.trim() !== "") hostEditor.accept()
+                }
+                Label { text: "User:" }
+                TextField {
+                    id: userField; Layout.fillWidth: true; readOnly: hostEditor.fromConfig
+                    placeholderText: "Your local user name"
+                    onAccepted: if (hostField.text.trim() !== "") hostEditor.accept()
+                }
+                Label { text: "Port:" }
+                SpinBox { id: portBox; from: 1; to: 65535; editable: true; enabled: !hostEditor.fromConfig
+                          textFromValue: (value, locale) => String(value)
+                          valueFromText: (text, locale) => parseInt(text) || 22 }
+                Label { text: "Key file:" }
+                RowLayout {
+                    Layout.fillWidth: true
+                    TextField {
+                        id: keyField; Layout.fillWidth: true; readOnly: hostEditor.fromConfig
+                        placeholderText: "Default keys or ssh-agent"
+                        onAccepted: if (hostField.text.trim() !== "") hostEditor.accept()
+                    }
+                    Button {
+                        text: "Browse…"
+                        enabled: !hostEditor.fromConfig
+                        onClicked: keyDialog.open()
+                    }
+                }
+                Label { text: "Jump host:" }
+                TextField {
+                    id: jumpField; Layout.fillWidth: true; readOnly: hostEditor.fromConfig
+                    placeholderText: "Optional: user@gateway"
+                    onAccepted: if (hostField.text.trim() !== "") hostEditor.accept()
+                }
+                Label { text: "Group:" }
+                TextField {
+                    id: groupField; Layout.fillWidth: true
+                    placeholderText: "Optional: e.g. Production"
+                    onAccepted: if (hostField.text.trim() !== "") hostEditor.accept()
+                }
+                Label { text: "Profile:" }
+                ComboBox {
+                    Component.onCompleted: window.usePlainPopupBackground(popup)
+                    id: profileBox
+                    Layout.fillWidth: true
+                    model: ["Default profile"].concat(window.profiles.map(p => p.name))
+                }
+                Label { text: "Description:"; Layout.alignment: Qt.AlignTop }
+                ScrollView {
+                    Layout.fillWidth: true
+                    Layout.preferredHeight: 70
+                    clip: true
+                    TextArea {
+                        id: descriptionField
+                        wrapMode: TextEdit.Wrap
+                        verticalAlignment: TextEdit.AlignTop
+                    }
+                }
+                Label {
+                    Layout.columnSpan: 2
+                    Layout.fillWidth: true
+                    Layout.preferredWidth: 1
+                    wrapMode: Text.Wrap
+                    opacity: 0.7
+                    text: hostEditor.fromConfig
+                          ? "From ~/.ssh/config: change the connection there. The group, profile and description are kept here."
+                          : "Passwords and passphrases are never stored: ssh asks for them, or uses your ssh-agent."
+                }
             }
         }
 
@@ -3057,7 +3209,7 @@ ApplicationWindow {
             acceptAction = rejectAction = null;
             if (action) action();
         }
-        onClosed: if (window.currentView && !settingsDialog.visible) window.currentView.forceActiveFocus()
+        onClosed: if (window.currentView && !window.settingsOpen) window.currentView.forceActiveFocus()
 
         Label {
             width: parent.width
@@ -3066,10 +3218,12 @@ ApplicationWindow {
         }
 
         footer: DialogButtonBox {
+            alignment: !confirmDialog.showCancel ? Qt.AlignRight : (window.isFluentWinUI3 ? undefined : Qt.AlignRight)
             Button {
                 id: confirmAcceptButton
                 text: confirmDialog.acceptText
                 icon.name: confirmDialog.acceptIcon
+                highlighted: window.isFluentWinUI3
                 DialogButtonBox.buttonRole: DialogButtonBox.AcceptRole
                 Keys.onReturnPressed: confirmDialog.accept()
                 Keys.onEnterPressed: confirmDialog.accept()
@@ -3081,6 +3235,7 @@ ApplicationWindow {
                 text: "Cancel"
                 icon.name: "dialog-cancel"
                 visible: confirmDialog.showCancel
+                width: confirmDialog.showCancel ? implicitWidth : 0
                 DialogButtonBox.buttonRole: DialogButtonBox.RejectRole
                 Keys.onReturnPressed: confirmDialog.reject()
                 Keys.onEnterPressed: confirmDialog.reject()
@@ -3094,6 +3249,7 @@ ApplicationWindow {
     Menu {
         Component.onCompleted: window.usePlainPopupBackground(this)
         id: tabMenu
+        onAboutToShow: window.fitMenuWidth(this)
 
         property int tabUid: -1
         property bool renamed: false
@@ -3302,16 +3458,10 @@ ApplicationWindow {
         onRejected: if (pane && pane.view) pane.view.forceActiveFocus()
     }
 
-    FolderDialog {
-        id: folderDialog
-        parentWindow: settingsDialog
-        title: "Start in Folder"
-        onAccepted: customDirField.text = window.urlToPath(selectedFolder)
-    }
-
     Menu {
         Component.onCompleted: window.usePlainPopupBackground(this)
         id: contextMenu
+        onAboutToShow: window.fitMenuWidth(this)
 
         // The pane the menu was opened on.
         property Item target: null
@@ -3322,19 +3472,39 @@ ApplicationWindow {
         property bool promptMarks: false
         // Populate the New Tab profile submenu only while the context menu is open.
         property bool loaded: false
+        // Keep link items out of contentModel when not over a link so FluentWinUI3's ListView
+        // spacing doesn't leave a 12 px dead gap at the top of the menu.
+        property bool linkItemsAttached: true
+        readonly property var _linkItems: [openLinkItem, copyLinkItem, linkSeparator]
+
+        function setLinkItemsAttached(show) {
+            if (show === linkItemsAttached)
+                return;
+            if (show) {
+                insertItem(0, linkSeparator);
+                insertItem(0, copyLinkItem);
+                insertItem(0, openLinkItem);
+            } else {
+                takeItem(0);
+                takeItem(0);
+                takeItem(0);
+            }
+            linkItemsAttached = show;
+        }
 
         function openFor(pane, position) {
             target = pane;
             hasSelection = pane.view.session.hasSelection();
             link = pane.view.session.linkAt(position.x, position.y);
             promptMarks = pane.view.session.hasPromptMarks();
+            setLinkItemsAttached(link !== "");
             loaded = true;
             popup(pane.view, position.x, position.y);
         }
 
         onClosed: {
             if (target && target.view && target.tabPage === window.currentPage
-                    && !settingsDialog.visible && !confirmDialog.visible
+                    && !window.settingsOpen && !confirmDialog.visible
                     && !aboutDialogLoader.active && !target.searchOpen)
                 target.view.forceActiveFocus();
             Qt.callLater(() => { if (!contextMenu.visible) contextMenu.loaded = false; });
@@ -3342,22 +3512,19 @@ ApplicationWindow {
 
         // Right-clicked on a link: open or copy it.
         MenuItem {
+            id: openLinkItem
             text: "&Open Link"
             icon.name: "internet-services"
-            visible: contextMenu.link !== ""
-            height: visible ? implicitHeight : 0
             onTriggered: if (contextMenu.target && contextMenu.target.view) contextMenu.target.view.session.openLink(contextMenu.link)
         }
         MenuItem {
+            id: copyLinkItem
             text: "Copy &Link Address"
             icon.name: "edit-copy"
-            visible: contextMenu.link !== ""
-            height: visible ? implicitHeight : 0
             onTriggered: if (contextMenu.target && contextMenu.target.view) contextMenu.target.view.session.copyText(contextMenu.link)
         }
         MenuSeparator {
-            visible: contextMenu.link !== ""
-            height: visible ? implicitHeight : 0
+            id: linkSeparator
         }
 
         // The shortcuts are shown in the menu. The actions are only enabled while the menu is open:
@@ -3384,6 +3551,7 @@ ApplicationWindow {
             id: newTabContextMenu
             title: "&New Tab"
             icon.name: "tab-new"
+            onAboutToShow: window.fitMenuWidth(this)
 
             Repeater {
                 model: contextMenu.loaded ? window.profiles : []
@@ -3490,14 +3658,14 @@ ApplicationWindow {
             icon.name: "document-edit"
             enabled: contextMenu.visible
             // Opens Settings directly on this terminal's profile pages.
-            onTriggered: settingsDialog.openDialog(contextMenu.target ? contextMenu.target.profileId : "", 4)
+            onTriggered: window.openSettings(contextMenu.target ? contextMenu.target.profileId : "", 4)
         }
         Action {
             text: "&Settings…"
             icon.name: "configure"
             enabled: contextMenu.visible
             // Opens with this terminal's profile ready to edit.
-            onTriggered: settingsDialog.openDialog(contextMenu.target ? contextMenu.target.profileId : "")
+            onTriggered: window.openSettings(contextMenu.target ? contextMenu.target.profileId : "")
         }
         Action {
             text: "Abo&ut Tenebraetermy"
@@ -3546,7 +3714,7 @@ ApplicationWindow {
 
             onOpened: aboutCloseButton.forceActiveFocus()
             onClosed: {
-                if (window.currentView && !settingsDialog.visible && !confirmDialog.visible)
+                if (window.currentView && !window.settingsOpen && !confirmDialog.visible)
                     window.currentView.forceActiveFocus();
                 Qt.callLater(() => { aboutDialogLoader.active = false; });
             }
@@ -3600,7 +3768,10 @@ ApplicationWindow {
 
                 Frame {
                     Layout.fillWidth: true
-                    padding: 10
+                    topPadding: 10
+                    bottomPadding: 10
+                    leftPadding: 10
+                    rightPadding: 10
 
                     GridLayout {
                         anchors.fill: parent
@@ -3686,15 +3857,12 @@ ApplicationWindow {
                 }
             }
 
-            footer: RowLayout {
-                spacing: 0
-
+            footer: DialogButtonBox {
                 Button {
                     id: aboutCopyButton
-                    Layout.leftMargin: 12
-                    Layout.alignment: Qt.AlignVCenter
                     text: aboutDialog.copied ? "Copied" : "Copy System Info"
                     icon.name: "edit-copy"
+                    DialogButtonBox.buttonRole: DialogButtonBox.ActionRole
                     onClicked: {
                         window.helperSession.copyText(aboutDialog.systemInfoText());
                         aboutDialog.copied = true;
@@ -3704,29 +3872,36 @@ ApplicationWindow {
                     Keys.onEnterPressed: clicked()
                     Keys.onRightPressed: aboutCloseButton.forceActiveFocus()
                 }
-
-                Item { Layout.fillWidth: true }
-
-                DialogButtonBox {
-                    onRejected: aboutDialog.close()
-                    Button {
-                        id: aboutCloseButton
-                        text: "Close"
-                        icon.name: "dialog-close"
-                        DialogButtonBox.buttonRole: DialogButtonBox.RejectRole
-                        Keys.onReturnPressed: aboutDialog.close()
-                        Keys.onEnterPressed: aboutDialog.close()
-                        Keys.onLeftPressed: aboutCopyButton.forceActiveFocus()
-                    }
+                Button {
+                    id: aboutCloseButton
+                    text: "Close"
+                    icon.name: "dialog-close"
+                    DialogButtonBox.buttonRole: DialogButtonBox.RejectRole
+                    Keys.onReturnPressed: aboutDialog.close()
+                    Keys.onEnterPressed: aboutDialog.close()
+                    Keys.onLeftPressed: aboutCopyButton.forceActiveFocus()
                 }
             }
         }
     }
 
-    // Settings: categories on the left, one page per category on the right.
-    // Settings is its own (modal) window, so it keeps a usable size even when the terminal window
-    // is small. OK/Cancel/Esc and the window's close button behave like a dialog's.
-    ApplicationWindow {
+    readonly property bool settingsOpen: settingsDialogLoader.active
+                                         && settingsDialogLoader.item !== null
+                                         && settingsDialogLoader.item.visible
+
+    function openSettings(profileId, page) {
+        settingsDialogLoader.active = true;
+        if (settingsDialogLoader.item)
+            settingsDialogLoader.item.openDialog(profileId, page);
+    }
+
+    // Settings: categories on the left, one page per category on the right. Loaded lazily on
+    // demand and destroyed on close so idle windows keep zero memory for its two ApplicationWindows
+    // (Settings + Theme Editor) and nine settings pages.
+    Loader {
+        id: settingsDialogLoader
+        active: false
+        sourceComponent: ApplicationWindow {
         id: settingsDialog
 
         signal accepted()
@@ -3756,13 +3931,42 @@ ApplicationWindow {
             if (!closingAccepted)
                 rejected();
             closingAccepted = false;
+            Qt.callLater(() => { if (!settingsDialog.visible) settingsDialogLoader.active = false; });
         }
 
-        // Esc cancels (while recording a shortcut, the shortcut button takes Esc instead).
+        function closeOpenComboPopup() {
+            for (const box of [tabBarBox, tabSizeBox, tabHeightBox, tabTitlePresets,
+                               sshSideBox, fontBox, bellBox, shellBox]) {
+                if (box && box.popup && box.popup.visible) {
+                    box.popup.close();
+                    return true;
+                }
+            }
+            return false;
+        }
+
+        function openThemeEditor(id, isNew) {
+            themeEditorLoader.active = true;
+            if (themeEditorLoader.item)
+                themeEditorLoader.item.edit(id, isNew);
+        }
+
+        // Esc cancels (while recording a shortcut, the shortcut button takes Esc instead; if a
+        // ComboBox popup is open, close only the popup).
         Shortcut {
             sequence: "Escape"
             enabled: settingsDialog.recordingId === "" && !resetConfirm.visible && !themeMessage.visible
-            onActivated: settingsDialog.reject()
+            onActivated: {
+                if (!settingsDialog.closeOpenComboPopup())
+                    settingsDialog.reject();
+            }
+        }
+
+        FolderDialog {
+            id: folderDialog
+            parentWindow: settingsDialog
+            title: "Start in Folder"
+            onAccepted: customDirField.text = window.urlToPath(selectedFolder)
         }
 
         property var families: []
@@ -3828,9 +4032,9 @@ ApplicationWindow {
                     continue;
                 if (c.group !== group) {
                     group = c.group;
-                    // The Terminal pages belong to the profile being edited.
-                    rows.push({ header: true, name: group === "Terminal" ? "Profile “" + editProfileName + "”"
-                                                                         : group });
+                    // The Terminal pages belong to the profile being edited (the delegate binds
+                    // editProfileName directly so typing in Name doesn't recreate sidebar rows).
+                    rows.push({ header: true, name: group, isProfileGroup: group === "Terminal" });
                 }
                 rows.push(c);
             }
@@ -3905,7 +4109,7 @@ ApplicationWindow {
         property var profileList: []
         property string defaultProfileEdit: ""
         property string editProfileId: ""
-        readonly property string editProfileName: (profileList.find(p => p.id === editProfileId) || { name: "" }).name
+        property string editProfileName: ""
 
         function profileOf(id) {
             return profileList.find(p => p.id === id) || profileList[0];
@@ -3913,6 +4117,7 @@ ApplicationWindow {
 
         // Show a profile's settings in the Terminal pages.
         function loadProfileControls(profile) {
+            editProfileName = profile.name || "";
             const defaultFamily = session ? session.defaultFontFamily() : "";
             const family = profile.fontFamily !== "" ? profile.fontFamily : defaultFamily;
             let fontIdx = families.indexOf(family);
@@ -3948,6 +4153,7 @@ ApplicationWindow {
         function readProfileControls(profile) {
             const automaticFont = session ? session.defaultFontFamily() : "";
             return {
+                name: editProfileName,
                 // A profile using the automatic font keeps doing so while that font is shown.
                 fontFamily: profile.fontFamily === "" && fontBox.currentText === automaticFont
                             ? "" : fontBox.currentText,
@@ -4030,7 +4236,7 @@ ApplicationWindow {
         }
 
         function renameProfile(name) {
-            profileList = profileList.map(p => p.id === editProfileId ? Object.assign({}, p, { name: name }) : p);
+            editProfileName = name;
         }
 
         // One line about a profile, for the list: font, size, theme and command.
@@ -4140,7 +4346,7 @@ ApplicationWindow {
             updateThemes(list => list.push({ id: id, name: uniqueThemeName(name), colors: colors.slice(),
                                             builtin: false }));
             selectTheme(id);
-            themeEditor.edit(id, true);
+            openThemeEditor(id, true);
         }
 
         function newTheme() {
@@ -4350,9 +4556,9 @@ ApplicationWindow {
         }
 
         Timer {
-            interval: 80
+            interval: 400
             repeat: true
-            running: settingsDialog.visible
+            running: settingsDialog.visible && settingsDialog.active
             onTriggered: settingsDialog.updateChanged()
         }
 
@@ -4464,7 +4670,7 @@ ApplicationWindow {
             readonly property string label: recording ? "Press shortcut…"
                                                       : (sequence ? settingsDialog.displayShortcut(sequence) : "None")
 
-            Layout.preferredWidth: 180
+            Layout.preferredWidth: Math.min(180, Math.max(120, Math.floor((settingsDialog.width - 460) / 2)))
             Accessible.name: label
             highlighted: recording
 
@@ -4476,8 +4682,10 @@ ApplicationWindow {
                 horizontalAlignment: Text.AlignHCenter
                 elide: Text.ElideRight
                 text: shortcutButton.label
-                color: shortcutButton.highlighted ? shortcutButton.palette.highlightedText
-                                                  : shortcutButton.palette.buttonText
+                color: shortcutButton.highlighted
+                       ? (window.isFluentWinUI3 && Application.styleHints.colorScheme === Qt.Dark
+                          ? "black" : shortcutButton.palette.highlightedText)
+                       : shortcutButton.palette.buttonText
                 opacity: shortcutButton.sequence || shortcutButton.recording ? 1 : 0.6
             }
             onClicked: {
@@ -4525,6 +4733,7 @@ ApplicationWindow {
             ColumnLayout {
                 id: pageColumn
                 width: pageView.availableWidth
+                       - (pageView.ScrollBar.vertical.visible ? pageView.ScrollBar.vertical.width + 4 : 0)
                 spacing: 10
 
                 PageHeader { title: pageView.title; profilePage: pageView.profilePage }
@@ -4547,18 +4756,20 @@ ApplicationWindow {
                 visible: pageHeader.profilePage
                 text: "Profile:"
             }
-            ComboBox {
-                Component.onCompleted: window.usePlainPopupBackground(popup)
-                id: profileChooser
-                visible: pageHeader.profilePage
-                Layout.preferredWidth: 200
-                model: settingsDialog.profileList.map(p => p.name)
-                currentIndex: settingsDialog.profileList.findIndex(p => p.id === settingsDialog.editProfileId)
-                onActivated: index => {
-                    settingsDialog.switchProfile(settingsDialog.profileList[index].id);
-                    // Picking an entry replaces the binding; keep following the edited profile.
-                    currentIndex = Qt.binding(() => settingsDialog.profileList.findIndex(
-                        p => p.id === settingsDialog.editProfileId));
+            Loader {
+                active: pageHeader.profilePage
+                visible: active
+                Layout.preferredWidth: active ? 200 : 0
+                sourceComponent: ComboBox {
+                    Component.onCompleted: window.usePlainPopupBackground(popup)
+                    model: settingsDialog.profileList.map(p => p.name)
+                    currentIndex: settingsDialog.profileList.findIndex(p => p.id === settingsDialog.editProfileId)
+                    onActivated: index => {
+                        settingsDialog.switchProfile(settingsDialog.profileList[index].id);
+                        // Picking an entry replaces the binding; keep following the edited profile.
+                        currentIndex = Qt.binding(() => settingsDialog.profileList.findIndex(
+                            p => p.id === settingsDialog.editProfileId));
+                    }
                 }
             }
         }
@@ -4608,6 +4819,12 @@ ApplicationWindow {
         // Shown after "Defaults" until the dialog is closed.
         footer: ColumnLayout {
             spacing: 0
+            Rectangle {
+                Layout.fillWidth: true
+                implicitHeight: 1
+                visible: window.isFluentWinUI3
+                color: Application.styleHints.colorScheme === Qt.Light ? "#0F000000" : "#15FFFFFF"
+            }
             Label {
                 Layout.fillWidth: true
                 Layout.leftMargin: 12
@@ -4623,11 +4840,10 @@ ApplicationWindow {
             // and it asks first.
             RowLayout {
                 Layout.fillWidth: true
-                Layout.margins: 6
-                spacing: 0
+                Layout.margins: 12
+                spacing: 8
 
                 Button {
-                    Layout.leftMargin: 6
                     text: "Defaults…"
                     icon.name: "document-revert"
                     onClicked: resetConfirm.open()
@@ -4644,6 +4860,15 @@ ApplicationWindow {
                     onApplied: settingsDialog.applyAndStay()
                     // OK and Apply only when something was changed (Cancel closes otherwise).
                     Component.onCompleted: {
+                        // FluentWinUI3 styles DialogButtonBox as an 81px ContentDialog footer bar;
+                        // inside this RowLayout, drop that redundant panel so both sides align.
+                        if (window.isFluentWinUI3) {
+                            padding = 0;
+                            const previous = background;
+                            background = null;
+                            if (previous)
+                                previous.destroy();
+                        }
                         for (const button of [DialogButtonBox.Ok, DialogButtonBox.Apply])
                             standardButton(button).enabled = Qt.binding(() => settingsDialog.changed);
                     }
@@ -4661,6 +4886,7 @@ ApplicationWindow {
                 text = message;
                 open();
             }
+            parent: Overlay.overlay
             anchors.centerIn: parent
             width: Math.min(460, settingsDialog.width - 40)
             modal: true
@@ -4676,6 +4902,7 @@ ApplicationWindow {
                     id: themeMessageOkButton
                     text: "OK"
                     icon.name: "dialog-ok"
+                    highlighted: window.isFluentWinUI3
                     DialogButtonBox.buttonRole: DialogButtonBox.AcceptRole
                     Keys.onReturnPressed: themeMessage.accept()
                     Keys.onEnterPressed: themeMessage.accept()
@@ -4687,6 +4914,7 @@ ApplicationWindow {
         Dialog {
             id: resetConfirm
             title: "Restore Defaults?"
+            parent: Overlay.overlay
             anchors.centerIn: parent
             width: Math.min(460, settingsDialog.width - 40)
             modal: true
@@ -4710,6 +4938,7 @@ ApplicationWindow {
                     id: restoreDefaultsButton
                     text: "Restore Defaults"
                     icon.name: "document-revert"
+                    highlighted: window.isFluentWinUI3
                     DialogButtonBox.buttonRole: DialogButtonBox.AcceptRole
                     Keys.onReturnPressed: resetConfirm.accept()
                     Keys.onEnterPressed: resetConfirm.accept()
@@ -4738,7 +4967,10 @@ ApplicationWindow {
             Frame {
                 Layout.fillHeight: true
                 Layout.preferredWidth: 220
-                padding: 1
+                topPadding: 1
+                bottomPadding: 1
+                leftPadding: 1
+                rightPadding: 1
 
                 ColumnLayout {
                     anchors.fill: parent
@@ -4783,10 +5015,10 @@ ApplicationWindow {
                             // gets a thin accent bar: Qt's Windows 11 style draws one itself, other
                             // styles get it drawn here instead of their filled highlight.
                             readonly property bool fluent: true
-                            readonly property bool styleDrawsAccent: Qt.platform.os === "windows"
+                            readonly property bool styleDrawsAccent: window.isFluentWinUI3
                             readonly property bool selected: modelData.page === settingsDialog.currentPage
                             width: ListView.view.width
-                            implicitHeight: modelData.header ? groupLabel.implicitHeight + (fluent ? 22 : 14)
+                            implicitHeight: modelData.header ? categoryGroupLabel.implicitHeight + (fluent ? 22 : 14)
                                                               : categoryItem.implicitHeight
 
                             Rectangle {
@@ -4799,16 +5031,22 @@ ApplicationWindow {
                                 anchors.rightMargin: 10
                                 anchors.topMargin: 6
                                 height: 1
-                                color: Qt.rgba(groupLabel.color.r, groupLabel.color.g, groupLabel.color.b, 0.15)
+                                color: Qt.rgba(categoryGroupLabel.color.r, categoryGroupLabel.color.g, categoryGroupLabel.color.b, 0.15)
                             }
                             Label {
-                                id: groupLabel
+                                id: categoryGroupLabel
                                 visible: categoryRow.modelData.header === true
                                 anchors.left: parent.left
+                                anchors.right: parent.right
                                 anchors.bottom: parent.bottom
                                 anchors.leftMargin: 10
+                                anchors.rightMargin: 10
                                 anchors.bottomMargin: categoryRow.fluent ? 4 : 3
-                                text: categoryRow.fluent ? categoryRow.modelData.name.toUpperCase() : categoryRow.modelData.name
+                                elide: Text.ElideRight
+                                readonly property string headingText: categoryRow.modelData.isProfileGroup
+                                    ? "Profile “" + settingsDialog.editProfileName + "”"
+                                    : categoryRow.modelData.name
+                                text: categoryRow.fluent ? headingText.toUpperCase() : headingText
                                 font.bold: true
                                 Component.onCompleted: {
                                     if (!categoryRow.fluent)
@@ -4926,28 +5164,35 @@ ApplicationWindow {
                                 ButtonGroup.group: startupGroup
                                 text: "Start maximized"
                             }
-                            RowLayout {
+                            Flow {
+                                Layout.fillWidth: true
+                                spacing: 6
                                 RadioButton {
                                     id: fixedRadio
                                     ButtonGroup.group: startupGroup
                                     text: "Open with a size of"
                                 }
-                                SpinBox {
-                                    id: columnsBox
-                                    from: 20
-                                    to: 500
-                                    editable: true
-                                    enabled: fixedRadio.checked
+                                RowLayout {
+                                    spacing: 6
+                                    SpinBox {
+                                        id: columnsBox
+                                        Layout.preferredWidth: 104
+                                        from: 20
+                                        to: 500
+                                        editable: true
+                                        enabled: fixedRadio.checked
+                                    }
+                                    Label { text: "columns ×" }
+                                    SpinBox {
+                                        id: rowsBox
+                                        Layout.preferredWidth: 104
+                                        from: 5
+                                        to: 200
+                                        editable: true
+                                        enabled: fixedRadio.checked
+                                    }
+                                    Label { text: "rows" }
                                 }
-                                Label { text: "columns ×" }
-                                SpinBox {
-                                    id: rowsBox
-                                    from: 5
-                                    to: 200
-                                    editable: true
-                                    enabled: fixedRadio.checked
-                                }
-                                Label { text: "rows" }
                             }
                         }
                         Item { implicitWidth: 1 }
@@ -5188,6 +5433,7 @@ ApplicationWindow {
                                 model: ["Program:path (default)", "Title from the shell", "Program", "Folder",
                                         "Program: folder", "Number: title", "Folder path"]
                                 displayText: "Presets"
+                                popup.width: Math.max(width, 210)
                                 onActivated: index => tabTitleField.text = formats[index]
                             }
                         }
@@ -5350,7 +5596,10 @@ ApplicationWindow {
                             Layout.columnSpan: 2
                             Layout.fillWidth: true
                             Layout.preferredHeight: fontPreviewLoader.height + topPadding + bottomPadding
-                            padding: 1
+                            topPadding: 1
+                            bottomPadding: 1
+                            leftPadding: 1
+                            rightPadding: 1
 
                             function schedulePreview() {
                                 if (fontPreviewLoader.item)
@@ -5663,15 +5912,16 @@ ApplicationWindow {
                                     // Built-in themes can't be changed: double-click copies them.
                                     onDoubleTapped: card.modelData.builtin
                                                     ? settingsDialog.copyTheme(card.modelData.id)
-                                                    : themeEditor.edit(card.modelData.id)
+                                                    : settingsDialog.openThemeEditor(card.modelData.id)
                                 }
                             }
                         }
                     }
 
-                    RowLayout {
+                    Flow {
                         id: themeActions
                         Layout.fillWidth: true
+                        spacing: 6
                         readonly property var current: settingsDialog.themeById(settingsDialog.selectedTheme)
 
                         Button {
@@ -5689,7 +5939,7 @@ ApplicationWindow {
                             text: "Edit…"
                             icon.name: "document-edit"
                             enabled: themeActions.current !== null && !themeActions.current.builtin
-                            onClicked: themeEditor.edit(settingsDialog.selectedTheme)
+                            onClicked: settingsDialog.openThemeEditor(settingsDialog.selectedTheme)
                         }
                         Button {
                             text: "Import…"
@@ -5705,7 +5955,6 @@ ApplicationWindow {
                             enabled: themeActions.current !== null
                             onClicked: settingsDialog.exportSelectedTheme()
                         }
-                        Item { Layout.fillWidth: true }
                         Button {
                             text: "Delete"
                             icon.name: "edit-delete"
@@ -5721,11 +5970,15 @@ ApplicationWindow {
                                 id: opacitySlider
                                 Layout.fillWidth: true
                                 // Below 10% the terminal area becomes hard to find on the desktop.
+                                // Avoid stepSize: 1 so FluentWinUI3 doesn't render 182 dense tick bars.
                                 from: 10
                                 to: 100
-                                stepSize: 1
-                                snapMode: Slider.SnapAlways
-                                onMoved: window.previewBackgroundOpacity(value, settingsDialog.editProfileId)
+                                onMoved: {
+                                    const snapped = Math.round(value);
+                                    if (value !== snapped)
+                                        value = snapped;
+                                    window.previewBackgroundOpacity(snapped, settingsDialog.editProfileId);
+                                }
                             }
                             Label {
                                 Layout.minimumWidth: fontMetrics.advanceWidth("100 %")
@@ -5956,7 +6209,10 @@ ApplicationWindow {
                     Frame {
                         Layout.fillWidth: true
                         Layout.preferredHeight: 240
-                        padding: 1
+                        topPadding: 1
+                        bottomPadding: 1
+                        leftPadding: 1
+                        rightPadding: 1
 
                         ListView {
                             id: profileView
@@ -5971,6 +6227,11 @@ ApplicationWindow {
                                 required property var modelData
                                 width: ListView.view.width
                                 highlighted: modelData.id === settingsDialog.editProfileId
+                                // FluentWinUI3 uses a light tint + left accent bar instead of a
+                                // solid highlight fill, so keep normal text color there.
+                                readonly property color rowTextColor:
+                                    (profileRow.highlighted && !window.isFluentWinUI3)
+                                    ? profileRow.palette.highlightedText : plainLabel.color
                                 onClicked: settingsDialog.switchProfile(modelData.id)
                                 onDoubleClicked: {
                                     settingsDialog.switchProfile(modelData.id);
@@ -5984,19 +6245,19 @@ ApplicationWindow {
                                         spacing: 2
                                         Label {
                                             Layout.fillWidth: true
-                                            text: profileRow.modelData.name !== "" ? profileRow.modelData.name : "(no name)"
+                                            readonly property string displayName:
+                                                profileRow.highlighted ? settingsDialog.editProfileName : profileRow.modelData.name
+                                            text: displayName !== "" ? displayName : "(no name)"
                                             font.bold: true
                                             elide: Text.ElideRight
-                                            color: profileRow.highlighted ? profileRow.palette.highlightedText
-                                                                          : plainLabel.color
+                                            color: profileRow.rowTextColor
                                         }
                                         Label {
                                             Layout.fillWidth: true
                                             text: settingsDialog.profileSummary(profileRow.modelData)
                                             elide: Text.ElideRight
                                             opacity: 0.75
-                                            color: profileRow.highlighted ? profileRow.palette.highlightedText
-                                                                          : plainLabel.color
+                                            color: profileRow.rowTextColor
                                         }
                                     }
                                     Label {
@@ -6004,8 +6265,7 @@ ApplicationWindow {
                                         text: "default"
                                         font.italic: true
                                         opacity: 0.75
-                                        color: profileRow.highlighted ? profileRow.palette.highlightedText
-                                                                      : plainLabel.color
+                                        color: profileRow.rowTextColor
                                     }
                                 }
                             }
@@ -6046,6 +6306,7 @@ ApplicationWindow {
                             Layout.fillWidth: true
                             placeholderText: "Profile name"
                             onTextEdited: settingsDialog.renameProfile(text)
+                            onEditingFinished: settingsDialog.storeProfileControls()
                             Component.onCompleted: text = settingsDialog.editProfileName
                             Connections {
                                 target: settingsDialog
@@ -6068,12 +6329,14 @@ ApplicationWindow {
                 }
             }
         }
-    }
 
-    // Theme editor: a modal window over Settings. Edits go to the Settings dialog's working copy of
-    // the themes (OK there saves them). Colors use the list order of ThemeColors::to_list.
-    ApplicationWindow {
-        id: themeEditor
+        // Theme editor: loaded lazily on demand over Settings and destroyed on close. Edits go to
+        // the Settings dialog's working copy of the themes (OK there saves them).
+        Loader {
+            id: themeEditorLoader
+            active: false
+            sourceComponent: ApplicationWindow {
+                id: themeEditor
 
         property string themeId: ""
         property var colors: []
@@ -6154,6 +6417,7 @@ ApplicationWindow {
             isNewTheme = false;
             // Back to previewing the theme selected in Settings.
             window.previewThemeColors(settingsDialog.themeColors(settingsDialog.selectedTheme), settingsDialog.editProfileId);
+            Qt.callLater(() => { if (!themeEditor.visible) themeEditorLoader.active = false; });
         }
 
         Shortcut {
@@ -6248,6 +6512,7 @@ ApplicationWindow {
 
                     ColumnLayout {
                         width: colorScroll.availableWidth
+                               - (colorScroll.ScrollBar.vertical.visible ? colorScroll.ScrollBar.vertical.width + 4 : 0)
                         spacing: 6
 
                         Repeater {
@@ -6349,13 +6614,16 @@ ApplicationWindow {
                     }
                 }
             }
+        }
 
-            DialogButtonBox {
-                Layout.fillWidth: true
-                standardButtons: DialogButtonBox.Ok | DialogButtonBox.Cancel
-                onAccepted: themeEditor.accept()
-                onRejected: themeEditor.close()
+        footer: DialogButtonBox {
+            alignment: Qt.AlignRight
+            standardButtons: DialogButtonBox.Ok | DialogButtonBox.Cancel
+            onAccepted: themeEditor.accept()
+            onRejected: themeEditor.close()
+        }
             }
+        }
         }
     }
 }

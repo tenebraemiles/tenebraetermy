@@ -30,6 +30,9 @@ public:
 
     // The global shortcut that emits `toggled` (on KDE also listed in the Shortcuts settings).
     Q_INVOKABLE bool setShortcut(const QString &sequence);
+#ifdef Q_OS_WIN
+    void dispatchHotKey();
+#endif
 
 Q_SIGNALS:
     void toggled();
@@ -44,8 +47,8 @@ private:
     QPointer<QWindow> m_window;
     int m_heightPercent = 50;
 #ifdef Q_OS_WIN
-    class HotKeyFilter;
-    HotKeyFilter *m_hotKeyFilter = nullptr;
+    void ensureHotKeyWindow();
+    void *m_hotKeyHwnd = nullptr;
     bool m_hotKeyRegistered = false;
     unsigned int m_hotKeyFlags = 0;
     unsigned int m_hotKeyCode = 0;

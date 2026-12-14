@@ -921,8 +921,8 @@ impl SessionRust {
         let cell = self.frame.as_ref()?.cell();
         let pad = self.padding() * 2.0;
         let (w, h) = self.size_px;
-        let columns = ((w as f32 - pad) / cell.width).floor().max(2.0) as usize;
-        let lines = ((h as f32 - pad) / cell.height).floor().max(1.0) as usize;
+        let columns = ((w as f32 - pad) / cell.width).floor().clamp(2.0, 4096.0) as usize;
+        let lines = ((h as f32 - pad) / cell.height).floor().clamp(1.0, 4096.0) as usize;
         Some(TermSize { columns, lines })
     }
 
@@ -1201,6 +1201,27 @@ impl TerminalSession {
                         ));
                     }
                 }
+                if list.is_empty() && (!this.last_placed_images.is_empty() || history == 0) {
+                    // Check if any image marks still remain anywhere in scrollback; if not, stop
+                    // scanning the grid on every future wakeup until another image is displayed.
+                    let mut any_in_grid = false;
+                    'scan: for line in term.topmost_line().0..=term.bottommost_line().0 {
+                        let row = &grid[Line(line)];
+                        for col in 0..grid.columns() {
+                            if row[Column(col)]
+                                .hyperlink()
+                                .is_some_and(|l| images::ImageMark::parse(l.uri()).is_some())
+                            {
+                                any_in_grid = true;
+                                break 'scan;
+                            }
+                        }
+                    }
+                    if !any_in_grid {
+                        terminal.shell.images.store(false, Ordering::Relaxed);
+                        terminal.shell.image_rows.store(0, Ordering::Relaxed);
+                    }
+                }
                 Some(list)
             } else {
                 None
@@ -1289,6 +1310,42 @@ impl TerminalSession {
     fn clear_scrollback(mut self: Pin<&mut Self>) {
         if let Some(terminal) = &self.terminal {
             let mut term = terminal.term.lock();
+            // Collect image ids that are ONLY in scrollback (being discarded) so we can free them.
+            if terminal.shell.images.load(Ordering::Relaxed) {
+                let grid = term.grid();
+                let mut history_ids = rustc_hash::FxHashSet::default();
+                for line in term.topmost_line().0..0 {
+                    let row = &grid[Line(line)];
+                    for col in 0..grid.columns() {
+                        if let Some(mark) = row[Column(col)]
+                            .hyperlink()
+                            .and_then(|l| images::ImageMark::parse(l.uri()))
+                        {
+                            history_ids.insert(mark.id);
+                        }
+                    }
+                }
+                if !history_ids.is_empty() {
+                    let mut screen_ids = rustc_hash::FxHashSet::default();
+                    for line in 0..grid.screen_lines() as i32 {
+                        let row = &grid[Line(line)];
+                        for col in 0..grid.columns() {
+                            if let Some(mark) = row[Column(col)]
+                                .hyperlink()
+                                .and_then(|l| images::ImageMark::parse(l.uri()))
+                            {
+                                screen_ids.insert(mark.id);
+                            }
+                        }
+                    }
+                    for id in history_ids {
+                        if !screen_ids.contains(&id) {
+                            qobject::remove_image(id);
+                        }
+                    }
+                    terminal.shell.images_changed.store(true, Ordering::Relaxed);
+                }
+            }
             term.selection = None;
             term.grid_mut().clear_history();
         }
@@ -1383,9 +1440,10 @@ impl TerminalSession {
     }
 
     fn has_prompt_marks(&self) -> bool {
-        self.terminal
-            .as_ref()
-            .is_some_and(|t| shell_integration::has_prompt_marks(&*t.term.lock()))
+        self.terminal.as_ref().is_some_and(|t| {
+            t.shell.has_prompts.load(Ordering::Relaxed)
+                && shell_integration::has_prompt_marks(&*t.term.lock())
+        })
     }
 
     fn paste_text_checked(self: Pin<&mut Self>, text: &QString) {
@@ -1667,11 +1725,17 @@ impl TerminalSession {
     }
 
     fn running_program(&self) -> QString {
+        if self.exited {
+            return QString::default();
+        }
         let name = self.terminal.as_ref().and_then(|t| t.foreground_program());
         QString::from(&name.unwrap_or_default())
     }
 
     fn process_name(&self) -> QString {
+        if self.exited {
+            return QString::default();
+        }
         let name = match &self.terminal {
             Some(terminal) => terminal.foreground_process_name(),
             // Not started yet (a tab that hasn't been shown): what it is going to run.
@@ -1849,16 +1913,7 @@ impl TerminalSession {
     }
 
     fn available_shells(&self) -> QString {
-        static SHELLS: Mutex<Option<String>> = Mutex::new(None);
-        if let Some(cached) = SHELLS.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
-            return QString::from(cached.as_str());
-        }
-        let (detected, cacheable) = crate::shells::detect();
-        let json = serde_json::to_string(&detected).unwrap_or_else(|_| "[]".to_owned());
-        if cacheable {
-            *SHELLS.lock().unwrap_or_else(|e| e.into_inner()) = Some(json.clone());
-        }
-        QString::from(json.as_str())
+        QString::from(crate::shells::cached_json().as_str())
     }
 
     fn save_profiles(&self, profiles: &QString) -> QString {
@@ -2192,11 +2247,16 @@ impl TerminalSession {
         }
 
         if button == qt::LEFT_BUTTON {
-            // Selected text goes to the primary selection, and to the clipboard with
-            // "copy on select".
-            if let Some(text) = self.selection_text() {
+            // Selected text goes to the primary selection (Unix/X11/Wayland), and to the clipboard
+            // with "copy on select". On Windows there is no primary selection, so skip extracting
+            // selection text when copy_on_select is off.
+            if (cfg!(not(windows)) || self.copy_on_select)
+                && let Some(text) = self.selection_text()
+            {
                 let text = QString::from(&text);
-                qobject::set_clipboard_text(&text, true);
+                if cfg!(not(windows)) {
+                    qobject::set_clipboard_text(&text, true);
+                }
                 if self.copy_on_select {
                     qobject::set_clipboard_text(&text, false);
                 }

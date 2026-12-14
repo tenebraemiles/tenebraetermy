@@ -43,8 +43,19 @@ public:
     QImage get(uint32_t id)
     {
         QMutexLocker lock(&m_mutex);
+        const auto it = m_images.find(id);
+        if (it == m_images.end())
+            return QImage{};
+        // LRU: touch accessed images so scrolled-away images in another tab don't evict visible ones.
+        m_order.splice(m_order.end(), m_order, it->order);
+        return it->image;
+    }
+
+    QSize size(uint32_t id)
+    {
+        QMutexLocker lock(&m_mutex);
         const auto it = m_images.constFind(id);
-        return it == m_images.cend() ? QImage{} : it->image;
+        return it == m_images.cend() ? QSize{} : it->image.size();
     }
 
     bool contains(uint32_t id)
@@ -125,6 +136,8 @@ inline uint64_t storeImage(uint32_t id, uint32_t format, uint32_t width, uint32_
         framed.append(char(expected));
         framed.append(reinterpret_cast<const char *>(payload), payloadSize);
         decompressed = qUncompress(framed);
+        framed.clear();
+        framed.squeeze();
         if (decompressed.isEmpty() || decompressed.size() > MaxBytes)
             return 0;
         payload = reinterpret_cast<const uint8_t *>(decompressed.constData());
@@ -143,6 +156,8 @@ inline uint64_t storeImage(uint32_t id, uint32_t format, uint32_t width, uint32_
         const QByteArray view = QByteArray::fromRawData(reinterpret_cast<const char *>(payload), payloadSize);
         image = QImage::fromData(view);
     }
+    decompressed.clear();
+    decompressed.squeeze();
 
     if (image.isNull() || uint32_t(image.width()) > MaxSide || uint32_t(image.height()) > MaxSide
         || uint64_t(image.width()) * uint64_t(image.height()) > MaxPixels || image.sizeInBytes() > MaxBytes)
@@ -155,8 +170,8 @@ inline uint64_t storeImage(uint32_t id, uint32_t format, uint32_t width, uint32_
 // The size of a stored image as (width << 32 | height), or 0 if it's gone.
 inline uint64_t imageSize(uint32_t id)
 {
-    const QImage image = TerminalImages::instance().get(id);
-    return image.isNull() ? 0 : (uint64_t(image.width()) << 32) | uint32_t(image.height());
+    const QSize sz = TerminalImages::instance().size(id);
+    return sz.isEmpty() ? 0 : (uint64_t(sz.width()) << 32) | uint32_t(sz.height());
 }
 
 inline void removeImage(uint32_t id)
@@ -168,7 +183,8 @@ class TerminalImageProvider : public QQuickImageProvider
 {
 public:
     TerminalImageProvider()
-        : QQuickImageProvider(QQuickImageProvider::Image)
+        : QQuickImageProvider(QQuickImageProvider::Image,
+                              QQmlImageProviderBase::ForceAsynchronousImageLoading)
     {
     }
 

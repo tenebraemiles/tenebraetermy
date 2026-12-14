@@ -19,6 +19,8 @@ const PREFERRED_FAMILIES: &[&str] = &[
     "JetBrainsMono Nerd Font",
     "Fira Code",
     "Cascadia Code",
+    "Cascadia Mono",
+    "Consolas",
     "Hack",
     "Source Code Pro",
     "DejaVu Sans Mono",
@@ -152,9 +154,30 @@ pub(crate) struct CellMetrics {
     pub strikeout_offset: f32,
 }
 
+/// Global font system + swash rasterizer cache shared by every terminal tab.
+/// Sharing `SwashCache` avoids duplicating swash `ScaleContext` scratch buffers per pane/tab,
+/// with zero extra locking since rasterization already holds this mutex.
+pub(crate) struct FontEngine {
+    pub(crate) system: FontSystem,
+    pub(crate) swash: SwashCache,
+}
+
+impl std::ops::Deref for FontEngine {
+    type Target = FontSystem;
+    fn deref(&self) -> &Self::Target {
+        &self.system
+    }
+}
+
+impl std::ops::DerefMut for FontEngine {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.system
+    }
+}
+
 /// The system font database, shared by every terminal tab (loading it is expensive).
 struct SharedFonts {
-    system: Mutex<FontSystem>,
+    engine: Mutex<FontEngine>,
     family: String,
     emoji_family: Option<String>,
 }
@@ -168,13 +191,16 @@ static SHARED: LazyLock<SharedFonts> = LazyLock::new(|| {
         .map(|n| (*n).to_owned());
     log::info!("using font family: {family} (emoji: {emoji_family:?})");
     SharedFonts {
-        system: Mutex::new(system),
+        engine: Mutex::new(FontEngine {
+            system,
+            swash: SwashCache::new(),
+        }),
         family,
         emoji_family,
     }
 });
 
-pub(crate) type FontSystemGuard = MutexGuard<'static, FontSystem>;
+pub(crate) type FontSystemGuard = MutexGuard<'static, FontEngine>;
 
 /// Font metrics from the GUI toolkit for a font at a pixel size.
 #[derive(Clone, Copy, Debug)]
@@ -200,7 +226,7 @@ pub(crate) fn preload() {
 }
 
 pub(crate) fn lock_system() -> FontSystemGuard {
-    SHARED.system.lock().unwrap_or_else(|e| e.into_inner())
+    SHARED.engine.lock().unwrap_or_else(|e| e.into_inner())
 }
 
 /// The family used when none is configured (or the configured one isn't installed).
@@ -210,28 +236,11 @@ pub(crate) fn default_family() -> String {
 
 /// Cached list of installed monospaced font families that can display Latin text.
 ///
-/// Inspected directly via `fontdb::Source` + `skrifa::FontRef` without calling
+/// Inspected via `fontdb::Database::with_face_data` + `skrifa::FontRef` without calling
 /// `FontSystem::get_font`, so unused fonts are never permanently pinned in `FontSystem::font_cache`
-/// and the global font mutex is never held during disk I/O.
+/// and large font collections (e.g. 30+ MB CJK `.ttc` files on Windows) are inspected via
+/// `fontdb`'s memory mapping instead of copying entire files into heap RAM.
 static MONOSPACE_FAMILIES: LazyLock<Vec<String>> = LazyLock::new(|| {
-    use cosmic_text::fontdb::Source;
-
-    let candidates: Vec<(Source, u32, String)> = {
-        let system = lock_system();
-        let mut seen: HashSet<String> = HashSet::default();
-        let mut list = Vec::new();
-        for face in system.db().faces().filter(|f| f.monospaced) {
-            let Some((name, _)) = face.families.first() else {
-                continue;
-            };
-            let key = name.to_lowercase();
-            if seen.insert(key) {
-                list.push((face.source.clone(), face.index, name.clone()));
-            }
-        }
-        list
-    };
-
     let has_letters = |data: &[u8], index: u32| -> bool {
         FontRef::from_index(data, index).ok().is_some_and(|font| {
             let cm = font.charmap();
@@ -240,17 +249,25 @@ static MONOSPACE_FAMILIES: LazyLock<Vec<String>> = LazyLock::new(|| {
         })
     };
 
+    let system = lock_system();
+    let db = system.db();
+    let mut seen: HashSet<String> = HashSet::default();
+    let mut candidates = Vec::new();
+    for face in db.faces().filter(|f| f.monospaced) {
+        let Some((name, _)) = face.families.first() else {
+            continue;
+        };
+        let key = name.to_lowercase();
+        if seen.insert(key) {
+            candidates.push((face.id, name.clone()));
+        }
+    }
+
     // Skip symbol/emoji fonts flagged as monospaced (e.g. Noto Color Emoji): they have no letters.
     let mut families: Vec<String> = candidates
         .into_iter()
-        .filter(|(source, index, _)| match source {
-            Source::Binary(data) => has_letters((**data).as_ref(), *index),
-            Source::File(path) => std::fs::read(path)
-                .ok()
-                .is_some_and(|bytes| has_letters(&bytes, *index)),
-            Source::SharedFile(_, data) => has_letters((**data).as_ref(), *index),
-        })
-        .map(|(_, _, name)| name)
+        .filter(|(id, _)| db.with_face_data(*id, has_letters).unwrap_or(false))
+        .map(|(_, name)| name)
         .collect();
     families.sort_by_key(|f| f.to_lowercase());
     families.dedup();
@@ -263,7 +280,6 @@ pub(crate) fn monospace_families() -> Vec<String> {
 }
 
 pub(crate) struct Fonts {
-    swash: SwashCache,
     /// Scratch shaping buffer reused across cache misses (avoids per-miss allocations and the
     /// wasted empty-string shaping pass of `Buffer::new`).
     scratch_buffer: Buffer,
@@ -292,7 +308,6 @@ impl Fonts {
         let mut scratch_buffer = Buffer::new_empty(Metrics::new(size.clamp(4.0, 200.0), 16.0));
         scratch_buffer.set_wrap(Wrap::None);
         let mut fonts = Self {
-            swash: SwashCache::new(),
             scratch_buffer,
             scratch_key: String::new(),
             family: String::new(),
@@ -628,8 +643,9 @@ impl Fonts {
         system_guard: &mut Option<FontSystemGuard>,
         max_color_px: u32,
     ) -> Option<RasterGlyph> {
-        let system = system_guard.get_or_insert_with(lock_system);
-        let image = self.swash.get_image_uncached(system, key)?;
+        let engine = system_guard.get_or_insert_with(lock_system);
+        let FontEngine { system, swash } = &mut **engine;
+        let image = swash.get_image_uncached(system, key)?;
         let width = image.placement.width;
         let height = image.placement.height;
         if width == 0 || height == 0 {
@@ -738,6 +754,7 @@ fn downscale_rgba(src: &[u8], src_w: u32, src_h: u32, dst_w: u32, dst_h: u32) ->
 }
 
 const EMOJI_FAMILIES: &[&str] = &[
+    "Segoe UI Emoji",
     "Noto Color Emoji",
     "Twemoji",
     "JoyPixels",

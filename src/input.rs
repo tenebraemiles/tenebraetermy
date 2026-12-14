@@ -296,7 +296,7 @@ pub(crate) fn shell_quote(word: &str) -> String {
     let plain = |c: char| c.is_alphanumeric() || "_-./\\:+=~".contains(c);
     if !word.is_empty() && word.chars().all(plain) {
         word.to_owned()
-    } else if !word.contains(['$', '`', '"']) {
+    } else if !word.contains(['$', '`', '"', '%']) && !word.ends_with('\\') {
         format!("\"{word}\"")
     } else {
         format!("'{}'", word.replace('\'', "''"))

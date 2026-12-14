@@ -7,6 +7,27 @@
 
 use serde::Serialize;
 
+/// Pre-warm shell detection (especially `wsl.exe --list --quiet` on Windows) on a background
+/// thread at startup so the GUI thread never blocks waiting for WSL service cold start.
+pub(crate) fn cached_json() -> String {
+    use std::sync::Mutex;
+    static SHELLS: Mutex<Option<String>> = Mutex::new(None);
+    if let Some(cached) = SHELLS.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
+        return cached.clone();
+    }
+    let (detected, cacheable) = detect();
+    let json = serde_json::to_string(&detected).unwrap_or_else(|_| "[]".to_owned());
+    if cacheable {
+        *SHELLS.lock().unwrap_or_else(|e| e.into_inner()) = Some(json.clone());
+    }
+    json
+}
+
+#[cfg(windows)]
+pub(crate) fn preload() {
+    let _ = cached_json();
+}
+
 /// A shell: its name in the interface and the command line that starts it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub(crate) struct Shell {
@@ -156,7 +177,8 @@ fn wsl_distributions() -> (Vec<String>, bool) {
                     log::warn!("wsl --list took too long; killing hung wsl.exe");
                     let _ = child.kill();
                     let _ = child.wait();
-                    let _ = reader.join();
+                    // Do not join `reader`: if a grandchild inherited stdout, joining would hang.
+                    drop(reader);
                     return (Vec::new(), false);
                 }
                 std::thread::sleep(Duration::from_millis(25));

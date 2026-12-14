@@ -28,7 +28,9 @@ private Q_SLOTS:
     void onActivationToken(uint id, const QString &token);
     void onClosed(uint id, uint reason);
 
+#ifndef Q_OS_WIN
 private:
     QHash<uint, QString> m_keys;
     QQueue<uint> m_keyOrder;
+#endif
 };

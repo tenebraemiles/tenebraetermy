@@ -27,7 +27,7 @@ __tenebraetermy_precmd() {
             *) printf -v hex '%%%02X' "'$c"; url+=$hex ;;
         esac
     done
-    print -n "\e]7;file://${HOST}${url}\a"
+    print -n "\e]7;file://${TENEBRAETERMY_OSC7_HOST:-${HOST}}${url}\a"
     # The prompt marks (again, if a prompt theme rewrote PS1).
     if [[ $PS1 != *'133;A'* ]]; then
         PS1=$'%{\e]133;A\a%\}'"$PS1"$'%{\e]133;B\a%\}'

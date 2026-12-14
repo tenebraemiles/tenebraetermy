@@ -19,8 +19,14 @@ shell=$(getent passwd "$user" 2>/dev/null | cut -d: -f7)
 [ -n "$shell" ] || shell=$(awk -F: -v u="$user" '$1 == u { print $7; exit }' /etc/passwd 2>/dev/null)
 [ -x "$shell" ] || shell=/bin/sh
 export TERM_PROGRAM=tenebraetermy
+export TENEBRAETERMY_OSC7_HOST=localhost
 case "${shell##*/}" in
     bash) exec "$shell" --rcfile "$dir/bashrc" -i ;;
+    zsh)
+        export TENEBRAETERMY_ZDOTDIR="${ZDOTDIR:-$HOME}"
+        export ZDOTDIR="$dir/zsh"
+        exec "$shell" -l
+        ;;
     fish) exec "$shell" --login --init-command "source '$dir/tenebraetermy.fish'" ;;
     *) exec "$shell" -l ;;
 esac
@@ -29,14 +35,38 @@ esac
 /// bash's start-up file: what a login shell reads (as WSL starts bash), then the integration.
 const BASHRC: &str = r#"# Started by Tenebraetermy for a WSL tab (see start.sh).
 [ -f /etc/profile ] && . /etc/profile
+__tenebraetermy_login=0
 for __tenebraetermy_file in ~/.bash_profile ~/.bash_login ~/.profile; do
-    [ -f "$__tenebraetermy_file" ] && { . "$__tenebraetermy_file"; break; }
+    if [ -f "$__tenebraetermy_file" ]; then
+        . "$__tenebraetermy_file"
+        __tenebraetermy_login=1
+        break
+    fi
 done
-unset __tenebraetermy_file
+if [ "$__tenebraetermy_login" = 0 ]; then
+    [ -f /etc/bash.bashrc ] && . /etc/bash.bashrc
+    [ -f ~/.bashrc ] && . ~/.bashrc
+fi
+unset __tenebraetermy_file __tenebraetermy_login
 . "${BASH_SOURCE[0]%/*}/tenebraetermy.bash"
 "#;
 
-const FILES: [(&str, &str); 4] = [
+/// zsh wrapper files under `zsh/` (ZDOTDIR): restore user ZDOTDIR and source user startup + integration.
+const ZSH_ZPROFILE: &str = r#"[ -f "$TENEBRAETERMY_ZDOTDIR/.zprofile" ] && source "$TENEBRAETERMY_ZDOTDIR/.zprofile"
+"#;
+
+const ZSH_ZSHRC: &str = r#"__tenebraetermy_dir="${ZDOTDIR%/*}"
+ZDOTDIR="$TENEBRAETERMY_ZDOTDIR"
+unset TENEBRAETERMY_ZDOTDIR
+[ -f "$ZDOTDIR/.zshrc" ] && source "$ZDOTDIR/.zshrc"
+[ -f "$__tenebraetermy_dir/tenebraetermy.zsh" ] && source "$__tenebraetermy_dir/tenebraetermy.zsh"
+unset __tenebraetermy_dir
+"#;
+
+const ZSH_ZLOGIN: &str = r#"[ -f "${TENEBRAETERMY_ZDOTDIR:-$ZDOTDIR}/.zlogin" ] && source "${TENEBRAETERMY_ZDOTDIR:-$ZDOTDIR}/.zlogin"
+"#;
+
+const FILES: [(&str, &str); 8] = [
     ("start.sh", START),
     ("bashrc", BASHRC),
     (
@@ -47,6 +77,13 @@ const FILES: [(&str, &str); 4] = [
         "tenebraetermy.fish",
         include_str!("../shell-integration/tenebraetermy.fish"),
     ),
+    (
+        "tenebraetermy.zsh",
+        include_str!("../shell-integration/tenebraetermy.zsh"),
+    ),
+    ("zsh/.zprofile", ZSH_ZPROFILE),
+    ("zsh/.zshrc", ZSH_ZSHRC),
+    ("zsh/.zlogin", ZSH_ZLOGIN),
 ];
 
 /// The command line for a WSL tab with the shell integration, starting in `directory` if that's a
@@ -57,16 +94,10 @@ pub(crate) fn with_integration(command: &str, directory: Option<&Path>) -> Optio
     let folder = directory
         .and_then(Path::to_str)
         .filter(|d| d.starts_with('/') && !d.contains(['"', '\r', '\n']));
-    let start =
-        scripts_dir().and_then(|dir| write_scripts(&dir).ok().map(|()| dir.join("start.sh")));
-    let Some(start) = start
-        .as_deref()
-        .and_then(Path::to_str)
-        .filter(|s| !s.contains(['\'', '"', '\r', '\n']))
-    else {
-        log::warn!("WSL shell integration: couldn't write its scripts");
-        return None;
-    };
+    let start = ensure_scripts()?;
+    let start = start
+        .to_str()
+        .filter(|s| !s.contains(['"', '\r', '\n']))?;
     Some(build(&words, folder, start))
 }
 
@@ -165,7 +196,7 @@ fn shell_words(command: &str) -> Option<Vec<String>> {
     Some(words)
 }
 
-/// `wsl … --cd <folder> -e sh -c "exec sh \"$(wslpath '<start.sh>')\""`
+/// `wsl … --cd <folder> -e sh -c "..."` with fallback to a login shell if automount is disabled.
 fn build(words: &[String], folder: Option<&str>, start: &str) -> String {
     let mut out: Vec<String> = Vec::new();
     let mut i = 0;
@@ -181,10 +212,13 @@ fn build(words: &[String], folder: Option<&str>, start: &str) -> String {
         out.insert(1, quote_win_arg(folder));
         out.insert(1, "--cd".to_owned());
     }
-    format!(
-        r#"{} -e sh -c "exec sh \"$(wslpath '{start}')\"""#,
-        out.join(" ")
-    )
+    // Escape any single quote in the Windows path (e.g. C:\Users\O'Brien\...) for POSIX sh.
+    let escaped = start.replace('\'', "'\\''");
+    // If automount is disabled in /etc/wsl.conf and wslpath fails, fall back cleanly to a login shell.
+    let script = format!(
+        "s=$(wslpath '{escaped}' 2>/dev/null); [ -r \"$s\" ] && exec sh \"$s\"; exec \"${{SHELL:-/bin/sh}}\" -l"
+    );
+    format!("{} -e sh -c {}", out.join(" "), quote_win_arg(&script))
 }
 
 fn scripts_dir() -> Option<PathBuf> {
@@ -195,20 +229,35 @@ fn scripts_dir() -> Option<PathBuf> {
     )
 }
 
+/// Write the scripts once per process so opening additional WSL tabs doesn't re-read disk files.
+fn ensure_scripts() -> Option<&'static Path> {
+    use std::sync::OnceLock;
+    static START_PATH: OnceLock<Option<PathBuf>> = OnceLock::new();
+    START_PATH
+        .get_or_init(|| {
+            let dir = scripts_dir()?;
+            match write_scripts(&dir) {
+                Ok(()) => Some(dir.join("start.sh")),
+                Err(e) => {
+                    log::warn!("WSL shell integration: couldn't write scripts: {e}");
+                    None
+                }
+            }
+        })
+        .as_deref()
+}
+
 /// Write the scripts atomically (Unix line endings), leaving files that are already up to date alone.
 fn write_scripts(dir: &Path) -> std::io::Result<()> {
     std::fs::create_dir_all(dir)?;
-    let pid = std::process::id();
     for (name, text) in FILES {
         let text = text.replace("\r\n", "\n");
         let path = dir.join(name);
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
         if std::fs::read_to_string(&path).ok().as_deref() != Some(text.as_str()) {
-            let tmp = dir.join(format!(".{name}.{pid}.tmp"));
-            std::fs::write(&tmp, text)?;
-            if let Err(err) = std::fs::rename(&tmp, &path) {
-                let _ = std::fs::remove_file(&tmp);
-                return Err(err);
-            }
+            crate::themes::write_atomic(&path, text.as_bytes())?;
         }
     }
     Ok(())
@@ -234,10 +283,14 @@ mod tests {
     fn builds_the_command_line() {
         let start = r"C:\Users\me\AppData\Local\tenebraetermy\wsl\start.sh";
         let words = shell_words("wsl.exe -d archlinux --cd ~").unwrap();
-        assert_eq!(
-            build(&words, None, start),
-            r#"wsl.exe -d archlinux --cd ~ -e sh -c "exec sh \"$(wslpath 'C:\Users\me\AppData\Local\tenebraetermy\wsl\start.sh')\"""#
+        assert!(
+            build(&words, None, start).starts_with(r#"wsl.exe -d archlinux --cd ~ -e sh -c ""#)
+                && build(&words, None, start).contains("wslpath 'C:\\Users\\me\\AppData\\Local\\tenebraetermy\\wsl\\start.sh'")
+                && build(&words, None, start).contains(r#"exec \"${SHELL:-/bin/sh}\" -l"#)
         );
+        // Single quotes in Windows user paths (e.g. O'Brien) are escaped for POSIX sh.
+        let apostrophe = r"C:\Users\O'Brien\AppData\Local\tenebraetermy\wsl\start.sh";
+        assert!(build(&words, None, apostrophe).contains(r"O'\''Brien"));
         // A new tab from a WSL tab starts in its folder.
         assert!(
             build(&words, Some("/home/me/My Files"), start)

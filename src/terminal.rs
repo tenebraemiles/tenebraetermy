@@ -201,9 +201,10 @@ impl Terminal {
     }
 
     fn window_size(size: TermSize, cell: (u16, u16)) -> WindowSize {
+        // Clamp well below i16::MAX (32767) so Windows ConPTY's COORD (i16) never overflows.
         WindowSize {
-            num_lines: size.lines as u16,
-            num_cols: size.columns as u16,
+            num_lines: size.lines.min(4096) as u16,
+            num_cols: size.columns.min(4096) as u16,
             cell_width: cell.0,
             cell_height: cell.1,
         }
@@ -304,15 +305,16 @@ impl Terminal {
             return None;
         }
         // The folder the shell reported (OSC 7) if it did, as it's the shell's own idea of it
-        // (symbolic links kept); otherwise the shell process's folder.
-        // (On Windows also a WSL tab's Linux folder, which isn't a folder Windows has.)
+        // (symbolic links kept); otherwise on Linux the shell process's folder.
+        // Avoid synchronous `dir.is_dir()` here: this runs every second on the GUI thread for tab
+        // titles and would stall on slow SMB shares or \\wsl.localhost paths (`Terminal::new`
+        // validates `is_dir()` once when actually spawning a new tab).
         let reported = self
             .shell
             .directory
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .clone()
-            .filter(|dir| dir.is_dir() || is_linux_folder(dir));
+            .clone();
         #[cfg(target_os = "linux")]
         let reported =
             reported.or_else(|| std::fs::read_link(format!("/proc/{}/cwd", self.shell_pid)).ok());
@@ -325,11 +327,6 @@ impl Terminal {
             notifier.0.send(Msg::Shutdown).ok();
         }
     }
-}
-
-/// A Linux path reported by a WSL tab's shell (`/home/me`), on Windows.
-fn is_linux_folder(dir: &std::path::Path) -> bool {
-    cfg!(windows) && dir.to_str().is_some_and(|d| d.starts_with('/'))
 }
 
 /// A process's command name (Linux: /proc/<pgid>/comm, falling back to scanning /proc/*/stat
@@ -500,11 +497,20 @@ pub(crate) fn default_shell() -> String {
                 })
             };
             if in_path("pwsh.exe") {
-                "pwsh.exe"
+                "pwsh.exe".to_owned()
+            } else if let Some(path) = std::env::var_os("ProgramFiles")
+                .map(|d| PathBuf::from(d).join(r"PowerShell\7\pwsh.exe"))
+                .filter(|p| p.is_file())
+            {
+                let s = path.to_string_lossy();
+                if s.contains(' ') {
+                    format!("\"{s}\"")
+                } else {
+                    s.into_owned()
+                }
             } else {
-                "powershell.exe"
+                "powershell.exe".to_owned()
             }
-            .to_owned()
         })
         .clone()
 }

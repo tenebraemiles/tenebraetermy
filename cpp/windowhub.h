@@ -11,6 +11,8 @@
 
 #include "tenebraetermy/src/session.cxxqt.h"
 
+class QQmlComponent;
+
 class WindowHub : public QObject
 {
     Q_OBJECT
@@ -50,4 +52,5 @@ private:
     QList<QPointer<QObject>> m_windows;
     QList<QPointer<QObject>> m_parked;
     TerminalSession *m_helper = nullptr;
+    QQmlComponent *m_windowComponent = nullptr;
 };

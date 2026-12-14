@@ -21,7 +21,7 @@ __tenebraetermy_report_folder() {
             *) printf -v c '%%%02X' "'$c"; out+=$c ;;
         esac
     done
-    printf '\e]7;file://%s%s\a' "${HOSTNAME:-}" "$out"
+    printf '\e]7;file://%s%s\a' "${TENEBRAETERMY_OSC7_HOST:-${HOSTNAME:-}}" "$out"
 }
 
 # First in PROMPT_COMMAND: the finished command's status.

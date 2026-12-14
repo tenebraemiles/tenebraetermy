@@ -16,9 +16,24 @@ public:
     static SharedTray *instance()
     {
         static QPointer<SharedTray> tray;
-        if (!tray)
+        if (!tray) {
             tray = new SharedTray(QApplication::instance());
+            // Remove the tray icon before QApplication tears down QWindowsIntegration, preventing
+            // shutdown crashes or ghost icons in the Windows 11 taskbar.
+            connect(QApplication::instance(), &QCoreApplication::aboutToQuit, tray, &SharedTray::teardown);
+        }
         return tray;
+    }
+
+    void teardown()
+    {
+        if (m_hideTray)
+            m_hideTray->stop();
+        if (m_tray) {
+            m_tray->hide();
+            delete m_tray;
+            m_tray = nullptr;
+        }
     }
 
     void show(DesktopNotifications *owner, const QString &key, const QString &title, const QString &body)
@@ -126,6 +141,11 @@ void DesktopNotifications::notify(const QString &key, const QString &title, cons
 }
 #endif
 
+#ifdef Q_OS_WIN
+void DesktopNotifications::onActivationToken(uint, const QString &) {}
+void DesktopNotifications::onActionInvoked(uint, const QString &) {}
+void DesktopNotifications::onClosed(uint, uint) {}
+#else
 void DesktopNotifications::onActivationToken(uint id, const QString &token)
 {
     // Sent just before ActionInvoked: on Wayland, the window may only come to the front with this
@@ -151,3 +171,4 @@ void DesktopNotifications::onClosed(uint id, uint)
     if (m_keys.remove(id))
         m_keyOrder.removeOne(id);
 }
+#endif

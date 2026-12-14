@@ -73,10 +73,10 @@ pub(crate) fn snapshot() -> Vec<Process> {
     processes
 }
 
-/// Helpers that run next to console programs and aren't what the user started (`wslhost.exe`: next to
-/// `wsl.exe`, whose Linux programs Windows can't see).
+/// Helpers that run next to console programs and aren't what the user started (`wslhost.exe` and
+/// `wslrelay.exe`: next to `wsl.exe`, whose Linux programs Windows can't see).
 fn is_console_helper(exe: &str) -> bool {
-    ["conhost.exe", "OpenConsole.exe", "wslhost.exe"]
+    ["conhost.exe", "OpenConsole.exe", "wslhost.exe", "wslrelay.exe"]
         .iter()
         .any(|helper| exe.eq_ignore_ascii_case(helper))
 }
@@ -139,6 +139,13 @@ mod tests {
         assert_eq!(name(&list, 14).as_deref(), Some("vim"));
         // At the prompt: only the console helper.
         assert_eq!(foreground(&list[..2], 10), 10);
+        // WSL 2 spawns wslrelay.exe as a helper alongside wsl.exe.
+        let wsl_list = [
+            process(20, 1, "wsl.exe"),
+            process(21, 20, "wslhost.exe"),
+            process(22, 20, "wslrelay.exe"),
+        ];
+        assert_eq!(foreground(&wsl_list, 20), 20);
     }
 
     #[test]
