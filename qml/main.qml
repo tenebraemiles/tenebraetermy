@@ -1159,8 +1159,14 @@ ApplicationWindow {
                     saveSession();
                 finishClosing();
             }
-            else
+            else {
+                const prevCurrent = tabBar.currentIndex;
+                const nextIndex = Math.min(i === prevCurrent ? i : (i < prevCurrent ? prevCurrent - 1 : prevCurrent),
+                                           tabs.count - 2);
                 tabs.remove(i);
+                tabBar.currentIndex = Math.max(0, nextIndex);
+                tabBar.syncChecked();
+            }
             return;
         }
     }
@@ -1472,7 +1478,12 @@ ApplicationWindow {
         // The window size, not its maximized state: a moved tab gets a window of its own.
         const size = visibility === Window.Windowed ? { w: width, h: height }
                                                     : { w: settings.windowWidth, h: settings.windowHeight };
+        const prevCurrent = tabBar.currentIndex;
+        const nextIndex = Math.min(index === prevCurrent ? index : (index < prevCurrent ? prevCurrent - 1 : prevCurrent),
+                                   tabs.count - 2);
         tabs.remove(index);
+        tabBar.currentIndex = Math.max(0, nextIndex);
+        tabBar.syncChecked();
         if (!WindowHub.openWindow({ startTabs: [tab], startCurrent: 0, startWidth: size.w, startHeight: size.h }))
             discardTreeSessions(tab.tree);
     }
@@ -1771,9 +1782,16 @@ ApplicationWindow {
                         else if (currentIndex >= 0)
                             strip.positionViewAtIndex(currentIndex, ListView.Contain);
                     }
-                    onCurrentIndexChanged: Qt.callLater(showCurrentTab)
+                    // Qt's TabBar + Repeater can leave the promoted tab unchecked after the active
+                    // tab is removed; keep `checked` synchronized with `currentIndex`.
+                    function syncChecked() {
+                        const item = itemAt(currentIndex);
+                        if (item && !item.checked)
+                            item.checked = true;
+                    }
+                    onCurrentIndexChanged: Qt.callLater(() => { showCurrentTab(); syncChecked(); })
                     onWidthChanged: Qt.callLater(showCurrentTab)
-                    onCountChanged: Qt.callLater(showCurrentTab)
+                    onCountChanged: Qt.callLater(() => { showCurrentTab(); syncChecked(); })
                     onOverflowingChanged: Qt.callLater(showCurrentTab)
 
                     // Scroll by about one tab.
@@ -1807,6 +1825,7 @@ ApplicationWindow {
                             required property bool bell
                             required property bool zoomed
                             required property bool attention
+                            readonly property bool activeTab: tab.index === tabBar.currentIndex
 
                             // Tabs keep one size; titles that don't fit get a shorter folder path.
                             width: window.tabWidth
@@ -1818,9 +1837,8 @@ ApplicationWindow {
                             opacity: tabDrag.detaching ? 0.5 : 1
 
                             // Tabs are drawn as floating pills, as in current browsers, the same with every
-                            // style (KDE, Fusion, Fluent on Windows): the current tab raised and lighter,
-                            // a soft pill on hover, short separators between the others. Kept inside the
-                            // tab bar.
+                            // style (KDE, Fusion, Fluent on Windows): the active tab raised and brighter,
+                            // inactive tabs in a muted pill so every tab shape stays clearly visible.
                             Item {
                                 id: tabShape
                                 anchors.fill: parent
@@ -1840,21 +1858,13 @@ ApplicationWindow {
                                     width: parent.width - 4
                                     height: tabShape.shownHeight - 6
                                     radius: 7
-                                    color: tab.checked ? tabShape.shade(0.13)
-                                         : tab.hovered ? tabShape.shade(0.065) : "transparent"
-                                    border.width: tab.checked ? 1 : 0
-                                    border.color: tabShape.shade(0.2)
+                                    color: tab.activeTab ? tabShape.shade(0.15)
+                                         : tab.hovered ? tabShape.shade(0.085) : tabShape.shade(0.045)
+                                    border.width: 1
+                                    border.color: tab.activeTab ? tabShape.shade(0.24)
+                                                : tab.hovered ? tabShape.shade(0.14) : tabShape.shade(0.10)
                                     Behavior on color { ColorAnimation { duration: 120 } }
-                                }
-                                Rectangle {
-                                    // Between two tabs that have no pill.
-                                    visible: !tab.checked && !tab.hovered && tab.index + 1 < tabBar.count
-                                             && tab.index + 1 !== tabBar.currentIndex
-                                    x: parent.width - 1
-                                    anchors.verticalCenter: tabPill.verticalCenter
-                                    width: 1
-                                    height: tabPill.height * 0.5
-                                    color: tabShape.shade(0.22)
+                                    Behavior on border.color { ColorAnimation { duration: 120 } }
                                 }
                             }
                             Component.onCompleted: {
@@ -1882,7 +1892,7 @@ ApplicationWindow {
                                                 ?? tab.titleShortest)
                                 elide: Text.ElideRight
                                 horizontalAlignment: Text.AlignHCenter
-                                opacity: tab.checked ? 1 : 0.75
+                                opacity: tab.activeTab ? 1 : 0.72
                             }
 
                             ToolButton {
@@ -1907,7 +1917,7 @@ ApplicationWindow {
                                 display: AbstractButton.IconOnly
                                 flat: true
                                 focusPolicy: Qt.NoFocus
-                                visible: tab.hovered || tab.checked
+                                visible: tab.hovered || tab.activeTab
                                 onClicked: window.requestCloseTab(tab.uid)
                                 ToolTip.visible: hovered
                                 ToolTip.delay: 600
