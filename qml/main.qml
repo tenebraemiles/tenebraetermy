@@ -3189,6 +3189,7 @@ ApplicationWindow {
             acceptAction = onAccept;
             rejectAction = onReject;
             showCancel = onAccept !== null || onReject !== null;
+            confirmButtonBox.syncCancelButton(showCancel);
             open();
         }
 
@@ -3218,7 +3219,31 @@ ApplicationWindow {
         }
 
         footer: DialogButtonBox {
-            alignment: !confirmDialog.showCancel ? Qt.AlignRight : (window.isFluentWinUI3 ? undefined : Qt.AlignRight)
+            id: confirmButtonBox
+            property bool cancelAttached: true
+            // Keep a JS reference so takeItem() doesn't leave the button unreferenced while hidden.
+            readonly property var _keepCancel: confirmCancelButton
+
+            // Add/remove Cancel from the button box rather than binding its width (an explicit
+            // width prevents QQuickDialogButtonBox from sizing the button's width and height).
+            function syncCancelButton(show) {
+                if (show === cancelAttached)
+                    return;
+                if (show) {
+                    addItem(confirmCancelButton);
+                    confirmCancelButton.visible = true;
+                } else {
+                    for (let i = 0; i < count; ++i) {
+                        if (itemAt(i) === confirmCancelButton) {
+                            takeItem(i);
+                            break;
+                        }
+                    }
+                    confirmCancelButton.visible = false;
+                }
+                cancelAttached = show;
+            }
+
             Button {
                 id: confirmAcceptButton
                 text: confirmDialog.acceptText
@@ -3234,8 +3259,6 @@ ApplicationWindow {
                 id: confirmCancelButton
                 text: "Cancel"
                 icon.name: "dialog-cancel"
-                visible: confirmDialog.showCancel
-                width: confirmDialog.showCancel ? implicitWidth : 0
                 DialogButtonBox.buttonRole: DialogButtonBox.RejectRole
                 Keys.onReturnPressed: confirmDialog.reject()
                 Keys.onEnterPressed: confirmDialog.reject()
