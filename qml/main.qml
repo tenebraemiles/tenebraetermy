@@ -2131,6 +2131,69 @@ ApplicationWindow {
                 const code = view.session.exitCode();
                 const output = view.session.recentOutput(40);
                 const err = spawnErr || view.session.spawnError();
+                const target = pane.sshInfo.name || pane.sshInfo.host || "Server";
+
+                if (pane.sshInfo.allowWarnings !== "allow") {
+                    const warning = window.helperSession.sshWarningPrompt(
+                        code, output, err,
+                        pane.sshInfo.name || "", pane.sshInfo.host || "",
+                        elapsed);
+                    if (warning !== "") {
+                        pane.sshErrorHandled = true;
+                        if (pane.tabPage && pane.tabPage.index >= 0 && pane.tabPage.index < tabs.count)
+                            tabBar.currentIndex = pane.tabPage.index;
+                        if (pane.sshInfo.allowWarnings === "deny") {
+                            confirmDialog.showAlert(
+                                "SSH Connection Warning — " + target,
+                                "Connection to “" + target + "” was cancelled because SSH reported a "
+                                + "warning (remembered choice).\n\n"
+                                + "To continue anyway or be asked again, change “SSH warnings” in Edit Server.",
+                                "Close", "dialog-close",
+                                () => { if (pane && pane.tabPage) window.closePane(pane); });
+                            return;
+                        }
+                        confirmDialog.askWithRemember(
+                            "SSH Connection Warning — " + target,
+                            warning,
+                            "Remember my answer for this server",
+                            "Continue Anyway", "dialog-warning",
+                            remember => {
+                                if (remember && pane && pane.sshInfo && pane.sshInfo.id)
+                                    sshPanel.saveWarningChoice(pane.sshInfo.id, "allow");
+                                if (!pane || !pane.view || !pane.sshInfo)
+                                    return;
+                                const updatedHost = Object.assign({}, pane.sshInfo.hostObj || {
+                                    name: pane.sshInfo.name,
+                                    host: pane.sshInfo.host
+                                }, { allowWarnings: "allow" });
+                                const retryCmd = window.helperSession.sshCommandForProfile(
+                                    JSON.stringify(updatedHost), pane.sshInfo.profileCmd || "");
+                                if (retryCmd === "") {
+                                    window.closePane(pane);
+                                    return;
+                                }
+                                pane.startCommand = retryCmd;
+                                pane.sshInfo = Object.assign({}, pane.sshInfo, {
+                                    allowWarnings: "allow",
+                                    hostObj: updatedHost,
+                                    startedAt: Date.now()
+                                });
+                                pane.sshErrorHandled = false;
+                                const profile = window.profileById(pane.profileId);
+                                const dir = pane.directory !== "" ? pane.directory : window.startDirectory(profile);
+                                pane.view.session.restart(retryCmd, dir);
+                                pane.view.forceActiveFocus();
+                            },
+                            remember => {
+                                if (remember && pane && pane.sshInfo && pane.sshInfo.id)
+                                    sshPanel.saveWarningChoice(pane.sshInfo.id, "deny");
+                                if (pane && pane.tabPage)
+                                    window.closePane(pane);
+                            });
+                        return;
+                    }
+                }
+
                 const diagnosis = window.helperSession.diagnoseSshFailure(
                     code, output, err,
                     pane.sshInfo.name || "", pane.sshInfo.host || "",
@@ -2139,7 +2202,6 @@ ApplicationWindow {
                     pane.sshErrorHandled = true;
                     if (pane.tabPage && pane.tabPage.index >= 0 && pane.tabPage.index < tabs.count)
                         tabBar.currentIndex = pane.tabPage.index;
-                    const target = pane.sshInfo.name || pane.sshInfo.host || "Server";
                     confirmDialog.showAlert("SSH Connection Failed — " + target, diagnosis,
                                             "Close", "dialog-close",
                                             () => { if (pane && pane.tabPage) window.closePane(pane); });
@@ -2695,8 +2757,32 @@ ApplicationWindow {
             return {
                 command: window.helperSession.sshCommandForProfile(JSON.stringify(h), profileCmd),
                 profileId: profileId,
+                profileCmd: profileCmd,
                 isWsl: window.helperSession.isWslProfile(profileCmd)
             };
+        }
+
+        function saveWarningChoice(hostId, choice) {
+            if (!hostId)
+                return;
+            const list = window.parseJson(window.helperSession.loadSshHosts(), { hosts: [] }).hosts || [];
+            let changed = false;
+            for (let i = 0; i < list.length; ++i) {
+                if (list[i].id === hostId) {
+                    list[i].allowWarnings = choice;
+                    delete list[i].allowNonPostQuantum;
+                    changed = true;
+                    break;
+                }
+            }
+            if (!changed)
+                return;
+            const error = window.helperSession.saveSshHosts(JSON.stringify({ hosts: list }));
+            if (error !== "")
+                confirmDialog.showAlert("Couldn't Save the Servers", error, "OK", "dialog-ok", null);
+            if (open)
+                load();
+            WindowHub.announceSshHostsChanged(window);
         }
 
         // Open a server: "tab", "split" (beside the focused pane) or "window".
@@ -2711,9 +2797,13 @@ ApplicationWindow {
                 return;
             }
             const sshInfo = {
+                id: h.id || "",
                 name: h.name || h.host || "",
                 host: h.host || h.name || "",
                 isWsl: info.isWsl,
+                profileCmd: info.profileCmd,
+                allowWarnings: h.allowWarnings || h.allowNonPostQuantum || "",
+                hostObj: Object.assign({}, h),
                 startedAt: Date.now()
             };
             if (where === "split" && window.currentPane) {
@@ -2999,12 +3089,16 @@ ApplicationWindow {
             sshProfiles = window.profiles.filter(p => window.helperSession.profileSupportsSsh(p.command || ""));
             const profileIndex = sshProfiles.findIndex(p => p.id === v.profile);
             profileBox.currentIndex = profileIndex + 1;
+            const warnPolicy = v.allowWarnings || v.allowNonPostQuantum || "";
+            warningPolicyBox.currentIndex = warnPolicy === "allow" ? 1
+                                          : warnPolicy === "deny" ? 2 : 0;
             open();
             (fromConfig ? groupField : hostNameField).forceActiveFocus();
         }
 
         onOpened: standardButton(Dialog.Save).enabled = Qt.binding(() => hostField.text.trim() !== "")
         onAccepted: {
+            const warnPolicies = ["", "allow", "deny"];
             const entry = Object.assign({}, isNew ? {} : original, {
                 name: hostNameField.text.trim() || hostField.text.trim(),
                 host: hostField.text.trim(),
@@ -3014,8 +3108,10 @@ ApplicationWindow {
                 jump: jumpField.text.trim(),
                 group: groupField.text.trim(),
                 description: descriptionField.text.trim(),
-                profile: profileBox.currentIndex > 0 ? hostEditor.sshProfiles[profileBox.currentIndex - 1].id : ""
+                profile: profileBox.currentIndex > 0 ? hostEditor.sshProfiles[profileBox.currentIndex - 1].id : "",
+                allowWarnings: warnPolicies[warningPolicyBox.currentIndex] || ""
             });
+            delete entry.allowNonPostQuantum;
             if (isNew) {
                 entry.id = "host-" + Date.now().toString(36);
                 delete entry.fromSshConfig;
@@ -3095,6 +3191,13 @@ ApplicationWindow {
                     id: profileBox
                     Layout.fillWidth: true
                     model: ["Default profile"].concat(hostEditor.sshProfiles.map(p => p.name))
+                }
+                Label { text: "SSH warnings:" }
+                ComboBox {
+                    Component.onCompleted: window.usePlainPopupBackground(popup)
+                    id: warningPolicyBox
+                    Layout.fillWidth: true
+                    model: ["Ask every time", "Continue anyway", "Cancel connection"]
                 }
                 Label { text: "Description:"; Layout.alignment: Qt.AlignTop }
                 ScrollView {
@@ -3266,6 +3369,8 @@ ApplicationWindow {
         property string message: ""
         property string acceptText: ""
         property string acceptIcon: ""
+        property string rememberText: ""
+        property bool rememberChecked: false
         property var acceptAction: null
         property var rejectAction: null
         property var dismissAction: null
@@ -3275,6 +3380,8 @@ ApplicationWindow {
         function ask(heading, text, buttonText, buttonIcon, onAccept, onReject) {
             title = heading;
             message = text;
+            rememberText = "";
+            rememberChecked = false;
             acceptText = buttonText;
             acceptIcon = buttonIcon;
             acceptAction = onAccept;
@@ -3285,14 +3392,37 @@ ApplicationWindow {
             open();
         }
 
+        function askWithRemember(heading, text, rememberLabel, buttonText, buttonIcon, onAccept, onReject) {
+            if (visible) {
+                pendingAlerts.push({ kind: "remember", heading: heading, text: text,
+                                     rememberLabel: rememberLabel, buttonText: buttonText,
+                                     buttonIcon: buttonIcon, onAccept: onAccept, onReject: onReject });
+                return;
+            }
+            title = heading;
+            message = text;
+            rememberText = rememberLabel || "";
+            rememberChecked = false;
+            acceptText = buttonText;
+            acceptIcon = buttonIcon;
+            acceptAction = onAccept;
+            rejectAction = onReject;
+            dismissAction = null;
+            showCancel = true;
+            confirmButtonBox.syncCancelButton(true);
+            open();
+        }
+
         function showAlert(heading, text, buttonText, buttonIcon, onDismiss) {
             if (visible) {
-                pendingAlerts.push({ heading: heading, text: text, buttonText: buttonText,
+                pendingAlerts.push({ kind: "alert", heading: heading, text: text, buttonText: buttonText,
                                      buttonIcon: buttonIcon, onDismiss: onDismiss });
                 return;
             }
             title = heading;
             message = text;
+            rememberText = "";
+            rememberChecked = false;
             acceptText = buttonText;
             acceptIcon = buttonIcon;
             acceptAction = null;
@@ -3313,41 +3443,72 @@ ApplicationWindow {
         onOpened: confirmAcceptButton.forceActiveFocus()
         onAccepted: {
             const action = acceptAction;
+            const remembered = rememberChecked;
             acceptAction = rejectAction = null;
-            if (action) action();
+            if (action) action(remembered);
         }
         onRejected: {
             const action = rejectAction;
+            const remembered = rememberChecked;
             acceptAction = rejectAction = null;
-            if (action) action();
+            if (action) action(remembered);
         }
         onClosed: {
+            const fallbackReject = rejectAction;
+            acceptAction = rejectAction = null;
+            if (fallbackReject)
+                Qt.callLater(() => fallbackReject(false));
             const dismiss = dismissAction;
             dismissAction = null;
             if (dismiss)
                 Qt.callLater(dismiss);
             if (pendingAlerts.length > 0) {
                 const next = pendingAlerts.shift();
-                Qt.callLater(() => confirmDialog.showAlert(next.heading, next.text, next.buttonText,
-                                                           next.buttonIcon, next.onDismiss));
+                if (next.kind === "remember") {
+                    Qt.callLater(() => confirmDialog.askWithRemember(
+                        next.heading, next.text, next.rememberLabel,
+                        next.buttonText, next.buttonIcon, next.onAccept, next.onReject));
+                } else {
+                    Qt.callLater(() => confirmDialog.showAlert(
+                        next.heading, next.text, next.buttonText,
+                        next.buttonIcon, next.onDismiss));
+                }
             } else if (window.currentView && !window.settingsOpen) {
                 window.currentView.forceActiveFocus();
             }
         }
 
-        ScrollView {
-            id: confirmScroll
+        ColumnLayout {
+            id: confirmContent
             anchors.fill: parent
-            clip: true
-            contentWidth: availableWidth
+            spacing: 10
             implicitHeight: confirmLabel.implicitHeight
+                            + (confirmRememberBox.visible ? confirmRememberBox.implicitHeight + spacing : 0)
 
-            Label {
-                id: confirmLabel
-                width: confirmScroll.availableWidth
-                       - (confirmScroll.ScrollBar.vertical.visible ? confirmScroll.ScrollBar.vertical.width + 4 : 0)
-                wrapMode: Text.WordWrap
-                text: confirmDialog.message
+            ScrollView {
+                id: confirmScroll
+                Layout.fillWidth: true
+                Layout.fillHeight: true
+                clip: true
+                contentWidth: availableWidth
+                implicitHeight: confirmLabel.implicitHeight
+
+                Label {
+                    id: confirmLabel
+                    width: confirmScroll.availableWidth
+                           - (confirmScroll.ScrollBar.vertical.visible ? confirmScroll.ScrollBar.vertical.width + 4 : 0)
+                    wrapMode: Text.WordWrap
+                    text: confirmDialog.message
+                }
+            }
+
+            CheckBox {
+                id: confirmRememberBox
+                Layout.fillWidth: true
+                visible: confirmDialog.rememberText !== ""
+                text: confirmDialog.rememberText
+                checked: confirmDialog.rememberChecked
+                onToggled: confirmDialog.rememberChecked = checked
             }
         }
 
