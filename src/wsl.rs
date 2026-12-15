@@ -141,7 +141,7 @@ fn split_windows_words(command: &str) -> Option<Vec<String>> {
 }
 
 /// Quote a single argument for Windows `CreateProcess`, escaping `"` and any trailing backslashes.
-fn quote_win_arg(arg: &str) -> String {
+pub(crate) fn quote_win_arg(arg: &str) -> String {
     if !arg.is_empty() && !arg.contains([' ', '\t', '"']) {
         return arg.to_owned();
     }
@@ -176,7 +176,7 @@ fn quote_win_arg(arg: &str) -> String {
 
 /// The words of a command that starts WSL's shell: `wsl.exe` with only `-d/--distribution`,
 /// `--cd`, `-u/--user` and their values. `None` for anything else (`wsl -e top`, `wsl ls`, …).
-fn shell_words(command: &str) -> Option<Vec<String>> {
+pub(crate) fn shell_words(command: &str) -> Option<Vec<String>> {
     let words = split_windows_words(command)?;
     let program = words
         .first()?

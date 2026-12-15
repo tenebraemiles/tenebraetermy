@@ -135,6 +135,11 @@ pub mod qobject {
         #[qsignal]
         fn exited(self: Pin<&mut TerminalSession>);
 
+        /// The shell process failed to start (e.g. executable not found).
+        #[qsignal]
+        #[cxx_name = "spawnFailed"]
+        fn spawn_failed(self: Pin<&mut TerminalSession>, error: &QString);
+
         /// The program rang the terminal bell.
         #[qsignal]
         fn bell(self: Pin<&mut TerminalSession>);
@@ -415,6 +420,12 @@ pub mod qobject {
         #[cxx_name = "loadSshHosts"]
         fn load_ssh_hosts(self: &TerminalSession) -> QString;
 
+        /// Path to Tenebraetermy's own SSH config file (`<config_dir>/ssh/config`), creating it
+        /// if missing.
+        #[qinvokable]
+        #[cxx_name = "sshConfigPath"]
+        fn ssh_config_path(self: &TerminalSession) -> QString;
+
         /// Save the SSH session manager's servers (JSON `{hosts: [...]}`). Returns "" or the error.
         #[qinvokable]
         #[cxx_name = "saveSshHosts"]
@@ -424,6 +435,56 @@ pub mod qobject {
         #[qinvokable]
         #[cxx_name = "sshCommand"]
         fn ssh_command(self: &TerminalSession, host: &QString) -> QString;
+
+        /// Whether a profile's command supports running SSH sessions (shell or WSL profile).
+        #[qinvokable]
+        #[cxx_name = "profileSupportsSsh"]
+        fn profile_supports_ssh(self: &TerminalSession, profile_command: &QString) -> bool;
+
+        /// Whether a profile's command launches a WSL distribution.
+        #[qinvokable]
+        #[cxx_name = "isWslProfile"]
+        fn is_wsl_profile(self: &TerminalSession, profile_command: &QString) -> bool;
+
+        /// The shell command that connects to a server using the given profile (running SSH
+        /// through WSL when the profile is a WSL profile), "" if it can't.
+        #[qinvokable]
+        #[cxx_name = "sshCommandForProfile"]
+        fn ssh_command_for_profile(
+            self: &TerminalSession,
+            host: &QString,
+            profile_command: &QString,
+        ) -> QString;
+
+        /// Exit status reported by the child process, or -1 if unknown / still running.
+        #[qinvokable]
+        #[cxx_name = "exitCode"]
+        fn exit_code(self: &TerminalSession) -> i32;
+
+        /// Error message if the process failed to spawn, or "".
+        #[qinvokable]
+        #[cxx_name = "spawnError"]
+        fn spawn_error(self: &TerminalSession) -> QString;
+
+        /// Up to `max_lines` recent non-empty lines from the terminal output.
+        #[qinvokable]
+        #[cxx_name = "recentOutput"]
+        fn recent_output(self: &TerminalSession, max_lines: i32) -> QString;
+
+        /// Diagnose a failed SSH connection; returns "" for a normal exit, or a user-facing
+        /// explanation with suggestions.
+        #[qinvokable]
+        #[cxx_name = "diagnoseSshFailure"]
+        fn diagnose_ssh_failure(
+            self: &TerminalSession,
+            exit_code: i32,
+            output: &QString,
+            spawn_error: &QString,
+            host_name: &QString,
+            host_addr: &QString,
+            is_wsl: bool,
+            elapsed_ms: f64,
+        ) -> QString;
 
         /// Read a theme made for another terminal (iTerm2, Alacritty, Base16, Konsole, Windows
         /// Terminal) or exported from this one. Returns JSON `{name, colors}` or `{error}`.
@@ -688,11 +749,13 @@ pub struct SessionRust {
     terminal: Option<Terminal>,
     /// Set if spawning the shell failed so resize/setting updates don't keep retrying.
     spawn_failed: bool,
+    spawn_error: String,
     frame: Option<FrameBuilder>,
     palette: Palette,
     theme_colors: colors::ThemeColors,
     focused: bool,
     exited: bool,
+    exit_code: i32,
     dpr: f64,
     size_px: (f64, f64),
     /// Font size from settings; per-tab zoom (Ctrl+=/-) changes `font_pt`, Ctrl+0 returns here.
@@ -745,11 +808,13 @@ impl Default for SessionRust {
             wakeup_pending: Arc::default(),
             terminal: None,
             spawn_failed: false,
+            spawn_error: String::new(),
             frame: None,
             palette: Palette::default(),
             theme_colors: colors::ThemeColors::from(colors::theme(colors::DEFAULT_THEME)),
             focused: false,
             exited: false,
+            exit_code: -1,
             dpr: 1.0,
             size_px: (0.0, 0.0),
             base_pt: DEFAULT_FONT_SIZE,
@@ -1044,7 +1109,18 @@ impl TerminalSession {
                 }
             }
             Event::Bell => self.bell(),
-            Event::ChildExit(_) | Event::Exit => {
+            Event::ChildExit(status) => {
+                if !self.exited {
+                    {
+                        let mut this = self.as_mut().rust_mut();
+                        this.exited = true;
+                        this.exit_code = status.code().unwrap_or(if status.success() { 0 } else { 1 });
+                    }
+                    self.as_mut().refresh();
+                    self.exited();
+                }
+            }
+            Event::Exit => {
                 if !self.exited {
                     self.as_mut().rust_mut().exited = true;
                     self.exited();
@@ -1127,10 +1203,16 @@ impl TerminalSession {
             match Terminal::new(proxy, size, cw, ch, &startup, options) {
                 Ok(terminal) => self.as_mut().rust_mut().terminal = Some(terminal),
                 Err(e) => {
-                    log::error!("failed to spawn shell: {e}");
-                    self.as_mut().rust_mut().spawn_failed = true;
+                    let msg = e.to_string();
+                    log::error!("failed to spawn shell: {msg}");
+                    {
+                        let mut this = self.as_mut().rust_mut();
+                        this.spawn_failed = true;
+                        this.spawn_error = msg.clone();
+                    }
                     self.as_mut()
-                        .set_title(QString::from(&format!("error: {e}")));
+                        .set_title(QString::from(&format!("error: {msg}")));
+                    self.as_mut().spawn_failed(&QString::from(&msg));
                 }
             }
         }
@@ -1881,7 +1963,15 @@ impl TerminalSession {
     }
 
     fn load_ssh_hosts(&self) -> QString {
-        QString::from(&crate::ssh_hosts::load(&ssh_hosts_path()).to_string())
+        QString::from(&crate::ssh_hosts::load(&ssh_hosts_path(), &ssh_config_file()).to_string())
+    }
+
+    fn ssh_config_path(&self) -> QString {
+        let path = ssh_config_file();
+        if let Err(e) = crate::ssh_hosts::ensure_config(&path) {
+            log::warn!("couldn't create SSH config file {}: {e}", path.display());
+        }
+        QString::from(&path.to_string_lossy().into_owned())
     }
 
     fn save_ssh_hosts(&self, hosts: &QString) -> QString {
@@ -1900,11 +1990,92 @@ impl TerminalSession {
     }
 
     fn ssh_command(&self, host: &QString) -> QString {
+        let cfg = ssh_config_file();
         serde_json::from_str::<serde_json::Value>(&host.to_string())
             .ok()
-            .and_then(|h| crate::ssh_hosts::command(&h))
+            .and_then(|h| crate::ssh_hosts::command(&h, Some(&cfg)))
             .map(|c| QString::from(&c))
             .unwrap_or_default()
+    }
+
+    fn profile_supports_ssh(&self, profile_command: &QString) -> bool {
+        crate::ssh_hosts::profile_supports_ssh(&profile_command.to_string())
+    }
+
+    fn is_wsl_profile(&self, profile_command: &QString) -> bool {
+        crate::ssh_hosts::is_wsl_profile(&profile_command.to_string())
+    }
+
+    fn ssh_command_for_profile(&self, host: &QString, profile_command: &QString) -> QString {
+        let cfg = ssh_config_file();
+        serde_json::from_str::<serde_json::Value>(&host.to_string())
+            .ok()
+            .and_then(|h| {
+                crate::ssh_hosts::command_for_profile(&h, &profile_command.to_string(), Some(&cfg))
+            })
+            .map(|c| QString::from(&c))
+            .unwrap_or_default()
+    }
+
+    fn exit_code(&self) -> i32 {
+        self.exit_code
+    }
+
+    fn spawn_error(&self) -> QString {
+        QString::from(&self.spawn_error)
+    }
+
+    fn recent_output(&self, max_lines: i32) -> QString {
+        let Some(terminal) = &self.terminal else {
+            return QString::default();
+        };
+        let max_lines = max_lines.clamp(1, 200) as usize;
+        let raw = {
+            let term = terminal.term.lock();
+            let bottom = term.bottommost_line();
+            let span = (term.screen_lines() + max_lines) as i32;
+            let top = term.topmost_line().max(Line(bottom.0 - span));
+            term.bounds_to_string(
+                Point::new(top, Column(0)),
+                Point::new(bottom, term.last_column()),
+            )
+        };
+        let non_empty: Vec<&str> = raw
+            .lines()
+            .map(str::trim_end)
+            .filter(|l| !l.trim().is_empty())
+            .collect();
+        let start = non_empty.len().saturating_sub(max_lines);
+        QString::from(&non_empty[start..].join("\n"))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn diagnose_ssh_failure(
+        &self,
+        exit_code: i32,
+        output: &QString,
+        spawn_error: &QString,
+        host_name: &QString,
+        host_addr: &QString,
+        is_wsl: bool,
+        elapsed_ms: f64,
+    ) -> QString {
+        let elapsed = if elapsed_ms.is_finite() && elapsed_ms >= 0.0 {
+            elapsed_ms as i64
+        } else {
+            0
+        };
+        crate::ssh_hosts::diagnose_failure(
+            exit_code,
+            &output.to_string(),
+            &spawn_error.to_string(),
+            &host_name.to_string(),
+            &host_addr.to_string(),
+            is_wsl,
+            elapsed,
+        )
+        .map(|s| QString::from(&s))
+        .unwrap_or_default()
     }
 
     fn load_profiles(&self) -> QString {
@@ -2584,6 +2755,12 @@ fn user_themes_dir() -> std::path::PathBuf {
 
 fn ssh_hosts_path() -> std::path::PathBuf {
     crate::ssh_hosts::store_path(std::path::Path::new(
+        &qobject::config_file_path().to_string(),
+    ))
+}
+
+fn ssh_config_file() -> std::path::PathBuf {
+    crate::ssh_hosts::config_path(std::path::Path::new(
         &qobject::config_file_path().to_string(),
     ))
 }
