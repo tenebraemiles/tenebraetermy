@@ -1,7 +1,7 @@
 %global debug_package %{nil}
 
 Name:           tenebraetermy
-Version:        0.2.0
+Version:        0.2.1
 Release:        1%{?dist}
 Summary:        GPU-accelerated terminal emulator (Qt Quick, KDE Frameworks 6, Rust)
 License:        GPL-3.0-or-later
@@ -94,5 +94,8 @@ done
 %{_datadir}/%{name}/
 
 %changelog
+* Tue Dec 15 2026 Tenebraetermy Contributors <https://github.com/tenebraemiles/tenebraetermy> - 0.2.1-1
+- Fix false SSH failure dialog when closing sessions whose remote shell exits with a non-zero status
+
 * Tue Dec 15 2026 Tenebraetermy Contributors <https://github.com/tenebraemiles/tenebraetermy> - 0.2.0-1
 - Release 0.2.0 with full KDE Frameworks 6 integration, blur background, and custom background images
