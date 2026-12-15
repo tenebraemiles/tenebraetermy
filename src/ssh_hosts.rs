@@ -297,6 +297,14 @@ pub(crate) fn load(store: &Path, ssh_config: &Path) -> Value {
                     .unwrap_or("")
                     .to_owned()
             };
+            let allow_warnings = {
+                let v = text("allowWarnings");
+                if v.is_empty() {
+                    text("allowNonPostQuantum")
+                } else {
+                    v
+                }
+            };
             json!({
                 "id": format!("ssh-config:{}", h.alias),
                 "name": h.alias,
@@ -308,6 +316,7 @@ pub(crate) fn load(store: &Path, ssh_config: &Path) -> Value {
                 "description": text("description"),
                 "group": text("group"),
                 "profile": text("profile"),
+                "allowWarnings": allow_warnings,
                 "fromSshConfig": true,
             })
         })
@@ -337,7 +346,7 @@ pub(crate) fn save(store: &Path, list: &Value) -> io::Result<()> {
                 continue;
             };
             let mut note = Map::new();
-            for key in ["description", "group", "profile"] {
+            for key in ["description", "group", "profile", "allowWarnings"] {
                 if let Some(v) = object
                     .get(key)
                     .and_then(Value::as_str)
@@ -363,6 +372,7 @@ pub(crate) fn save(store: &Path, list: &Value) -> io::Result<()> {
                 "description",
                 "group",
                 "profile",
+                "allowWarnings",
             ] {
                 if let Some(v) = object.get(key) {
                     entry.insert(key.to_owned(), v.clone());
@@ -583,6 +593,16 @@ fn wsl_ssh_inner_command(host: &Value, ssh_config: Option<&Path>) -> Option<Stri
     if let Some(cfg) = ssh_config {
         let _ = ensure_config(cfg);
         words.extend(["-F".to_owned(), wslpath_expr(&cfg.to_string_lossy())]);
+    }
+    if host_warning_policy(host) == "allow" {
+        words.extend([
+            "-o".to_owned(),
+            "IgnoreUnknown=WarnWeakCrypto".to_owned(),
+            "-o".to_owned(),
+            "WarnWeakCrypto=no".to_owned(),
+            "-o".to_owned(),
+            "LogLevel=ERROR".to_owned(),
+        ]);
     }
     if host.get("fromSshConfig").and_then(Value::as_bool) == Some(true) {
         let alias = text("name");
@@ -851,6 +871,143 @@ pub(crate) fn diagnose_failure(
     }
 }
 
+/// Read the saved SSH warning policy (`"allow"`, `"deny"`, or `""`) for a host entry.
+fn host_warning_policy(host: &Value) -> &str {
+    host.get("allowWarnings")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .or_else(|| host.get("allowNonPostQuantum").and_then(Value::as_str))
+        .unwrap_or("")
+}
+
+/// Whether the output / exit indicates a real fatal SSH/WSL error that should prevent the
+/// connection (as opposed to an advisory warning where the user may choose to continue anyway).
+fn has_real_fatal_error(lower: &str, trimmed_spawn: &str, exit_code: i32) -> bool {
+    !trimmed_spawn.is_empty()
+        || exit_code == 127
+        || exit_code == 126
+        || lower.contains("ssh: not found")
+        || lower.contains("ssh: command not found")
+        || lower.contains("not recognized")
+        || lower.contains("there is no distribution")
+        || lower.contains("wsl/")
+        || lower.contains("unprotected private key")
+        || lower.contains("bad permissions")
+        || lower.contains("are too open")
+        || lower.contains("remote host identification has changed")
+        || lower.contains("host key verification failed")
+        || lower.contains("possible dns spoofing")
+        || lower.contains("man-in-the-middle")
+        || lower.contains("could not resolve hostname")
+        || lower.contains("name or service not known")
+        || lower.contains("no such host")
+        || lower.contains("nodename nor servname")
+        || lower.contains("connection refused")
+        || lower.contains("timed out")
+        || lower.contains("no route to host")
+        || lower.contains("network is unreachable")
+        || lower.contains("permission denied")
+        || lower.contains("authentication failed")
+        || lower.contains("too many authentication failures")
+        || lower.contains("no more authentication methods")
+        || (lower.contains("no such file or directory") && lower.contains("identity"))
+        || lower.contains("no matching key exchange")
+        || lower.contains("no matching host key")
+        || lower.contains("no matching cipher")
+        || lower.contains("no matching mac")
+        || lower.contains("unable to negotiate")
+        || lower.contains("connection reset")
+        || lower.contains("connection closed by")
+        || lower.contains("broken pipe")
+        || lower.contains("kex_exchange_identification")
+}
+
+/// Whether a failed SSH connection reported only an advisory warning (such as non-post-quantum
+/// key exchange, weak crypto, or another non-fatal OpenSSH warning) with no real fatal error.
+pub(crate) fn is_warning_only_failure(
+    exit_code: i32,
+    output: &str,
+    spawn_error: &str,
+    elapsed_ms: i64,
+) -> bool {
+    let trimmed_spawn = spawn_error.trim();
+    if trimmed_spawn.is_empty() && exit_code == 0 {
+        return false;
+    }
+    let lower = output.to_ascii_lowercase();
+    if has_real_fatal_error(&lower, trimmed_spawn, exit_code) {
+        return false;
+    }
+    let has_warning = lower.contains("warning:")
+        || lower.contains("post-quantum")
+        || lower.contains("post quantum")
+        || lower.contains("openssh.com/pq.html")
+        || lower.contains("no-pq-kex")
+        || lower.contains("weak crypto")
+        || lower.contains("deprecated");
+    if !has_warning {
+        return false;
+    }
+    exit_code == 255
+        || (exit_code != 0 && elapsed_ms < 5000)
+        || lower.contains("warning:")
+        || lower.contains("post-quantum")
+        || lower.contains("post quantum")
+}
+
+/// User-facing warning prompt for a non-fatal SSH warning failure (asking whether to continue
+/// anyway), or `None` if this is a clean exit or a real fatal error.
+pub(crate) fn ssh_warning_prompt(
+    exit_code: i32,
+    output: &str,
+    spawn_error: &str,
+    host_name: &str,
+    host_addr: &str,
+    elapsed_ms: i64,
+) -> Option<String> {
+    if !is_warning_only_failure(exit_code, output, spawn_error, elapsed_ms) {
+        return None;
+    }
+    let target = if !host_addr.is_empty() && host_addr != host_name {
+        format!("“{host_name}” ({host_addr})")
+    } else if !host_name.is_empty() {
+        format!("“{host_name}”")
+    } else {
+        "this server".to_owned()
+    };
+    let lower = output.to_ascii_lowercase();
+    let is_pq = lower.contains("post-quantum")
+        || lower.contains("post quantum")
+        || lower.contains("openssh.com/pq.html")
+        || lower.contains("no-pq-kex");
+    let lines: Vec<&str> = output
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .collect();
+    let start = lines.len().saturating_sub(4);
+    let detail = lines[start..].join("\n");
+    let base = if is_pq {
+        format!(
+            "The SSH connection to {target} is not using a post-quantum key exchange algorithm.\n\n\
+             This session may be vulnerable to “store now, decrypt later” attacks, and the server \
+             may need to be upgraded.\n\n\
+             Do you want to continue connecting anyway?"
+        )
+    } else {
+        format!(
+            "SSH reported a warning while connecting to {target}, and no fatal connection error \
+             was detected.\n\n\
+             Do you want to continue connecting anyway?"
+        )
+    };
+    if detail.is_empty() {
+        Some(base)
+    } else {
+        Some(format!("{base}\n\nDetails:\n{detail}"))
+    }
+}
+
 /// The command that opens a server from the list (run by `/bin/sh -c` on Unix, as it is on
 /// Windows; see terminal.rs). Passes `-F <ssh_config>` when given so `~/.ssh/config` is not used.
 pub(crate) fn command(host: &Value, ssh_config: Option<&Path>) -> Option<String> {
@@ -864,6 +1021,16 @@ pub(crate) fn command(host: &Value, ssh_config: Option<&Path>) -> Option<String>
     if let Some(cfg) = ssh_config {
         let _ = ensure_config(cfg);
         words.extend(["-F".to_owned(), shell_quote(&cfg.to_string_lossy())]);
+    }
+    if host_warning_policy(host) == "allow" {
+        words.extend([
+            "-o".to_owned(),
+            "IgnoreUnknown=WarnWeakCrypto".to_owned(),
+            "-o".to_owned(),
+            "WarnWeakCrypto=no".to_owned(),
+            "-o".to_owned(),
+            "LogLevel=ERROR".to_owned(),
+        ]);
     }
     if host.get("fromSshConfig").and_then(Value::as_bool) == Some(true) {
         let alias = text("name");
@@ -1120,5 +1287,85 @@ mod tests {
         )
         .unwrap();
         assert!(perms.contains("chmod 600"));
+    }
+
+    #[test]
+    fn handles_ssh_warnings_and_real_errors() {
+        let pq_out = "** WARNING: connection is not using a post-quantum key exchange algorithm.\n\
+                      ** This session may be vulnerable to \"store now, decrypt later\" attacks.\n\
+                      ** The server may need to be upgraded. See https://openssh.com/pq.html.";
+        let warn = ssh_warning_prompt(255, pq_out, "", "Legacy", "legacy.lan", 900).unwrap();
+        assert!(warn.contains("post-quantum"));
+        assert!(warn.contains("continue connecting anyway"));
+
+        // Any other non-fatal SSH warning also prompts to continue anyway.
+        let generic_warn = ssh_warning_prompt(
+            255,
+            "Warning: remote port forwarding failed for listen port 8080",
+            "",
+            "Legacy",
+            "legacy.lan",
+            900,
+        )
+        .unwrap();
+        assert!(generic_warn.contains("reported a warning"));
+        assert!(generic_warn.contains("continue connecting anyway"));
+
+        // Clean exit is not a warning.
+        assert!(ssh_warning_prompt(0, pq_out, "", "Legacy", "legacy.lan", 900).is_none());
+
+        // Real security/fatal issues (even those starting with WARNING:) are NOT treated as
+        // continue-anyway warnings — they prevent the connection.
+        assert!(
+            ssh_warning_prompt(
+                255,
+                "WARNING: REMOTE HOST IDENTIFICATION HAS CHANGED!\nHost key verification failed.",
+                "",
+                "Legacy",
+                "legacy.lan",
+                900,
+            )
+            .is_none()
+        );
+        assert!(
+            ssh_warning_prompt(
+                255,
+                "WARNING: UNPROTECTED PRIVATE KEY FILE!\nPermissions 0777 for '/mnt/c/key' are too open.",
+                "",
+                "Legacy",
+                "legacy.lan",
+                900,
+            )
+            .is_none()
+        );
+        let auth_out = format!("{pq_out}\nuser@legacy.lan: Permission denied (publickey).");
+        assert!(ssh_warning_prompt(255, &auth_out, "", "Legacy", "legacy.lan", 900).is_none());
+
+        // Allowing warnings adds WarnWeakCrypto=no and LogLevel=ERROR.
+        let allowed = json!({ "host": "legacy.lan", "allowWarnings": "allow" });
+        let cmd = command(&allowed, None).unwrap();
+        assert!(cmd.contains("-o IgnoreUnknown=WarnWeakCrypto -o WarnWeakCrypto=no -o LogLevel=ERROR"));
+        assert!(cmd.ends_with("-- legacy.lan"));
+
+        // Policy persists in save() for both own hosts and ssh/config notes.
+        let dir = std::env::temp_dir().join(format!("tt-ssh-warn-{}", std::process::id()));
+        let store = dir.join("ssh-hosts.json");
+        let cfg = config_path(&dir.join("tenebraetermy.ini"));
+        ensure_config(&cfg).unwrap();
+        fs::write(&cfg, "Host legacy\n  HostName legacy.lan\n").unwrap();
+        save(
+            &store,
+            &json!({ "hosts": [
+                { "id": "ssh-config:legacy", "name": "legacy", "host": "legacy.lan",
+                  "fromSshConfig": true, "allowWarnings": "allow" },
+                { "id": "own-1", "name": "Box", "host": "box.lan", "allowWarnings": "deny" }
+            ]}),
+        )
+        .unwrap();
+        let loaded = load(&store, &cfg);
+        let hosts = loaded["hosts"].as_array().unwrap();
+        assert_eq!(hosts[0]["allowWarnings"], "allow");
+        assert_eq!(hosts[1]["allowWarnings"], "deny");
+        fs::remove_dir_all(dir).unwrap();
     }
 }

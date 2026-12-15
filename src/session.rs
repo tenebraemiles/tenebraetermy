@@ -282,6 +282,11 @@ pub mod qobject {
         #[cxx_name = "setStartup"]
         fn set_startup(self: Pin<&mut TerminalSession>, command: &QString, directory: &QString);
 
+        /// Shut down the current terminal (if any), reset exit/error state, and start a fresh
+        /// process with `command` in `directory` inside this same view.
+        #[qinvokable]
+        fn restart(self: Pin<&mut TerminalSession>, command: &QString, directory: &QString);
+
         /// Show `text` without starting a shell (a preview, rendered exactly like a terminal).
         /// Line breaks may be plain "\n"; escape sequences (colors, bold...) work as in a terminal.
         #[qinvokable]
@@ -483,6 +488,21 @@ pub mod qobject {
             host_name: &QString,
             host_addr: &QString,
             is_wsl: bool,
+            elapsed_ms: f64,
+        ) -> QString;
+
+        /// If a failed SSH connection reported only an advisory warning (e.g. non-post-quantum
+        /// key exchange or another non-fatal OpenSSH warning) with no real fatal error, returns a
+        /// warning prompt asking whether to continue anyway; otherwise returns "".
+        #[qinvokable]
+        #[cxx_name = "sshWarningPrompt"]
+        fn ssh_warning_prompt(
+            self: &TerminalSession,
+            exit_code: i32,
+            output: &QString,
+            spawn_error: &QString,
+            host_name: &QString,
+            host_addr: &QString,
             elapsed_ms: f64,
         ) -> QString;
 
@@ -1684,6 +1704,33 @@ impl TerminalSession {
         self.update_grid();
     }
 
+    fn restart(mut self: Pin<&mut Self>, command: &QString, directory: &QString) {
+        let command = command.to_string();
+        let directory = directory.to_string();
+        let startup = Startup {
+            command: Some(command.trim().to_owned()).filter(|c| !c.is_empty()),
+            working_directory: Some(directory.trim())
+                .filter(|d| !d.is_empty())
+                .map(Into::into),
+        };
+        {
+            let mut this = self.as_mut().rust_mut();
+            if let Some(terminal) = this.terminal.take() {
+                terminal.shutdown();
+            }
+            this.startup = Some(startup);
+            this.exited = false;
+            this.exit_code = -1;
+            this.spawn_failed = false;
+            this.spawn_error.clear();
+            this.search = None;
+            this.search_focus = None;
+            this.mouse.hover_dirty = true;
+            this.command_started = None;
+        }
+        self.update_grid();
+    }
+
     fn set_display_text(mut self: Pin<&mut Self>, text: &QString) {
         // A terminal needs "\r\n" to start the next line at the left edge.
         let text = text.to_string().replace("\r\n", "\n").replace('\n', "\r\n");
@@ -2072,6 +2119,33 @@ impl TerminalSession {
             &host_name.to_string(),
             &host_addr.to_string(),
             is_wsl,
+            elapsed,
+        )
+        .map(|s| QString::from(&s))
+        .unwrap_or_default()
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn ssh_warning_prompt(
+        &self,
+        exit_code: i32,
+        output: &QString,
+        spawn_error: &QString,
+        host_name: &QString,
+        host_addr: &QString,
+        elapsed_ms: f64,
+    ) -> QString {
+        let elapsed = if elapsed_ms.is_finite() && elapsed_ms >= 0.0 {
+            elapsed_ms as i64
+        } else {
+            0
+        };
+        crate::ssh_hosts::ssh_warning_prompt(
+            exit_code,
+            &output.to_string(),
+            &spawn_error.to_string(),
+            &host_name.to_string(),
+            &host_addr.to_string(),
             elapsed,
         )
         .map(|s| QString::from(&s))
