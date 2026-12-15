@@ -1,13 +1,15 @@
 //! SSH session manager: the servers listed in the side panel.
 //!
 //! Two sources:
-//! - the user's `~/.ssh/config`: every plain `Host` alias (no wildcards), read-only here, opened
-//!   with `ssh <alias>` so all of its options apply;
+//! - Tenebraetermy's own SSH config file (`ssh/config` inside the application configuration
+//!   directory): every plain `Host` alias (no wildcards), read-only in the UI and opened with
+//!   `ssh -F <config> <alias>` so the user's `~/.ssh/config` is not used;
 //! - servers added in Tenebraetermy, stored in `ssh-hosts.json` next to the configuration file,
-//!   with the connection details given in the panel.
+//!   also opened with `-F <config>` so Tenebraetermy's SSH config applies and `~/.ssh/config` is
+//!   ignored.
 //!
 //! The JSON file also keeps the panel's extra notes (description, group, profile) for the aliases
-//! from `~/.ssh/config`:
+//! from Tenebraetermy's `ssh/config`:
 //!
 //! ```json
 //! { "hosts": [{ "id": "web-1", "name": "Web 1", "host": "web1.example.com", "user": "deploy",
@@ -197,13 +199,68 @@ pub(crate) fn store_path(config_file: &Path) -> PathBuf {
         .join("ssh-hosts.json")
 }
 
-fn ssh_config_path() -> Option<PathBuf> {
-    home().map(|home| PathBuf::from(home).join(".ssh").join("config"))
+/// The `ssh` subdirectory inside the application configuration directory.
+pub(crate) fn directory(config_file: &Path) -> PathBuf {
+    config_file.parent().unwrap_or(Path::new(".")).join("ssh")
 }
 
-/// Everything the panel shows, as JSON `{ hosts: [...] }`: the `~/.ssh/config` aliases first
-/// (`"fromSshConfig": true`, with their notes), then the servers added here.
-pub(crate) fn load(store: &Path) -> Value {
+/// Tenebraetermy's own SSH config file (`<config_dir>/ssh/config`), used instead of `~/.ssh/config`.
+pub(crate) fn config_path(config_file: &Path) -> PathBuf {
+    directory(config_file).join("config")
+}
+
+const DEFAULT_SSH_CONFIG: &str = "\
+# Tenebraetermy SSH configuration
+# Used instead of ~/.ssh/config for connections started from the SSH panel.
+# Add Host blocks here using standard ssh_config(5) syntax, for example:
+#
+# Host example
+#     HostName 10.0.0.10
+#     User deploy
+#     Port 22
+#     IdentityFile ~/.ssh/id_ed25519
+";
+
+/// Ensure `<config_dir>/ssh/config` exists, creating the directory and a starter config file if
+/// missing without overwriting an existing file.
+pub(crate) fn ensure_config(path: &Path) -> io::Result<()> {
+    if path.exists() {
+        return Ok(());
+    }
+    if let Some(dir) = path.parent() {
+        let dir_existed = dir.exists();
+        fs::create_dir_all(dir)?;
+        #[cfg(unix)]
+        if !dir_existed {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = fs::set_permissions(dir, fs::Permissions::from_mode(0o700));
+        }
+        #[cfg(not(unix))]
+        let _ = dir_existed;
+    }
+    let mut opts = fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    match opts.open(path) {
+        Ok(mut file) => {
+            use io::Write;
+            file.write_all(DEFAULT_SSH_CONFIG.as_bytes())
+        }
+        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => Ok(()),
+        Err(e) => Err(e),
+    }
+}
+
+/// Everything the panel shows, as JSON `{ hosts: [...] }`: Tenebraetermy's `ssh/config` aliases
+/// first (`"fromSshConfig": true`, with their notes), then the servers added here.
+pub(crate) fn load(store: &Path, ssh_config: &Path) -> Value {
+    if let Err(e) = ensure_config(ssh_config) {
+        log::warn!("couldn't create SSH config file {}: {e}", ssh_config.display());
+    }
     let saved: Value = match fs::read_to_string(store) {
         Ok(text) => match serde_json::from_str(crate::themes::strip_bom(&text)) {
             Ok(val) => val,
@@ -228,9 +285,7 @@ pub(crate) fn load(store: &Path) -> Value {
         .and_then(Value::as_object)
         .cloned()
         .unwrap_or_default();
-    let config_text = ssh_config_path()
-        .and_then(|p| fs::read_to_string(p).ok())
-        .unwrap_or_default();
+    let config_text = fs::read_to_string(ssh_config).unwrap_or_default();
 
     let mut hosts: Vec<Value> = parse_config(crate::themes::strip_bom(&config_text))
         .into_iter()
@@ -341,25 +396,487 @@ fn expand_home(path: &str) -> String {
     }
 }
 
-/// The command that opens a server from the list (run by `/bin/sh -c` on Unix, as it is on
-/// Windows; see terminal.rs).
-pub(crate) fn command(host: &Value) -> Option<String> {
+/// POSIX single-quoting for commands run inside WSL.
+#[cfg(windows)]
+fn posix_quote(word: &str) -> String {
+    let clean: std::borrow::Cow<'_, str> = if word.contains(['\r', '\n']) {
+        word.replace(['\r', '\n'], "").into()
+    } else {
+        word.into()
+    };
+    let word = clean.as_ref();
+    let plain = |c: char| c.is_alphanumeric() || "_-./:@+=~".contains(c);
+    if !word.is_empty() && word.chars().all(plain) && !word.starts_with('~') {
+        word.to_owned()
+    } else {
+        format!("'{}'", word.replace('\'', "'\\''"))
+    }
+}
+
+/// Extract the executable stem (lowercase, without path or `.exe`) of a command line's first token.
+fn first_program_stem(command: &str) -> Option<(String, String)> {
+    let trimmed = command.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let token = if let Some(rest) = trimmed.strip_prefix('"') {
+        rest.split_once('"').map(|(t, _)| t).unwrap_or(rest)
+    } else if let Some(rest) = trimmed.strip_prefix('\'') {
+        rest.split_once('\'').map(|(t, _)| t).unwrap_or(rest)
+    } else {
+        trimmed.split_whitespace().next().unwrap_or("")
+    };
+    if token.is_empty() {
+        return None;
+    }
+    let file = token.rsplit(['\\', '/']).next().unwrap_or(token);
+    let lower = file.to_ascii_lowercase();
+    let stem = lower.strip_suffix(".exe").unwrap_or(&lower).to_owned();
+    Some((token.to_owned(), stem))
+}
+
+fn is_known_shell_stem(stem: &str) -> bool {
+    matches!(
+        stem,
+        "pwsh"
+            | "powershell"
+            | "cmd"
+            | "sh"
+            | "bash"
+            | "zsh"
+            | "fish"
+            | "dash"
+            | "ksh"
+            | "mksh"
+            | "tcsh"
+            | "csh"
+            | "nu"
+            | "elvish"
+            | "ion"
+    )
+}
+
+/// Whether the host environment has an `ssh` client executable available.
+fn host_has_ssh() -> bool {
+    let names: &[&str] = if cfg!(windows) {
+        &["ssh.exe"]
+    } else {
+        &["ssh"]
+    };
+    if std::env::var_os("PATH").is_some_and(|path| {
+        std::env::split_paths(&path)
+            .any(|dir| names.iter().any(|name| dir.join(name).is_file()))
+    }) {
+        return true;
+    }
+    #[cfg(windows)]
+    {
+        let system = std::env::var_os("SystemRoot")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from(r"C:\Windows"));
+        if system.join(r"System32\OpenSSH\ssh.exe").is_file() {
+            return true;
+        }
+    }
+    false
+}
+
+/// If `profile_command` launches Git Bash on Windows (`...\Git\bin\bash.exe` or `...\Git\usr\bin\bash.exe`),
+/// return the companion `usr\bin\ssh.exe` path if present.
+#[cfg(windows)]
+fn git_bash_ssh_path(profile_command: &str) -> Option<PathBuf> {
+    let (token, stem) = first_program_stem(profile_command)?;
+    if stem != "bash" && stem != "sh" {
+        return None;
+    }
+    let exe = PathBuf::from(token);
+    let parent = exe.parent()?;
+    // ...\Git\bin\bash.exe -> ...\Git\usr\bin\ssh.exe, or ...\Git\usr\bin\bash.exe -> same folder.
+    let sibling = parent.join("ssh.exe");
+    if sibling.is_file() {
+        return Some(sibling);
+    }
+    let via_usr = parent.parent()?.join("usr").join("bin").join("ssh.exe");
+    via_usr.is_file().then_some(via_usr)
+}
+
+#[cfg(windows)]
+fn wsl_available() -> bool {
+    let system = std::env::var_os("SystemRoot")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(r"C:\Windows"));
+    system.join(r"System32\wsl.exe").is_file()
+}
+
+/// Whether `profile_command` is a WSL shell profile on Windows.
+pub(crate) fn is_wsl_profile(profile_command: &str) -> bool {
+    #[cfg(windows)]
+    {
+        crate::wsl::shell_words(profile_command).is_some()
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = profile_command;
+        false
+    }
+}
+
+/// Whether a profile with `profile_command` supports launching SSH connections.
+/// Empty command (default shell), known shells with an available `ssh` client, and WSL profiles
+/// (on Windows) are supported; custom non-shell commands (e.g. `htop`, `python`, `wsl -e top`) are not.
+pub(crate) fn profile_supports_ssh(profile_command: &str) -> bool {
+    let trimmed = profile_command.trim();
+    if trimmed.is_empty() {
+        return host_has_ssh();
+    }
+    #[cfg(windows)]
+    if crate::wsl::shell_words(trimmed).is_some() {
+        return wsl_available();
+    }
+    let Some((_, stem)) = first_program_stem(trimmed) else {
+        return false;
+    };
+    if !is_known_shell_stem(&stem) {
+        #[cfg(not(windows))]
+        {
+            // Also accept any login shell listed in /etc/shells on Unix.
+            let in_etc_shells = fs::read_to_string("/etc/shells").ok().is_some_and(|text| {
+                text.lines().map(str::trim).any(|l| {
+                    l.starts_with('/') && l.rsplit('/').next().is_some_and(|n| n == stem)
+                })
+            });
+            if !in_etc_shells {
+                return false;
+            }
+        }
+        #[cfg(windows)]
+        return false;
+    }
+    #[cfg(windows)]
+    if host_has_ssh() || git_bash_ssh_path(trimmed).is_some() {
+        return true;
+    }
+    #[cfg(not(windows))]
+    if host_has_ssh() {
+        return true;
+    }
+    false
+}
+
+/// Convert a Windows path to a POSIX shell expression using `wslpath`.
+#[cfg(windows)]
+fn wslpath_expr(path: &str) -> String {
+    let escaped = path.replace('\'', "'\\''");
+    format!("\"$(wslpath '{escaped}')\"")
+}
+
+/// Build the POSIX `ssh` command string for running inside WSL.
+#[cfg(windows)]
+fn wsl_ssh_inner_command(host: &Value, ssh_config: Option<&Path>) -> Option<String> {
     let text = |key: &str| {
         host.get(key)
             .and_then(Value::as_str)
             .map(str::trim)
             .unwrap_or("")
     };
+    let mut words = vec!["ssh".to_owned()];
+    if let Some(cfg) = ssh_config {
+        let _ = ensure_config(cfg);
+        words.extend(["-F".to_owned(), wslpath_expr(&cfg.to_string_lossy())]);
+    }
     if host.get("fromSshConfig").and_then(Value::as_bool) == Some(true) {
         let alias = text("name");
-        return (!alias.is_empty() && !alias.starts_with('-'))
-            .then(|| format!("ssh -- {}", shell_quote(alias)));
+        if alias.is_empty() || alias.starts_with('-') {
+            return None;
+        }
+        words.extend(["--".to_owned(), posix_quote(alias)]);
+        return Some(words.join(" "));
     }
     let address = text("host");
     if address.is_empty() || address.starts_with('-') {
         return None;
     }
+    let port = host.get("port").and_then(Value::as_u64).unwrap_or(0);
+    if port > 0 && port <= 65535 && port != 22 {
+        words.extend(["-p".to_owned(), port.to_string()]);
+    }
+    let id_file = text("identityFile");
+    if !id_file.is_empty() {
+        let key_arg = if let Some(rest) = id_file.strip_prefix("~/").or_else(|| id_file.strip_prefix("~\\")) {
+            let rest = rest.replace('\\', "/");
+            format!("\"$HOME/\"{}", posix_quote(&rest))
+        } else if matches!(id_file.as_bytes(), [drive, b':', b'\\' | b'/', ..] if drive.is_ascii_alphabetic()) {
+            // Convert Windows key path (e.g. from FileDialog) to a WSL path via wslpath.
+            wslpath_expr(id_file)
+        } else {
+            posix_quote(id_file)
+        };
+        words.extend(["-i".to_owned(), key_arg]);
+    }
+    if !text("jump").is_empty() {
+        words.extend(["-J".to_owned(), posix_quote(text("jump"))]);
+    }
+    if !text("user").is_empty() {
+        words.extend(["-l".to_owned(), posix_quote(text("user"))]);
+    }
+    words.extend(["--".to_owned(), posix_quote(address)]);
+    Some(words.join(" "))
+}
+
+/// The command that opens a server from the list, taking the selected profile's command into
+/// account: WSL profiles run `ssh` inside that WSL distribution; otherwise the host `ssh` runs.
+/// Passes `-F <ssh_config>` when provided so `~/.ssh/config` is not used.
+pub(crate) fn command_for_profile(
+    host: &Value,
+    profile_command: &str,
+    ssh_config: Option<&Path>,
+) -> Option<String> {
+    #[cfg(windows)]
+    if let Some(wsl_words) = crate::wsl::shell_words(profile_command) {
+        let inner = wsl_ssh_inner_command(host, ssh_config)?;
+        let mut prefix: Vec<String> = Vec::new();
+        let mut i = 0;
+        while i < wsl_words.len() {
+            if wsl_words[i] == "--cd" {
+                i += 2;
+                continue;
+            }
+            prefix.push(crate::wsl::quote_win_arg(&wsl_words[i]));
+            i += 1;
+        }
+        let script = format!("exec {inner}");
+        return Some(format!(
+            "{} -e sh -lc {}",
+            prefix.join(" "),
+            crate::wsl::quote_win_arg(&script)
+        ));
+    }
+
+    #[cfg(not(windows))]
+    let _ = profile_command;
+
+    let base = command(host, ssh_config)?;
+    #[cfg(windows)]
+    if !host_has_ssh()
+        && let Some(git_ssh) = git_bash_ssh_path(profile_command)
+        && let Some(rest) = base.strip_prefix("ssh ")
+    {
+        return Some(format!(
+            "{} {rest}",
+            shell_quote(&git_ssh.to_string_lossy())
+        ));
+    }
+    Some(base)
+}
+
+/// Diagnose a failed SSH connection from its exit code, captured terminal output, and spawn error.
+/// Returns `None` for clean disconnects (`exit_code == 0`) or normal remote shell exits after an
+/// interactive session; returns a user-facing explanation with actionable suggestions otherwise.
+pub(crate) fn diagnose_failure(
+    exit_code: i32,
+    output: &str,
+    spawn_error: &str,
+    host_name: &str,
+    host_addr: &str,
+    is_wsl: bool,
+    elapsed_ms: i64,
+) -> Option<String> {
+    let trimmed_spawn = spawn_error.trim();
+    let lower = output.to_ascii_lowercase();
+    let has_ssh_error_text = lower.contains("ssh:")
+        || lower.contains("permission denied")
+        || lower.contains("connection refused")
+        || lower.contains("connection timed out")
+        || lower.contains("operation timed out")
+        || lower.contains("could not resolve hostname")
+        || lower.contains("name or service not known")
+        || lower.contains("no such host")
+        || lower.contains("no route to host")
+        || lower.contains("network is unreachable")
+        || lower.contains("host key verification failed")
+        || lower.contains("remote host identification has changed")
+        || lower.contains("bad permissions")
+        || lower.contains("unprotected private key")
+        || lower.contains("connection closed by")
+        || lower.contains("connection reset by peer")
+        || lower.contains("broken pipe")
+        || lower.contains("command not found")
+        || lower.contains("not recognized")
+        || lower.contains("there is no distribution")
+        || lower.contains("wsl/");
+
+    if trimmed_spawn.is_empty() && exit_code == 0 {
+        return None;
+    }
+    // Exit code 255 is OpenSSH's error code; 126/127 indicate missing/non-executable `ssh`.
+    // Other non-zero codes after an interactive session (e.g. remote shell's last command failed
+    // before Ctrl+D) are normal disconnects unless SSH/WSL printed an error or exited right away.
+    let is_failure = !trimmed_spawn.is_empty()
+        || exit_code == 255
+        || exit_code == 127
+        || exit_code == 126
+        || has_ssh_error_text
+        || (exit_code != 0 && elapsed_ms < 5000);
+    if !is_failure {
+        return None;
+    }
+
+    let target = if !host_addr.is_empty() && host_addr != host_name {
+        format!("“{host_name}” ({host_addr})")
+    } else if !host_name.is_empty() {
+        format!("“{host_name}”")
+    } else {
+        "the server".to_owned()
+    };
+
+    let suggestion = if !trimmed_spawn.is_empty()
+        || exit_code == 127
+        || lower.contains("ssh: not found")
+        || lower.contains("ssh: command not found")
+        || lower.contains("not recognized")
+    {
+        if is_wsl {
+            "The `ssh` client was not found inside this WSL distribution.\n\n\
+             Possible fix: install OpenSSH in WSL (for example `sudo apt install openssh-client` \
+             or `sudo pacman -S openssh`)."
+                .to_owned()
+        } else if cfg!(windows) {
+            "The `ssh` client could not be started.\n\n\
+             Possible fix: make sure the Windows OpenSSH Client optional feature is installed and \
+             `ssh.exe` is available on your PATH."
+                .to_owned()
+        } else {
+            "The `ssh` client could not be found.\n\n\
+             Possible fix: install the OpenSSH client package for your system."
+                .to_owned()
+        }
+    } else if lower.contains("there is no distribution") || lower.contains("wsl/") {
+        "WSL could not start the selected distribution.\n\n\
+         Possible fix: verify the distribution is installed (`wsl --list`) and starts normally."
+            .to_owned()
+    } else if lower.contains("unprotected private key") || lower.contains("bad permissions") {
+        if is_wsl {
+            "SSH rejected the private key because its file permissions are too open.\n\n\
+             Possible fix: copy the key into `~/.ssh/` inside WSL and run `chmod 600 ~/.ssh/<key>` \
+             (keys stored under `/mnt/c` often have permissions that OpenSSH rejects)."
+                .to_owned()
+        } else {
+            "SSH rejected the private key because its file permissions are too open.\n\n\
+             Possible fix: restrict the key file permissions so only your user can read it."
+                .to_owned()
+        }
+    } else if lower.contains("could not resolve hostname")
+        || lower.contains("name or service not known")
+        || lower.contains("no such host")
+        || lower.contains("nodename nor servname")
+    {
+        format!(
+            "Could not resolve the hostname for {target}.\n\n\
+             Possible causes: a typo in the host address, no network/VPN connection, a DNS issue, \
+             or an unknown alias in Tenebraetermy's `ssh/config`."
+        )
+    } else if lower.contains("connection refused") {
+        format!(
+            "Connection to {target} was refused.\n\n\
+             Possible causes: the SSH service (`sshd`) is not running on the server, the port \
+             number is wrong, or a firewall is blocking the connection."
+        )
+    } else if lower.contains("timed out")
+        || lower.contains("no route to host")
+        || lower.contains("network is unreachable")
+    {
+        format!(
+            "Could not reach {target} (timed out or host unreachable).\n\n\
+             Possible causes: the server is offline, your VPN/network is disconnected, the IP or \
+             port is wrong, or a firewall is dropping packets."
+        )
+    } else if lower.contains("permission denied") || lower.contains("authentication failed") {
+        format!(
+            "Authentication failed when connecting to {target}.\n\n\
+             Possible causes: wrong username or password, wrong/missing SSH key file, or your \
+             public key is not authorized on the server (or loaded in `ssh-agent`)."
+        )
+    } else if lower.contains("remote host identification has changed")
+        || lower.contains("host key verification failed")
+    {
+        let keygen_target = if !host_addr.is_empty() {
+            host_addr
+        } else {
+            host_name
+        };
+        format!(
+            "Host key verification failed for {target}.\n\n\
+             Possible cause: the server's SSH host key changed or was not accepted. Verify the \
+             server's fingerprint, and if the change is expected, remove the old key with \
+             `ssh-keygen -R {keygen_target}`."
+        )
+    } else if lower.contains("no such file or directory") && lower.contains("identity") {
+        "The configured SSH key file could not be found.\n\n\
+         Possible fix: check the Key file path in the server settings."
+            .to_owned()
+    } else if lower.contains("connection reset")
+        || lower.contains("connection closed by")
+        || lower.contains("broken pipe")
+    {
+        format!(
+            "The connection to {target} was closed unexpectedly.\n\n\
+             Possible causes: the remote server closed the session, an incompatible cipher/key \
+             exchange algorithm, or a network interruption."
+        )
+    } else {
+        format!(
+            "The SSH connection to {target} failed (exit code {exit_code}).\n\n\
+             Check the terminal output behind this dialog for details — verify the host address, \
+             port, credentials/key file, and network connection."
+        )
+    };
+
+    // Include the most relevant error line(s) from spawn_error or terminal output.
+    let detail = if !trimmed_spawn.is_empty() {
+        trimmed_spawn.to_owned()
+    } else {
+        let lines: Vec<&str> = output
+            .lines()
+            .map(str::trim)
+            .filter(|l| !l.is_empty())
+            .collect();
+        let start = lines.len().saturating_sub(4);
+        lines[start..].join("\n")
+    };
+
+    if detail.is_empty() {
+        Some(suggestion)
+    } else {
+        Some(format!("{suggestion}\n\nDetails:\n{detail}"))
+    }
+}
+
+/// The command that opens a server from the list (run by `/bin/sh -c` on Unix, as it is on
+/// Windows; see terminal.rs). Passes `-F <ssh_config>` when given so `~/.ssh/config` is not used.
+pub(crate) fn command(host: &Value, ssh_config: Option<&Path>) -> Option<String> {
+    let text = |key: &str| {
+        host.get(key)
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .unwrap_or("")
+    };
     let mut words = vec!["ssh".to_owned()];
+    if let Some(cfg) = ssh_config {
+        let _ = ensure_config(cfg);
+        words.extend(["-F".to_owned(), shell_quote(&cfg.to_string_lossy())]);
+    }
+    if host.get("fromSshConfig").and_then(Value::as_bool) == Some(true) {
+        let alias = text("name");
+        if alias.is_empty() || alias.starts_with('-') {
+            return None;
+        }
+        words.extend(["--".to_owned(), shell_quote(alias)]);
+        return Some(words.join(" "));
+    }
+    let address = text("host");
+    if address.is_empty() || address.starts_with('-') {
+        return None;
+    }
     let port = host.get("port").and_then(Value::as_u64).unwrap_or(0);
     if port > 0 && port <= 65535 && port != 22 {
         words.extend(["-p".to_owned(), port.to_string()]);
@@ -431,10 +948,10 @@ mod tests {
     #[test]
     fn builds_quoted_commands() {
         assert_eq!(
-            command(&json!({ "fromSshConfig": true, "name": "web" })).unwrap(),
+            command(&json!({ "fromSshConfig": true, "name": "web" }), None).unwrap(),
             "ssh -- web"
         );
-        assert!(command(&json!({ "fromSshConfig": true, "name": "-oProxyCommand=x" })).is_none());
+        assert!(command(&json!({ "fromSshConfig": true, "name": "-oProxyCommand=x" }), None).is_none());
         let own = json!({ "host": "h.example.com", "user": "me", "port": 2200,
                           "identityFile": "/keys/my key", "jump": "gw" });
         let quoted_key = if cfg!(windows) {
@@ -443,19 +960,54 @@ mod tests {
             "'/keys/my key'"
         };
         assert_eq!(
-            command(&own).unwrap(),
+            command(&own, None).unwrap(),
             format!("ssh -p 2200 -i {quoted_key} -J gw -l me -- h.example.com")
         );
         assert_eq!(
-            command(&json!({ "host": "x", "port": 22 })).unwrap(),
+            command(&json!({ "host": "x", "port": 22 }), None).unwrap(),
             "ssh -- x"
         );
         assert_eq!(
-            command(&json!({ "host": "x", "port": 99999 })).unwrap(),
+            command(&json!({ "host": "x", "port": 99999 }), None).unwrap(),
             "ssh -- x"
         );
-        assert!(command(&json!({ "host": "-oProxyCommand=x" })).is_none());
-        assert!(command(&json!({ "host": "" })).is_none());
+        assert!(command(&json!({ "host": "-oProxyCommand=x" }), None).is_none());
+        assert!(command(&json!({ "host": "" }), None).is_none());
+
+        // Passing an app-local ssh/config prepends `-F <path>`.
+        let dir = std::env::temp_dir().join(format!("tt-ssh-cfg-cmd-{}", std::process::id()));
+        let cfg = config_path(&dir.join("tenebraetermy.ini"));
+        let cmd = command(&json!({ "fromSshConfig": true, "name": "web" }), Some(&cfg)).unwrap();
+        assert!(cfg.is_file());
+        assert!(cmd.starts_with("ssh -F "));
+        assert!(cmd.ends_with(" -- web"));
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn creates_and_loads_app_ssh_config_only() {
+        let dir = std::env::temp_dir().join(format!("tt-ssh-appcfg-{}", std::process::id()));
+        let app_ini = dir.join("tenebraetermy.ini");
+        let store = store_path(&app_ini);
+        let cfg = config_path(&app_ini);
+        assert_eq!(cfg, dir.join("ssh").join("config"));
+
+        // First load creates the starter ssh/config and returns no hosts.
+        let initial = load(&store, &cfg);
+        assert!(cfg.is_file());
+        assert_eq!(initial["hosts"].as_array().unwrap().len(), 0);
+
+        // Adding a Host to app ssh/config shows up on load.
+        fs::write(&cfg, "Host appbox\n  HostName 10.1.2.3\n  User ops\n").unwrap();
+        let loaded = load(&store, &cfg);
+        let hosts = loaded["hosts"].as_array().unwrap();
+        assert_eq!(hosts.len(), 1);
+        assert_eq!(hosts[0]["name"], "appbox");
+        assert_eq!(hosts[0]["host"], "10.1.2.3");
+        assert_eq!(hosts[0]["user"], "ops");
+        assert_eq!(hosts[0]["fromSshConfig"], true);
+
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
@@ -478,5 +1030,95 @@ mod tests {
             json!([{ "id": "box", "name": "Box", "host": "box.lan", "group": "Home" }])
         );
         fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn wsl_ssh_commands_and_profile_filtering() {
+        assert!(!profile_supports_ssh("python.exe"));
+        assert!(!profile_supports_ssh("htop"));
+        assert!(!profile_supports_ssh("wsl.exe -e top"));
+        assert!(is_wsl_profile("wsl.exe -d Ubuntu --cd ~"));
+        assert!(!is_wsl_profile("pwsh.exe"));
+
+        let dir = std::env::temp_dir().join(format!("tt-ssh-wsl-{}", std::process::id()));
+        let cfg = config_path(&dir.join("tenebraetermy.ini"));
+
+        let host = json!({
+            "host": "srv.example.com",
+            "user": "deploy",
+            "port": 2222,
+            "identityFile": "~/.ssh/my key",
+            "jump": "bastion"
+        });
+        let cmd = command_for_profile(&host, r#"wsl.exe -d "Ubuntu 24.04" --cd ~"#, Some(&cfg)).unwrap();
+        assert!(cmd.starts_with(r#"wsl.exe -d "Ubuntu 24.04" -e sh -lc ""#));
+        assert!(cmd.contains("exec ssh -F "));
+        assert!(cmd.contains("wslpath '"));
+        assert!(cmd.contains("-p 2222 -i "));
+        assert!(cmd.contains("$HOME/"));
+        assert!(cmd.contains("'.ssh/my key'"));
+        assert!(cmd.contains("-J bastion -l deploy -- srv.example.com"));
+
+        // Windows key path gets converted via wslpath.
+        let win_key = json!({
+            "host": "box.lan",
+            "identityFile": r"C:\Users\me\.ssh\id_ed25519"
+        });
+        let cmd2 = command_for_profile(&win_key, "wsl.exe -d archlinux --cd ~", Some(&cfg)).unwrap();
+        assert!(cmd2.contains(r"wslpath 'C:\Users\me\.ssh\id_ed25519'"));
+
+        // App ssh/config alias inside WSL uses `-F` + `-- alias`.
+        let alias = json!({ "fromSshConfig": true, "name": "prod", "host": "10.0.0.5" });
+        let cmd3 = command_for_profile(&alias, "wsl.exe -d archlinux --cd ~", Some(&cfg)).unwrap();
+        assert!(cmd3.contains("exec ssh -F "));
+        assert!(cmd3.contains(" -- prod"));
+
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn diagnoses_ssh_failures() {
+        // Clean exit is not an error.
+        assert!(diagnose_failure(0, "", "", "Prod", "prod.lan", false, 500).is_none());
+        // Normal remote command failure after a long interactive session is not treated as an SSH failure.
+        assert!(diagnose_failure(1, "user@host:~$ false\nlogout", "", "Prod", "prod.lan", false, 30_000).is_none());
+        // Connection refused.
+        let refused = diagnose_failure(
+            255,
+            "ssh: connect to host prod.lan port 22: Connection refused",
+            "",
+            "Prod",
+            "prod.lan",
+            false,
+            1200,
+        )
+        .unwrap();
+        assert!(refused.contains("refused"));
+        assert!(refused.contains("sshd"));
+        // Missing ssh inside WSL.
+        let missing_wsl = diagnose_failure(
+            127,
+            "sh: 1: exec: ssh: not found",
+            "",
+            "Prod",
+            "prod.lan",
+            true,
+            400,
+        )
+        .unwrap();
+        assert!(missing_wsl.contains("openssh-client"));
+        // Bad permissions in WSL.
+        let perms = diagnose_failure(
+            255,
+            "WARNING: UNPROTECTED PRIVATE KEY FILE!\nPermissions 0777 for '/mnt/c/key' are too open.",
+            "",
+            "Prod",
+            "prod.lan",
+            true,
+            800,
+        )
+        .unwrap();
+        assert!(perms.contains("chmod 600"));
     }
 }

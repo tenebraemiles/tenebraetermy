@@ -424,11 +424,13 @@ ApplicationWindow {
     // `session`: a running terminal session moved from another window (see moveTabToNewWindow),
     // which the pane shows instead of starting a new shell.
     // `command`: run this instead of the profile's command (e.g. ssh, see SshPanel).
-    function createPane(page, directory, isRoot, profileId, session, command) {
+    // `sshInfo`: metadata for SSH panel connections so failures show a popup before closing.
+    function createPane(page, directory, isRoot, profileId, session, command, sshInfo) {
         // Parented to the tab page (also as QObject parent), so the pane lives as long as the tab
         // even while it moves between split views.
         const properties = { tabPage: page, directory: directory, profileId: profileId || "",
-                             movedSession: session || null, startCommand: command || "" };
+                             movedSession: session || null, startCommand: command || "",
+                             sshInfo: sshInfo || null };
         if (isRoot)
             properties["anchors.fill"] = page;
         return paneComponent.createObject(page, properties);
@@ -540,14 +542,14 @@ ApplicationWindow {
 
     // `directory` and `profileId` are for restoring a session; by default the new pane follows
     // the split one. Returns the new pane.
-    function splitPane(pane, orientation, directory, profileId, session, command) {
+    function splitPane(pane, orientation, directory, profileId, session, command, sshInfo) {
         if (!pane || !pane.tabPage)
             return null;
         const page = pane.tabPage;
         unzoom(page);
         if (directory === undefined)
             directory = settings.newTabsInCurrentDirectory ? pane.view.session.currentDirectory() : "";
-        const newPane = createPane(page, directory, false, profileId || pane.profileId, session, command);
+        const newPane = createPane(page, directory, false, profileId || pane.profileId, session, command, sshInfo);
         const owner = pane.ownerSplit;
         if (owner && owner.orientation === orientation) {
             // Same direction as the surrounding split: just add a neighbor.
@@ -1124,18 +1126,18 @@ ApplicationWindow {
             page.updateTitle();
     }
 
-    // How the first panes of tabs being created start, by tab uid: { session, command } (the tab page takes it).
+    // How the first panes of tabs being created start, by tab uid: { session, command, sshInfo } (the tab page takes it).
     property var pendingSessions: ({})
 
     // A new tab with the given profile (the default one if none is given), in `directory` if given.
     // `session`: a running session for the tab's first pane (see createPane).
-    function newTab(profileId, directory, session, command) {
+    function newTab(profileId, directory, session, command, sshInfo) {
         // New tabs can start in the current tab's folder.
         if (directory === undefined)
             directory = settings.newTabsInCurrentDirectory && currentView
                         ? currentView.session.currentDirectory() : "";
-        if (session || command)
-            pendingSessions[nextUid] = { session: session || null, command: command || "" };
+        if (session || command || sshInfo)
+            pendingSessions[nextUid] = { session: session || null, command: command || "", sshInfo: sshInfo || null };
         tabs.append({ uid: nextUid++, title: "", titleShort: "", titleShortest: "", customTitle: "",
                       directory: directory, profile: profileId || defaultProfileId, bell: false,
                       zoomed: false, attention: false });
@@ -1274,6 +1276,8 @@ ApplicationWindow {
             // SSH sessions reconnect when restored.
             if (item.startCommand !== "")
                 node.command = item.startCommand;
+            if (item.sshInfo)
+                node.sshInfo = item.sshInfo;
             if (release)
                 node.session = WindowHub.park(item.view.releaseSession());
             return node;
@@ -1364,7 +1368,7 @@ ApplicationWindow {
         const layouts = [];
         for (const tab of list) {
             const first = firstPaneOf(tab.tree);
-            newTab(first.profile || "", first.directory || "", first.session || null, first.command || "");
+            newTab(first.profile || "", first.directory || "", first.session || null, first.command || "", first.sshInfo || null);
             const index = tabs.count - 1;
             if (tab.customTitle) {
                 tabs.setProperty(index, "customTitle", String(tab.customTitle));
@@ -1426,7 +1430,7 @@ ApplicationWindow {
         for (let i = 1; i < node.children.length; ++i) {
             const first = firstPaneOf(node.children[i]);
             panes.push(splitPane(panes[i - 1], orientation, first.directory || "", first.profile || "",
-                                 first.session || null, first.command || ""));
+                                 first.session || null, first.command || "", first.sshInfo || null));
         }
         for (let i = 0; i < panes.length; ++i)
             buildTree(panes[i], node.children[i]);
@@ -2113,8 +2117,37 @@ ApplicationWindow {
         property var movedSession: null
         // Run instead of the profile's command (an SSH connection from the SSH panel).
         property string startCommand: ""
+        // SSH metadata ({ name, host, isWsl, startedAt }) for failure diagnosis on exit/spawn error.
+        property var sshInfo: null
+        property bool sshErrorHandled: false
         readonly property bool isTerminalPane: true
         readonly property alias view: view
+
+        function handleTermination(spawnErr) {
+            if (pane.sshErrorHandled)
+                return;
+            if (pane.sshInfo) {
+                const elapsed = Date.now() - (pane.sshInfo.startedAt || 0);
+                const code = view.session.exitCode();
+                const output = view.session.recentOutput(40);
+                const err = spawnErr || view.session.spawnError();
+                const diagnosis = window.helperSession.diagnoseSshFailure(
+                    code, output, err,
+                    pane.sshInfo.name || "", pane.sshInfo.host || "",
+                    !!pane.sshInfo.isWsl, elapsed);
+                if (diagnosis !== "") {
+                    pane.sshErrorHandled = true;
+                    if (pane.tabPage && pane.tabPage.index >= 0 && pane.tabPage.index < tabs.count)
+                        tabBar.currentIndex = pane.tabPage.index;
+                    const target = pane.sshInfo.name || pane.sshInfo.host || "Server";
+                    confirmDialog.showAlert("SSH Connection Failed — " + target, diagnosis,
+                                            "Close", "dialog-close",
+                                            () => { if (pane && pane.tabPage) window.closePane(pane); });
+                    return;
+                }
+            }
+            Qt.callLater(window.closePane, pane);
+        }
 
         // Visual bell.
         function flash() {
@@ -2194,9 +2227,11 @@ ApplicationWindow {
                         pane.profileId = profile.id;
                         window.applySettingsTo(view, profile);
                         if (session.hasExited())
-                            Qt.callLater(window.closePane, pane);
+                            pane.handleTermination("");
                         return;
                     }
+                    if (pane.sshInfo)
+                        pane.sshInfo = Object.assign({}, pane.sshInfo, { startedAt: Date.now() });
                     window.initialize(session);
                     const profile = window.profileById(pane.profileId);
                     pane.profileId = profile.id;
@@ -2209,7 +2244,8 @@ ApplicationWindow {
                 Connections {
                     target: view.session
                     function onTitleChanged() { pane.tabPage.updateTitle() }
-                    function onExited() { Qt.callLater(window.closePane, pane) }
+                    function onExited() { pane.handleTermination("") }
+                    function onSpawnFailed(error) { pane.handleTermination(error) }
                     function onActionRequested(action) { window.runAction(action, pane) }
                     function onBell() { window.ringBell(pane) }
                     function onCommandFinished(status, seconds) {
@@ -2565,8 +2601,9 @@ ApplicationWindow {
 
     // --- SSH session manager: a panel beside the terminals, on the left or the right ----------
     // It slides in from its side (left to right on the left, right to left on the right) at the
-    // speed set in Settings, or appears at once. The servers come from ~/.ssh/config and from the
-    // list kept here (src/ssh_hosts.rs).
+    // speed set in Settings, or appears at once. The servers come from Tenebraetermy's own
+    // ssh/config file (inside the application configuration directory) and from the list kept
+    // here (src/ssh_hosts.rs).
     Item {
         id: sshPanel
 
@@ -2577,6 +2614,19 @@ ApplicationWindow {
         // The part on screen: the panel moves in from its side as this grows.
         property real shownWidth: open ? fullWidth : 0
         property var hosts: []
+        readonly property string configPath: window.helperSession.sshConfigPath()
+
+        // TerminalView handles shortcuts while a terminal has focus; when focus is inside the SSH
+        // panel (e.g. searchBox or hostList) or elsewhere in the window, handle the toggle here.
+        Shortcut {
+            sequences: (window.shortcutMap["ssh-panel"] || []).filter(s => s)
+            enabled: (!window.currentView || !window.currentView.activeFocus)
+                     && !hostEditor.visible && !confirmDialog.visible
+                     && !renameDialog.visible && !window.settingsOpen
+                     && !aboutDialogLoader.active
+            context: Qt.WindowShortcut
+            onActivated: sshPanel.toggle()
+        }
 
         Behavior on shownWidth {
             enabled: settings.sshPanelAnimate && !sshPanel.resizing
@@ -2638,19 +2688,46 @@ ApplicationWindow {
             return h.fromSshConfig ? text + " · ssh config" : text;
         }
 
+        function commandForHost(h) {
+            const profileId = window.profiles.some(p => p.id === h.profile) ? h.profile : "";
+            const profile = window.profileById(profileId || window.defaultProfileId);
+            const profileCmd = profile ? (profile.command || "") : "";
+            return {
+                command: window.helperSession.sshCommandForProfile(JSON.stringify(h), profileCmd),
+                profileId: profileId,
+                isWsl: window.helperSession.isWslProfile(profileCmd)
+            };
+        }
+
         // Open a server: "tab", "split" (beside the focused pane) or "window".
         function connect(h, where) {
-            const command = window.helperSession.sshCommand(JSON.stringify(h));
-            if (command === "")
+            const info = commandForHost(h);
+            if (info.command === "") {
+                confirmDialog.showAlert(
+                    "SSH Connection Failed",
+                    "Could not build an SSH command for “" + (h.name || h.host || "server")
+                    + "”. Check that the host address is valid.",
+                    "Close", "dialog-close", null);
                 return;
-            const profile = window.profiles.some(p => p.id === h.profile) ? h.profile : "";
+            }
+            const sshInfo = {
+                name: h.name || h.host || "",
+                host: h.host || h.name || "",
+                isWsl: info.isWsl,
+                startedAt: Date.now()
+            };
             if (where === "split" && window.currentPane) {
-                window.splitPane(window.currentPane, Qt.Horizontal, "", profile, null, command);
+                window.splitPane(window.currentPane, Qt.Horizontal, "", info.profileId, null, info.command, sshInfo);
             } else if (where === "window") {
-                WindowHub.openWindow({ startTabs: [{ customTitle: h.name, tree: { directory: "", profile: profile, command: command } }],
-                                       startWidth: window.width, startHeight: window.height });
+                WindowHub.openWindow({
+                    startTabs: [{
+                        customTitle: h.name,
+                        tree: { directory: "", profile: info.profileId, command: info.command, sshInfo: sshInfo }
+                    }],
+                    startWidth: window.width, startHeight: window.height
+                });
             } else {
-                window.newTab(profile, "", null, command);
+                window.newTab(info.profileId, "", null, info.command, sshInfo);
                 window.setCustomTitle(tabs.count - 1, h.name);
             }
         }
@@ -2700,7 +2777,7 @@ ApplicationWindow {
                         onClicked: sshPanel.load()
                         ToolTip.visible: hovered
                         ToolTip.delay: 600
-                        ToolTip.text: "Reload (also ~/.ssh/config)"
+                        ToolTip.text: "Reload (also Tenebraetermy's ssh/config)"
                     }
                     ToolButton {
                         icon.name: "dialog-close"
@@ -2800,7 +2877,7 @@ ApplicationWindow {
                         wrapMode: Text.Wrap
                         opacity: 0.7
                         text: sshPanel.hosts.length === 0
-                              ? "No servers yet. Add one with +, or list them in ~/.ssh/config."
+                              ? "No servers yet. Add one with +, or edit " + sshPanel.configPath + "."
                               : "No servers match."
                     }
                 }
@@ -2879,23 +2956,24 @@ ApplicationWindow {
         MenuItem {
             text: "&Copy SSH Command"
             icon.name: "edit-copy"
-            onTriggered: window.helperSession.copyText(window.helperSession.sshCommand(JSON.stringify(hostMenu.host)))
+            onTriggered: window.helperSession.copyText(sshPanel.commandForHost(hostMenu.host).command)
         }
         MenuSeparator {}
         MenuItem {
             text: "&Remove"
             icon.name: "edit-delete"
-            // ~/.ssh/config entries are changed in that file.
+            // Tenebraetermy ssh/config entries are changed in that file.
             enabled: !hostMenu.host.fromSshConfig
             onTriggered: sshPanel.remove(hostMenu.host)
         }
     }
 
-    // Add or edit a server. Servers from ~/.ssh/config only get their notes edited here.
+    // Add or edit a server. Servers from Tenebraetermy's ssh/config only get their notes edited here.
     Dialog {
         id: hostEditor
         property var original: null
         property bool isNew: true
+        property var sshProfiles: []
         readonly property bool fromConfig: original !== null && original.fromSshConfig === true
 
         title: isNew ? "Add Server" : "Edit Server"
@@ -2918,7 +2996,8 @@ ApplicationWindow {
             jumpField.text = v.jump || "";
             groupField.text = v.group || "";
             descriptionField.text = v.description || "";
-            const profileIndex = window.profiles.findIndex(p => p.id === v.profile);
+            sshProfiles = window.profiles.filter(p => window.helperSession.profileSupportsSsh(p.command || ""));
+            const profileIndex = sshProfiles.findIndex(p => p.id === v.profile);
             profileBox.currentIndex = profileIndex + 1;
             open();
             (fromConfig ? groupField : hostNameField).forceActiveFocus();
@@ -2935,7 +3014,7 @@ ApplicationWindow {
                 jump: jumpField.text.trim(),
                 group: groupField.text.trim(),
                 description: descriptionField.text.trim(),
-                profile: profileBox.currentIndex > 0 ? window.profiles[profileBox.currentIndex - 1].id : ""
+                profile: profileBox.currentIndex > 0 ? hostEditor.sshProfiles[profileBox.currentIndex - 1].id : ""
             });
             if (isNew) {
                 entry.id = "host-" + Date.now().toString(36);
@@ -3015,7 +3094,7 @@ ApplicationWindow {
                     Component.onCompleted: window.usePlainPopupBackground(popup)
                     id: profileBox
                     Layout.fillWidth: true
-                    model: ["Default profile"].concat(window.profiles.map(p => p.name))
+                    model: ["Default profile"].concat(hostEditor.sshProfiles.map(p => p.name))
                 }
                 Label { text: "Description:"; Layout.alignment: Qt.AlignTop }
                 ScrollView {
@@ -3035,7 +3114,7 @@ ApplicationWindow {
                     wrapMode: Text.Wrap
                     opacity: 0.7
                     text: hostEditor.fromConfig
-                          ? "From ~/.ssh/config: change the connection there. The group, profile and description are kept here."
+                          ? "From " + sshPanel.configPath + ": change the connection there. The group, profile and description are kept here."
                           : "Passwords and passphrases are never stored: ssh asks for them, or uses your ssh-agent."
                 }
             }
@@ -3149,7 +3228,7 @@ ApplicationWindow {
                 Component.onCompleted: {
                     const start = window.pendingSessions[uid] || {};
                     delete window.pendingSessions[uid];
-                    root = window.createPane(page, page.directory, true, page.profile, start.session, start.command);
+                    root = window.createPane(page, page.directory, true, page.profile, start.session, start.command, start.sshInfo);
                     activePane = root;
                 }
             }
@@ -3189,6 +3268,8 @@ ApplicationWindow {
         property string acceptIcon: ""
         property var acceptAction: null
         property var rejectAction: null
+        property var dismissAction: null
+        property var pendingAlerts: []
         property bool showCancel: true
 
         function ask(heading, text, buttonText, buttonIcon, onAccept, onReject) {
@@ -3198,14 +3279,34 @@ ApplicationWindow {
             acceptIcon = buttonIcon;
             acceptAction = onAccept;
             rejectAction = onReject;
+            dismissAction = null;
             showCancel = onAccept !== null || onReject !== null;
             confirmButtonBox.syncCancelButton(showCancel);
             open();
         }
 
+        function showAlert(heading, text, buttonText, buttonIcon, onDismiss) {
+            if (visible) {
+                pendingAlerts.push({ heading: heading, text: text, buttonText: buttonText,
+                                     buttonIcon: buttonIcon, onDismiss: onDismiss });
+                return;
+            }
+            title = heading;
+            message = text;
+            acceptText = buttonText;
+            acceptIcon = buttonIcon;
+            acceptAction = null;
+            rejectAction = null;
+            dismissAction = onDismiss || null;
+            showCancel = false;
+            confirmButtonBox.syncCancelButton(false);
+            open();
+        }
+
         parent: Overlay.overlay
         anchors.centerIn: parent
-        width: Math.min(480, window.width - 40)
+        width: Math.min(520, window.width - 40)
+        height: Math.min(implicitHeight, Math.max(180, window.height - 40))
         modal: true
         focus: true
 
@@ -3220,12 +3321,34 @@ ApplicationWindow {
             acceptAction = rejectAction = null;
             if (action) action();
         }
-        onClosed: if (window.currentView && !window.settingsOpen) window.currentView.forceActiveFocus()
+        onClosed: {
+            const dismiss = dismissAction;
+            dismissAction = null;
+            if (dismiss)
+                Qt.callLater(dismiss);
+            if (pendingAlerts.length > 0) {
+                const next = pendingAlerts.shift();
+                Qt.callLater(() => confirmDialog.showAlert(next.heading, next.text, next.buttonText,
+                                                           next.buttonIcon, next.onDismiss));
+            } else if (window.currentView && !window.settingsOpen) {
+                window.currentView.forceActiveFocus();
+            }
+        }
 
-        Label {
-            width: parent.width
-            wrapMode: Text.WordWrap
-            text: confirmDialog.message
+        ScrollView {
+            id: confirmScroll
+            anchors.fill: parent
+            clip: true
+            contentWidth: availableWidth
+            implicitHeight: confirmLabel.implicitHeight
+
+            Label {
+                id: confirmLabel
+                width: confirmScroll.availableWidth
+                       - (confirmScroll.ScrollBar.vertical.visible ? confirmScroll.ScrollBar.vertical.width + 4 : 0)
+                wrapMode: Text.WordWrap
+                text: confirmDialog.message
+            }
         }
 
         footer: DialogButtonBox {
