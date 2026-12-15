@@ -118,6 +118,9 @@ from the info button on the tab bar: version, graphics backend, Qt/OS details, l
 **Copy System Info** button). Hold Shift in apps that use the mouse, like vim or htop. Middle click
 pastes from the clipboard.
 
+![About Tenebraetermy dialog showing version, active Vulkan graphics backend, Qt and OS details,
+project links, and Copy System Info](docs/screenshots/about.png)
+
 **Links** are underlined when you point at them: web addresses (`https://`, `ftp://`, `mailto:`,
 `file:`…) in the text, and links programs set themselves (OSC 8 hyperlinks, e.g. from
 `ls --hyperlink`, gcc or systemd). **Ctrl+click** opens a link with your desktop's default
@@ -170,22 +173,29 @@ terminals: on the left by default, or on the right (Settings → Tabs & Panes). 
 side; the length of the animation can be set, or the animation turned off. Drag its edge to make it
 wider.
 
-It lists the servers from your `~/.ssh/config` (each `Host` alias, opened with `ssh <alias>`, so
-all its options apply) and the ones you add with **+**: name, host, user, port, key file, jump
-host, group, description and the profile to open it with (e.g. a red theme for production).
+It lists the servers from Tenebraetermy's own `ssh/config` (each `Host` alias, opened with
+`ssh -F <config> <alias>`, so all its options apply without reading or modifying `~/.ssh/config`)
+and the ones you add with **+**: name, host, user, port, key file, jump host, group, SSH warnings
+handling, description and the SSH-capable profile to open it with (e.g. a red theme for production,
+or a WSL profile on Windows to connect through WSL with automatic `wslpath` key conversion).
 Servers are grouped, searchable (type, then Enter connects to the first match), and the description
 shows as a tooltip. Double-click or Enter opens a server in a new tab; right-click to open it in a
 split or a new window, edit, duplicate, copy its `ssh` command or remove it. Restored sessions
 reconnect.
 
-Your `~/.ssh/config` is only read: for its servers, Tenebraetermy keeps just the group,
-description and profile. The rest is stored in `~/.config/tenebraetermy/ssh-hosts.json`, and only
-the path to a key: never passwords, passphrases or keys (ssh asks for them, or uses your
-ssh-agent).
+If an SSH connection fails, the pane stays open behind an error dialog with suggested causes and
+fixes. For non-fatal OpenSSH warnings (such as non-post-quantum key exchange or weak crypto),
+Tenebraetermy prompts whether to **Continue Anyway** or **Cancel**, with a **Remember my answer for
+this server** option that can be changed anytime via **SSH warnings** in **Edit Server**.
+
+Tenebraetermy creates and uses `~/.config/tenebraetermy/ssh/config` (`%APPDATA%\tenebraetermy\ssh\config`
+on Windows) for aliases, keeping only their group, profile, warning preference and description in
+`ssh-hosts.json` alongside servers added in the panel. Only the path to a key is stored: never
+passwords, passphrases or keys (ssh asks for them, or uses your ssh-agent).
 
 | The panel | Adding or editing a server |
 | --- | --- |
-| [![The SSH Sessions panel on the left: servers grouped as Home and Stellar, three of them from ~/.ssh/config](docs/screenshots/ssh-sessions.png)](docs/screenshots/ssh-sessions.png) | [![Edit Server: name, host, user, port, key file, jump host, group, profile and description](docs/screenshots/ssh-server-editor.png)](docs/screenshots/ssh-server-editor.png) |
+| [![The SSH Sessions panel on the left: servers grouped as Home and Stellar, three of them from ssh/config](docs/screenshots/ssh-sessions.png)](docs/screenshots/ssh-sessions.png) | [![Edit Server: name, host, user, port, key file, jump host, group, profile, SSH warnings and description](docs/screenshots/ssh-server-editor.png)](docs/screenshots/ssh-server-editor.png) |
 
 ![The SSH Sessions panel on the right side, with the right-click menu of a server: open in a new
 tab, a split or a new window, edit, duplicate, copy the ssh command or
@@ -235,8 +245,8 @@ foot, Ghostty):
   typing keeps reaching the terminal; a combination assigned to a new action is removed from the old
   one; **Restore Default Shortcuts** brings back the built-in set
 
-*Profile* — these pages edit one profile, chosen at the top of each page (Settings opened from a
-terminal's right-click menu starts with that terminal's profile):
+*Profile* — these pages edit one profile, chosen at the top of each page (**Edit Current Profile…**
+in a terminal's right-click menu jumps straight here with that terminal's profile):
 
 - **Appearance** — a live preview drawn by the terminal's own renderer (so it looks exactly like
   the terminal); **Font**: family (installed monospace fonts), size in points (matching other
@@ -341,10 +351,10 @@ test "$TERM_PROGRAM" = tenebraetermy; and source ~/.local/share/tenebraetermy/sh
 
 On Windows, PowerShell (7 or Windows PowerShell) gets it automatically: a tab whose command is
 empty or just `pwsh`/`powershell` loads the script after your profile, so prompt themes such as
-oh-my-posh keep working. WSL tabs (a command like `wsl.exe -d Ubuntu`) get it as well, for bash
-and fish: the tab starts your login shell with the script loaded after your own start-up files
-(zsh users add the zsh line below to `~/.zshrc` inside WSL). oh-my-posh keep working. To use it elsewhere (e.g. `pwsh -NoProfile`, which is left as it is), add
-to the end of your profile (`notepad $PROFILE`):
+oh-my-posh keep working. WSL tabs (a command like `wsl.exe -d Ubuntu`) get it as well, for bash,
+zsh and fish: the tab starts your login shell with the script loaded after your own start-up files.
+To use it elsewhere (e.g. `pwsh -NoProfile`, which is left as it is), add to the end of your
+profile (`notepad $PROFILE`):
 
 ```powershell
 if ($env:TERM_PROGRAM -eq 'tenebraetermy') { . C:\path\to\tenebraetermy\shell-integration\tenebraetermy.ps1 }
@@ -422,7 +432,7 @@ previous / next match, wrapping around; **Esc** closes the search.
 | `src/font.rs`, `atlas.rs`, `boxdraw.rs` | Fonts, glyph atlas packing, procedural box drawing |
 | `src/colors.rs`         | Color themes and color resolution                              |
 | `src/shortcuts.rs`      | Configurable shortcut actions and their defaults               |
-| `src/ssh_hosts.rs`      | SSH sessions: `~/.ssh/config` hosts, saved servers, ssh command |
+| `src/ssh_hosts.rs`      | SSH sessions: isolated `ssh/config` hosts, saved servers, ssh command |
 | `shaders/`              | GLSL shaders, compiled by `qsb` at build time                  |
 | `assets/`               | App icon (detailed + small-size SVG), `.desktop` entry          |
 | `scripts/install-user.sh` | Per-user install of binary, icons and launcher entry         |
@@ -440,6 +450,7 @@ Defaults below; the application shortcuts can be changed in **Settings → Keybo
 | Keys                           | Action                          |
 | ------------------------------ | ------------------------------- |
 | Ctrl+Shift+T                   | New tab                         |
+| Right click on New Tab button  | Choose a profile for the new tab |
 | Ctrl+Shift+N                   | New window                      |
 | Ctrl+Shift+H                   | SSH sessions panel              |
 | Ctrl+Shift+W                   | Close tab                       |
@@ -463,7 +474,7 @@ Defaults below; the application shortcuts can be changed in **Settings → Keybo
 | Ctrl+Shift+X                   | Close pane                      |
 | Ctrl+Shift+Z                   | Zoom pane (toggle)              |
 | Alt+Left/Right/Up/Down         | Focus the pane in that direction |
-| Right click                    | Context menu (copy, paste, split, find, settings) |
+| Right click                    | Context menu (copy, paste, new tab, split, find, edit profile, settings, about) |
 | Middle click                   | Paste clipboard                 |
 | Double / triple click          | Select word / line              |
 | Ctrl+drag                      | Block selection                 |
@@ -487,7 +498,7 @@ contributors.
 | ↳ [fontdb](https://github.com/RazrFalcon/fontdb), [swash](https://github.com/dfrg/swash), [HarfRust](https://github.com/harfbuzz/harfrust), [fontations](https://github.com/googlefonts/fontations) | Font database, glyph rendering, shaping, font parsing (used by cosmic-text) | Yevhenii Reizner; Chad Brokaw; the HarfBuzz project; Google Fonts | MIT / MIT or Apache-2.0 |
 | [CXX-Qt](https://github.com/KDAB/cxx-qt) | Bridge between Rust and Qt/QML | KDAB | MIT or Apache-2.0 |
 | [CXX](https://github.com/dtolnay/cxx) | Safe Rust/C++ interoperability | David Tolnay | MIT or Apache-2.0 |
-| [serde](https://serde.rs) and [serde_json](https://github.com/serde-rs/json) | Theme files | Erick Tryzelaar, David Tolnay | MIT or Apache-2.0 |
+| [serde](https://serde.rs) and [serde_json](https://github.com/serde-rs/json) | Theme, profile and SSH host files | Erick Tryzelaar, David Tolnay | MIT or Apache-2.0 |
 | [regex](https://github.com/rust-lang/regex) (regex-automata) | Regular expressions for search (used by alacritty_terminal) | Andrew Gallant and the Rust project | MIT or Apache-2.0 |
 | [libc](https://github.com/rust-lang/libc), [log](https://github.com/rust-lang/log), [env_logger](https://github.com/rust-cli/env_logger) | System calls, logging | The Rust project, rust-cli | MIT or Apache-2.0 |
 
