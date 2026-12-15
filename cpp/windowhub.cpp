@@ -3,16 +3,86 @@
 #include <QtCore/QCoreApplication>
 #include <QtCore/QDebug>
 #include <QtCore/QFileInfo>
+#include <QtCore/QOperatingSystemVersion>
 #include <QtCore/QSettings>
 #include <QtCore/QSysInfo>
 #include <QtCore/QTimer>
+#include <QtCore/QUrl>
 #include <QtGui/QGuiApplication>
+#include <QtGui/QImageReader>
 #include <QtQml/QQmlComponent>
 #include <QtQml/QQmlContext>
 #include <QtQml/QQmlEngine>
 #include <QtQuick/QQuickWindow>
 #include <QtQuick/QSGRendererInterface>
 #include <QtQuickControls2/QQuickStyle>
+
+#ifdef TENEBRAETERMY_KF6_COREADDONS
+#include <KAboutData>
+#include <kcoreaddons_version.h>
+#endif
+#ifdef TENEBRAETERMY_KF6_WINDOWSYSTEM
+#include <KWindowEffects>
+#endif
+
+#ifdef Q_OS_WIN
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#include <dwmapi.h>
+
+namespace {
+constexpr DWORD kDwmwaSystemBackdropType = 38;
+constexpr int kDwmsbtNone = 1;
+constexpr int kDwmsbtTransientWindow = 3; // Acrylic backdrop on Windows 11 22H2+
+
+struct WinAccentPolicy {
+    int accentState;
+    int accentFlags;
+    int gradientColor;
+    int animationId;
+};
+
+struct WinCompositionAttribData {
+    int attribute;
+    void *data;
+    SIZE_T sizeOfData;
+};
+
+using SetWindowCompositionAttributeFn = BOOL(WINAPI *)(HWND, WinCompositionAttribData *);
+
+void applyWindowsBlur(QWindow *window, bool enabled)
+{
+    if (!window)
+        return;
+    const HWND hwnd = reinterpret_cast<HWND>(window->winId());
+    if (!hwnd)
+        return;
+    // Windows 11 22H2+: official DWM Acrylic backdrop.
+    const int backdrop = enabled ? kDwmsbtTransientWindow : kDwmsbtNone;
+    if (SUCCEEDED(DwmSetWindowAttribute(hwnd, kDwmwaSystemBackdropType, &backdrop, sizeof(backdrop))))
+        return;
+    // Fallback for Windows 10 / earlier Windows 11 builds.
+    static const auto setAttr = []() -> SetWindowCompositionAttributeFn {
+        if (HMODULE user32 = GetModuleHandleW(L"user32.dll")) {
+            return reinterpret_cast<SetWindowCompositionAttributeFn>(
+                GetProcAddress(user32, "SetWindowCompositionAttribute"));
+        }
+        return nullptr;
+    }();
+    if (!setAttr)
+        return;
+    WinAccentPolicy policy{};
+    policy.accentState = enabled ? 3 : 0; // ACCENT_ENABLE_BLURBEHIND : ACCENT_DISABLED
+    WinCompositionAttribData data{19, &policy, sizeof(policy)}; // WCA_ACCENT_POLICY
+    setAttr(hwnd, &data);
+}
+}
+#endif
 
 WindowHub::WindowHub(QObject *parent)
     : QObject(parent)
@@ -145,14 +215,180 @@ QVariantMap WindowHub::aboutInfo(QObject *window) const
         graphicsApi = QStringLiteral("Default");
         break;
     }
+    QStringList kf6Modules;
+#ifdef TENEBRAETERMY_KF6_COREADDONS
+    kf6Modules << QStringLiteral("KCoreAddons");
+#endif
+#ifdef TENEBRAETERMY_KF6_WINDOWSYSTEM
+    kf6Modules << QStringLiteral("KWindowSystem");
+#endif
+#ifdef TENEBRAETERMY_KF6_NOTIFICATIONS
+    kf6Modules << QStringLiteral("KNotifications");
+#endif
+#ifdef TENEBRAETERMY_KF6_CRASH
+    kf6Modules << QStringLiteral("KCrash");
+#endif
+#ifdef TENEBRAETERMY_KF6_ICONTHEMES
+    kf6Modules << QStringLiteral("KIconThemes");
+#endif
+#ifdef TENEBRAETERMY_KDE
+    kf6Modules << QStringLiteral("KGlobalAccel") << QStringLiteral("LayerShellQt");
+#endif
+
+    QString kf6Version;
+    QString description = QStringLiteral("GPU-accelerated terminal emulator");
+    QString copyrightText = QStringLiteral("Copyright © 2026 The Tenebraetermy contributors");
+    QString homepage = QStringLiteral("https://github.com/tenebraemiles/tenebraetermy");
+#ifdef TENEBRAETERMY_KF6_COREADDONS
+    kf6Version = QStringLiteral(KCOREADDONS_VERSION_STRING);
+    const KAboutData about = KAboutData::applicationData();
+    if (!about.shortDescription().isEmpty())
+        description = about.shortDescription();
+    if (!about.copyrightStatement().isEmpty())
+        copyrightText = about.copyrightStatement();
+    if (!about.homepage().isEmpty())
+        homepage = about.homepage();
+#endif
+
     return {
         {QStringLiteral("version"), QCoreApplication::applicationVersion()},
+        {QStringLiteral("description"), description},
+        {QStringLiteral("copyright"), copyrightText},
+        {QStringLiteral("homepage"), homepage},
         {QStringLiteral("qtVersion"), QString::fromLatin1(qVersion())},
+        {QStringLiteral("kf6Version"), kf6Version},
+        {QStringLiteral("kf6Modules"), kf6Modules.join(QStringLiteral(", "))},
+        {QStringLiteral("blurAvailable"), blurSupported()},
         {QStringLiteral("platform"), QGuiApplication::platformName()},
         {QStringLiteral("style"), QQuickStyle::name()},
         {QStringLiteral("graphicsApi"), graphicsApi},
         {QStringLiteral("os"), QSysInfo::prettyProductName()},
         {QStringLiteral("arch"), QSysInfo::currentCpuArchitecture()},
         {QStringLiteral("configDir"), QFileInfo(QSettings().fileName()).absolutePath()},
+    };
+}
+
+bool WindowHub::blurSupported() const
+{
+#ifdef TENEBRAETERMY_KF6_WINDOWSYSTEM
+    return KWindowEffects::isEffectAvailable(KWindowEffects::BlurBehind);
+#elif defined(Q_OS_WIN)
+    return QOperatingSystemVersion::current() >= QOperatingSystemVersion::Windows10;
+#else
+    return false;
+#endif
+}
+
+void WindowHub::setWindowBlur(QObject *window, bool enabled)
+{
+    auto *quickWindow = qobject_cast<QWindow *>(window);
+    if (!quickWindow)
+        return;
+    const auto it = m_blurState.constFind(quickWindow);
+    if (it != m_blurState.constEnd() && it.value() == enabled)
+        return;
+    if (it == m_blurState.constEnd()) {
+        connect(quickWindow, &QObject::destroyed, this, [this, quickWindow] {
+            m_blurState.remove(quickWindow);
+        });
+    }
+    m_blurState.insert(quickWindow, enabled);
+#ifdef TENEBRAETERMY_KF6_WINDOWSYSTEM
+    KWindowEffects::enableBlurBehind(quickWindow, enabled);
+#elif defined(Q_OS_WIN)
+    applyWindowsBlur(quickWindow, enabled);
+#else
+    Q_UNUSED(enabled);
+#endif
+}
+
+QVariantMap WindowHub::validateBackgroundImage(const QString &pathOrUrl) const
+{
+    constexpr qint64 kMaxFileBytes = 32LL * 1024 * 1024;
+    constexpr int kMaxDimension = 8192;
+    constexpr qint64 kMaxPixels = 33554432LL; // 32 megapixels (~128 MiB max uncompressed RGBA)
+
+    const QString trimmed = pathOrUrl.trimmed();
+    if (trimmed.isEmpty()) {
+        return {
+            {QStringLiteral("valid"), false},
+            {QStringLiteral("error"), QString()},
+            {QStringLiteral("path"), QString()},
+            {QStringLiteral("url"), QString()},
+        };
+    }
+
+    QString localPath;
+    if (trimmed.contains(QStringLiteral("://"))) {
+        const QUrl parsed(trimmed);
+        if (!parsed.isValid() || !parsed.isLocalFile()) {
+            return {
+                {QStringLiteral("valid"), false},
+                {QStringLiteral("error"), QStringLiteral("Only local image files are allowed.")},
+            };
+        }
+        localPath = parsed.toLocalFile();
+    } else {
+        localPath = trimmed;
+    }
+
+    if (localPath.startsWith(QStringLiteral("//")) || localPath.startsWith(QStringLiteral("\\\\"))) {
+        return {
+            {QStringLiteral("valid"), false},
+            {QStringLiteral("error"), QStringLiteral("Network paths are not allowed for background images.")},
+        };
+    }
+
+    const QFileInfo info(localPath);
+    if (!info.exists() || !info.isFile() || !info.isReadable()) {
+        return {
+            {QStringLiteral("valid"), false},
+            {QStringLiteral("error"), QStringLiteral("Image file could not be read.")},
+        };
+    }
+    if (info.size() <= 0 || info.size() > kMaxFileBytes) {
+        return {
+            {QStringLiteral("valid"), false},
+            {QStringLiteral("error"), QStringLiteral("Image file must be smaller than 32 MiB.")},
+        };
+    }
+
+    const QString canonical = info.canonicalFilePath();
+    if (canonical.isEmpty()) {
+        return {
+            {QStringLiteral("valid"), false},
+            {QStringLiteral("error"), QStringLiteral("Image path could not be resolved.")},
+        };
+    }
+
+    // Header-only probe: verifies image format and bounds dimensions without allocating pixels.
+    QImageReader reader(canonical);
+    reader.setAutoTransform(true);
+    if (!reader.canRead()) {
+        return {
+            {QStringLiteral("valid"), false},
+            {QStringLiteral("error"), QStringLiteral("Unsupported or corrupted image format.")},
+        };
+    }
+    const QSize size = reader.size();
+    if (size.isValid()) {
+        const qint64 pixels = static_cast<qint64>(size.width()) * static_cast<qint64>(size.height());
+        if (size.width() <= 0 || size.height() <= 0
+            || size.width() > kMaxDimension || size.height() > kMaxDimension
+            || pixels > kMaxPixels) {
+            return {
+                {QStringLiteral("valid"), false},
+                {QStringLiteral("error"), QStringLiteral("Image dimensions exceed the 8192×8192 / 32 MP limit.")},
+            };
+        }
+    }
+
+    return {
+        {QStringLiteral("valid"), true},
+        {QStringLiteral("error"), QString()},
+        {QStringLiteral("path"), canonical},
+        {QStringLiteral("url"), QUrl::fromLocalFile(canonical).toString()},
+        {QStringLiteral("width"), size.width()},
+        {QStringLiteral("height"), size.height()},
     };
 }

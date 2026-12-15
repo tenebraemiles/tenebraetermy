@@ -75,6 +75,11 @@ private:
     QString m_lastKey;
 };
 }
+#elif defined(TENEBRAETERMY_KF6_NOTIFICATIONS)
+#include <KNotification>
+#ifdef TENEBRAETERMY_KF6_WINDOWSYSTEM
+#include <KWindowSystem>
+#endif
 #else
 #include <QtDBus/QDBusConnection>
 #include <QtDBus/QDBusMessage>
@@ -92,7 +97,7 @@ const QString interface = QStringLiteral("org.freedesktop.Notifications");
 DesktopNotifications::DesktopNotifications(QObject *parent)
     : QObject(parent)
 {
-#ifndef Q_OS_WIN
+#if !defined(Q_OS_WIN) && !defined(TENEBRAETERMY_KF6_NOTIFICATIONS)
     QDBusConnection bus = QDBusConnection::sessionBus();
     bus.connect(service, path, interface, QStringLiteral("ActionInvoked"), this,
                 SLOT(onActionInvoked(uint, QString)));
@@ -109,6 +114,29 @@ DesktopNotifications::DesktopNotifications(QObject *parent)
 void DesktopNotifications::notify(const QString &key, const QString &title, const QString &body)
 {
     SharedTray::instance()->show(this, key, title, body);
+}
+#elif defined(TENEBRAETERMY_KF6_NOTIFICATIONS)
+void DesktopNotifications::notify(const QString &key, const QString &title, const QString &body)
+{
+    auto *notification = new KNotification(QStringLiteral("notification"), KNotification::CloseOnTimeout, this);
+    notification->setComponentName(QStringLiteral("tenebraetermy"));
+    notification->setIconName(QStringLiteral("tenebraetermy"));
+    notification->setTitle(title);
+    // Plasma renders notification bodies with StyledText: escape HTML to prevent markup injection
+    // from untrusted terminal titles or program output.
+    notification->setText(body.toHtmlEscaped());
+    auto *action = notification->addDefaultAction(QStringLiteral("Show"));
+    connect(action, &KNotificationAction::activated, this, [this, notification, key] {
+        const QString token = notification->xdgActivationToken();
+        if (!token.isEmpty()) {
+            qputenv("XDG_ACTIVATION_TOKEN", token.toUtf8());
+#ifdef TENEBRAETERMY_KF6_WINDOWSYSTEM
+            KWindowSystem::setCurrentXdgActivationToken(token);
+#endif
+        }
+        Q_EMIT activated(key);
+    });
+    notification->sendEvent();
 }
 #else
 void DesktopNotifications::notify(const QString &key, const QString &title, const QString &body)
@@ -141,7 +169,7 @@ void DesktopNotifications::notify(const QString &key, const QString &title, cons
 }
 #endif
 
-#ifdef Q_OS_WIN
+#if defined(Q_OS_WIN) || defined(TENEBRAETERMY_KF6_NOTIFICATIONS)
 void DesktopNotifications::onActivationToken(uint, const QString &) {}
 void DesktopNotifications::onActionInvoked(uint, const QString &) {}
 void DesktopNotifications::onClosed(uint, uint) {}

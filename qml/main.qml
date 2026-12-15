@@ -326,14 +326,79 @@ ApplicationWindow {
         WindowHub.announceSettingsChanged(window);
     }
 
+    // Cache of validated local background image paths ({ rawPath -> validateBackgroundImage() }).
+    property var validatedBgImages: ({})
+
+    function resolveBackgroundImage(path, forceRefresh) {
+        const key = String(path || "").trim();
+        if (key === "")
+            return { valid: false, url: "", path: "", error: "", width: 0, height: 0 };
+        if (!forceRefresh && validatedBgImages[key])
+            return validatedBgImages[key];
+        const result = WindowHub.validateBackgroundImage(key);
+        validatedBgImages[key] = result;
+        return result;
+    }
+
+    // Enable compositor blur behind this window only while at least one pane in the active tab
+    // requests blur AND has transparency (< 100% opacity), saving GPU work on opaque tabs.
+    function syncWindowBlur() {
+        if (!visible)
+            return;
+        let wantBlur = false;
+        const page = currentPage;
+        if (page) {
+            for (const pane of page.panes()) {
+                if (pane.bgBlur && pane.bgOpacity < 1.0) {
+                    wantBlur = true;
+                    break;
+                }
+            }
+        }
+        WindowHub.setWindowBlur(window, wantBlur);
+    }
+
+    function applyPaneBackground(pane, opacityPercent, blur, imagePath, imageOpacityPercent, imageFill, themeBg) {
+        if (!pane || !pane.view)
+            return;
+        const opacity = Math.max(0.1, Math.min(1.0, Number(opacityPercent) / 100));
+        const imgOpacity = Math.max(0.05, Math.min(1.0, Number(imageOpacityPercent) / 100));
+        const info = resolveBackgroundImage(imagePath, false);
+        pane.bgOpacity = opacity;
+        pane.bgBlur = !!blur;
+        pane.bgColor = themeBg || pane.bgColor || "#0d0c0e";
+        pane.bgImageUrl = info.valid ? info.url : "";
+        pane.bgImageWidth = info.valid ? (info.width || 0) : 0;
+        pane.bgImageHeight = info.valid ? (info.height || 0) : 0;
+        pane.bgImageOpacity = imgOpacity;
+        pane.bgImageFill = imageFill || "cover";
+        if (pane.bgImageUrl !== "") {
+            // The custom image and theme backdrop sit behind TerminalView, so default cells clear
+            // to transparent while text and colored ANSI cells remain solid and crisp.
+            pane.view.session.setBackgroundOpacity(0);
+            pane.view.alphaBlending = true;
+        } else {
+            pane.view.session.setBackgroundOpacity(opacity);
+            pane.view.alphaBlending = opacity < 1.0;
+        }
+    }
+
     // Apply the settings to a terminal: its profile's, plus the application-wide ones.
-    function applySettingsTo(view, profile) {
+    function applySettingsTo(view, profile, pane) {
         initialize(view.session);
         view.session.applySettings(profile.fontFamily, profile.fontSize, settings.swapMouseButtons,
                                    profile.unlimitedHistory ? -1 : profile.historyLines);
-        view.session.setBackgroundOpacity(profile.backgroundOpacity / 100);
-        view.alphaBlending = profile.backgroundOpacity < 100;
-        view.session.setThemeColors(themeColorsFor(profile.theme));
+        const colors = themeColorsFor(profile.theme);
+        view.session.setThemeColors(colors);
+        if (pane) {
+            applyPaneBackground(pane, profile.backgroundOpacity, profile.backgroundBlur,
+                                profile.backgroundImage, profile.backgroundImageOpacity,
+                                profile.backgroundImageFill, colors.length > 0 ? colors[0] : "#0d0c0e");
+            syncWindowBlur();
+        } else {
+            view.session.setBackgroundOpacity(profile.backgroundOpacity / 100);
+            view.alphaBlending = profile.backgroundOpacity < 100;
+        }
         view.session.setShortcuts(shortcutBindings(shortcutMap));
         view.session.setCursorStyle(profile.cursorShape, profile.cursorBlink);
         view.session.setWordSeparators(settings.wordSeparators !== ""
@@ -786,7 +851,8 @@ ApplicationWindow {
 
     function applySettingsToAll() {
         for (const pane of allPanes())
-            applySettingsTo(pane.view, profileById(pane.profileId));
+            applySettingsTo(pane.view, profileById(pane.profileId), pane);
+        syncWindowBlur();
     }
 
     // --- Profiles ------------------------------------------------------------------------------
@@ -796,7 +862,8 @@ ApplicationWindow {
 
     readonly property var profileDefaults: ({
         fontFamily: "", fontSize: 10, lineSpacing: 0, padding: 4, boldIsBright: true, ligatures: false,
-        theme: "tenebrae", backgroundOpacity: 100,
+        theme: "tenebrae", backgroundOpacity: 100, backgroundBlur: false,
+        backgroundImage: "", backgroundImageOpacity: 35, backgroundImageFill: "cover",
         cursorShape: 0, cursorBlink: true,
         historyLines: 10000, unlimitedHistory: false, scrollOnOutput: false, wheelLines: 3,
         command: "", startDirectory: "launch", customDirectory: "",
@@ -976,19 +1043,24 @@ ApplicationWindow {
 
     // Live preview of theme colors on every pane, without saving them.
     function previewThemeColors(colors, profileId) {
-        for (const pane of allPanes())
-            if (!profileId || pane.profileId === profileId)
-                pane.view.session.setThemeColors(colors);
-    }
-
-    // Live preview of the background opacity (percent) on every tab, without saving it.
-    function previewBackgroundOpacity(percent, profileId) {
         for (const pane of allPanes()) {
             if (!profileId || pane.profileId === profileId) {
-                pane.view.session.setBackgroundOpacity(percent / 100);
-                pane.view.alphaBlending = percent < 100;
+                pane.view.session.setThemeColors(colors);
+                if (colors.length > 0)
+                    pane.bgColor = colors[0];
             }
         }
+    }
+
+    // Live preview of background opacity, blur, and custom image on matching panes, without saving.
+    function previewBackground(opacityPercent, blur, imagePath, imageOpacityPercent, imageFill, profileId) {
+        for (const pane of allPanes()) {
+            if (!profileId || pane.profileId === profileId) {
+                applyPaneBackground(pane, opacityPercent, blur, imagePath, imageOpacityPercent,
+                                    imageFill, pane.bgColor);
+            }
+        }
+        syncWindowBlur();
     }
 
     // --- Tab titles -----------------------------------------------------------------------------
@@ -1109,7 +1181,13 @@ ApplicationWindow {
         running: window.visible && window.visibility !== Window.Minimized && window.titlePollingNeeded
         onTriggered: window.updateTabTitles()
     }
-    onVisibleChanged: if (visible && visibility !== Window.Minimized && titlePollingNeeded) updateTabTitles()
+    onVisibleChanged: {
+        if (visible) {
+            Qt.callLater(syncWindowBlur);
+            if (visibility !== Window.Minimized && titlePollingNeeded)
+                updateTabTitles();
+        }
+    }
 
     function renameTab(uid) {
         if (tabIndexByUid(uid) >= 0)
@@ -1503,6 +1581,7 @@ ApplicationWindow {
         function onCurrentIndexChanged() {
             if (tabBar.currentIndex >= 0 && tabBar.currentIndex < tabs.count)
                 window.clearAttention(tabBar.currentIndex);
+            window.syncWindowBlur();
         }
     }
     // Back in the window: the current tab has been seen. In drop-down mode, leaving it may hide it.
@@ -2128,8 +2207,19 @@ ApplicationWindow {
                                                    && sshInfo.allowWarnings !== "allow"
                                                    && !sshWarningChecked
                                                    && !sshErrorHandled
+        // Background presentation state (zero extra GPU/RAM cost unless bgImageUrl is non-empty).
+        property color bgColor: "#0d0c0e"
+        property real bgOpacity: 1.0
+        property bool bgBlur: false
+        property string bgImageUrl: ""
+        property int bgImageWidth: 0
+        property int bgImageHeight: 0
+        property real bgImageOpacity: 0.35
+        property string bgImageFill: "cover"
         readonly property bool isTerminalPane: true
         readonly property alias view: view
+
+        Component.onDestruction: Qt.callLater(window.syncWindowBlur)
 
         function promptSshWarning(warning) {
             if (!pane.sshInfo)
@@ -2307,16 +2397,60 @@ ApplicationWindow {
 
         spacing: 0
 
-        RowLayout {
+        Item {
+            id: terminalStage
             Layout.fillWidth: true
             Layout.fillHeight: true
-            spacing: 0
+            clip: true
+
+            // Lazy custom background image layer: stays completely unloaded (0 bytes RAM/VRAM)
+            // unless the profile sets a validated local background image.
+            Loader {
+                id: bgImageLoader
+                anchors.fill: parent
+                active: pane.bgImageUrl !== ""
+                sourceComponent: Item {
+                    anchors.fill: parent
+
+                    Rectangle {
+                        anchors.fill: parent
+                        color: pane.bgColor
+                        opacity: pane.bgOpacity
+                    }
+
+                    Image {
+                        anchors.fill: parent
+                        source: pane.bgImageUrl
+                        asynchronous: true
+                        cache: true
+                        smooth: true
+                        mipmap: true
+                        opacity: pane.bgImageOpacity * pane.bgOpacity
+                        fillMode: pane.bgImageFill === "contain" ? Image.PreserveAspectFit
+                                : pane.bgImageFill === "stretch" ? Image.Stretch
+                                : pane.bgImageFill === "tile" ? Image.Tile
+                                : Image.PreserveAspectCrop
+                        // Bound decoded texture size so large photos never waste VRAM, without
+                        // reloading on every window resize pixel.
+                        sourceSize: {
+                            const maxEdge = pane.bgImageFill === "tile" ? 1024 : 2560;
+                            const dpr = window.screen ? window.screen.devicePixelRatio : 1;
+                            const capW = pane.bgImageFill === "tile"
+                                ? (pane.bgImageWidth > 0 ? Math.min(pane.bgImageWidth, maxEdge) : maxEdge)
+                                : Math.min(maxEdge, Math.round((window.screen ? window.screen.width : 1920) * dpr));
+                            const capH = pane.bgImageFill === "tile"
+                                ? (pane.bgImageHeight > 0 ? Math.min(pane.bgImageHeight, maxEdge) : maxEdge)
+                                : Math.min(maxEdge, Math.round((window.screen ? window.screen.height : 1080) * dpr));
+                            return Qt.size(Math.max(1, capW), Math.max(1, capH));
+                        }
+                    }
+                }
+            }
 
             TerminalView {
                 id: view
 
-                Layout.fillWidth: true
-                Layout.fillHeight: true
+                anchors.fill: parent
 
                 onContextMenuRequested: position => contextMenu.openFor(pane, position)
                 onActiveFocusChanged: if (activeFocus) pane.tabPage.activePane = pane
@@ -2330,7 +2464,7 @@ ApplicationWindow {
                         window.initialize(session);
                         const profile = window.profileById(pane.profileId);
                         pane.profileId = profile.id;
-                        window.applySettingsTo(view, profile);
+                        window.applySettingsTo(view, profile, pane);
                         if (session.hasExited())
                             pane.handleTermination("");
                         return;
@@ -2340,7 +2474,7 @@ ApplicationWindow {
                     window.initialize(session);
                     const profile = window.profileById(pane.profileId);
                     pane.profileId = profile.id;
-                    window.applySettingsTo(view, profile);
+                    window.applySettingsTo(view, profile, pane);
                     // Settings first, so the shell starts with the final size and options.
                     session.setStartup(pane.startCommand !== "" ? pane.startCommand : profile.command,
                                        pane.directory !== "" ? pane.directory : window.startDirectory(profile));
@@ -4081,10 +4215,13 @@ ApplicationWindow {
             }
 
             function systemInfoText() {
-                return "Tenebraetermy " + (info.version || "")
+                let text = "Tenebraetermy " + (info.version || "")
                     + "\nOS: " + (info.os || "") + " (" + (info.arch || "") + ")"
-                    + "\nQt: " + (info.qtVersion || "") + " (" + (info.platform || "") + ", " + (info.style || "") + ")"
-                    + "\nGraphics: " + (info.graphicsApi || "");
+                    + "\nQt: " + (info.qtVersion || "") + " (" + (info.platform || "") + ", " + (info.style || "") + ")";
+                if (info.kf6Version)
+                    text += "\nKDE Frameworks: " + info.kf6Version + (info.kf6Modules ? " (" + info.kf6Modules + ")" : "");
+                text += "\nGraphics: " + (info.graphicsApi || "");
+                return text;
             }
 
             title: "About Tenebraetermy"
@@ -4172,6 +4309,22 @@ ApplicationWindow {
                                   + ", " + (aboutDialog.info.style || "") + ")"
                         }
 
+                        Label {
+                            text: "KDE Frameworks:"
+                            opacity: 0.7
+                            visible: !!aboutDialog.info.kf6Version
+                        }
+                        Label {
+                            Layout.fillWidth: true
+                            elide: Text.ElideRight
+                            visible: !!aboutDialog.info.kf6Version
+                            text: (aboutDialog.info.kf6Version || "")
+                                  + (aboutDialog.info.kf6Modules ? " (" + aboutDialog.info.kf6Modules + ")" : "")
+                            ToolTip.visible: kf6Hover.hovered && truncated
+                            ToolTip.text: text
+                            HoverHandler { id: kf6Hover }
+                        }
+
                         Label { text: "System:"; opacity: 0.7 }
                         Label {
                             Layout.fillWidth: true
@@ -4227,7 +4380,9 @@ ApplicationWindow {
                         wrapMode: Text.WordWrap
                         opacity: 0.75
                         font.pointSize: Math.max(7, Qt.application.font.pointSize - 1)
-                        text: "Built with Rust, alacritty_terminal, cosmic-text, Qt 6, CXX-Qt, and Breeze Icons."
+                        text: aboutDialog.info.kf6Version
+                              ? "Built with Rust, alacritty_terminal, cosmic-text, Qt 6, KDE Frameworks 6, CXX-Qt, and Breeze Icons."
+                              : "Built with Rust, alacritty_terminal, cosmic-text, Qt 6, CXX-Qt, and Breeze Icons."
                     }
                     Label {
                         Layout.fillWidth: true
@@ -4492,6 +4647,25 @@ ApplicationWindow {
         property string defaultProfileEdit: ""
         property string editProfileId: ""
         property string editProfileName: ""
+        readonly property var bgFillModes: ["cover", "contain", "stretch", "tile"]
+        property string bgImageError: ""
+
+        function previewCurrentBackground() {
+            const path = bgImageField.text.trim();
+            if (path === "") {
+                bgImageError = "";
+            } else {
+                const check = window.resolveBackgroundImage(path, true);
+                bgImageError = check.valid ? "" : (check.error || "Invalid image file.");
+            }
+            window.previewBackground(
+                Math.round(opacitySlider.value),
+                blurBackgroundBox.checked,
+                path,
+                Math.round(bgImageOpacitySlider.value),
+                bgFillModes[Math.max(0, bgImageFillBox.currentIndex)],
+                editProfileId);
+        }
 
         function profileOf(id) {
             return profileList.find(p => p.id === id) || profileList[0];
@@ -4512,6 +4686,16 @@ ApplicationWindow {
             boldBrightBox.checked = profile.boldIsBright;
             ligaturesBox.checked = profile.ligatures;
             opacitySlider.value = profile.backgroundOpacity;
+            blurBackgroundBox.checked = !!profile.backgroundBlur;
+            bgImageField.text = profile.backgroundImage || "";
+            bgImageOpacitySlider.value = profile.backgroundImageOpacity !== undefined ? profile.backgroundImageOpacity : 35;
+            bgImageFillBox.currentIndex = Math.max(0, bgFillModes.indexOf(profile.backgroundImageFill || "cover"));
+            if (bgImageField.text.trim() !== "") {
+                const check = window.resolveBackgroundImage(bgImageField.text.trim(), false);
+                bgImageError = check.valid ? "" : (check.error || "Invalid image file.");
+            } else {
+                bgImageError = "";
+            }
             selectedTheme = themeList.some(t => t.id === profile.theme) ? profile.theme : "tenebrae";
             revealSelectedTheme();
             cursorBlockRadio.checked = profile.cursorShape === 0;
@@ -4546,6 +4730,10 @@ ApplicationWindow {
                 ligatures: ligaturesBox.checked,
                 theme: selectedTheme,
                 backgroundOpacity: Math.round(opacitySlider.value),
+                backgroundBlur: blurBackgroundBox.checked,
+                backgroundImage: bgImageField.text.trim(),
+                backgroundImageOpacity: Math.round(bgImageOpacitySlider.value),
+                backgroundImageFill: bgFillModes[Math.max(0, bgImageFillBox.currentIndex)],
                 cursorShape: cursorBeamRadio.checked ? 1 : cursorUnderlineRadio.checked ? 2 : 0,
                 cursorBlink: cursorBlinkBox.checked,
                 historyLines: historyBox.value,
@@ -4668,7 +4856,7 @@ ApplicationWindow {
                                           ? Object.assign(window.completeProfile({}), { id: p.id, name: p.name })
                                           : p);
             loadProfileControls(profileOf(editProfileId));
-            window.previewBackgroundOpacity(opacitySlider.value, editProfileId);
+            previewCurrentBackground();
             selectTheme(selectedTheme);
             if (session)
                 editShortcuts = window.defaultShortcutMap(session);
@@ -4766,6 +4954,21 @@ ApplicationWindow {
             fileMode: FileDialog.OpenFile
             nameFilters: ["Color themes (*.itermcolors *.toml *.yaml *.yml *.colorscheme *.json)", "All files (*)"]
             onAccepted: settingsDialog.importThemeFile(window.urlToPath(selectedFile))
+        }
+
+        FileDialog {
+            id: bgImageDialog
+            parentWindow: settingsDialog
+            title: "Choose Background Image"
+            fileMode: FileDialog.OpenFile
+            nameFilters: ["Images (*.png *.jpg *.jpeg *.webp *.bmp *.avif *.svg)", "All files (*)"]
+            onAccepted: {
+                const chosen = window.urlToPath(selectedFile);
+                const check = window.resolveBackgroundImage(chosen, true);
+                bgImageField.text = check.valid ? check.path : chosen;
+                settingsDialog.bgImageError = check.valid ? "" : (check.error || "Invalid image file.");
+                settingsDialog.previewCurrentBackground();
+            }
         }
 
         FileDialog {
@@ -6178,11 +6381,11 @@ ApplicationWindow {
                 }
 
 
-                // Colors.
-                ColumnLayout {
-                    spacing: 10
+                // Colors & Background.
+                SettingsPage {
+                    title: "Colors"
+                    profilePage: true
 
-                    PageHeader { title: "Colors"; profilePage: true }
                     Hint {
                         text: "Colors used inside the terminal. Click a theme to preview it. Built-in "
                               + "themes can't be changed: Copy one (or double-click it) to make your own "
@@ -6193,7 +6396,8 @@ ApplicationWindow {
                     GridView {
                         id: themeGrid
                         Layout.fillWidth: true
-                        Layout.fillHeight: true
+                        Layout.preferredHeight: 270
+                        Layout.minimumHeight: 200
                         clip: true
                         cellWidth: Math.floor((width - themeScrollBar.width) / 2)
                         cellHeight: 132
@@ -6344,7 +6548,7 @@ ApplicationWindow {
                             onClicked: settingsDialog.deleteTheme(settingsDialog.selectedTheme)
                         }
                     }
-                    SectionHeader { text: "Transparency" }
+                    SectionHeader { text: "Background" }
                     FormGrid {
                         FormLabel { text: "Background opacity:" }
                         RowLayout {
@@ -6359,7 +6563,7 @@ ApplicationWindow {
                                     const snapped = Math.round(value);
                                     if (value !== snapped)
                                         value = snapped;
-                                    window.previewBackgroundOpacity(snapped, settingsDialog.editProfileId);
+                                    settingsDialog.previewCurrentBackground();
                                 }
                             }
                             Label {
@@ -6374,6 +6578,93 @@ ApplicationWindow {
                             text: "Only the terminal's default background becomes see-through; text and "
                                   + "colored backgrounds stay solid. Changes preview live; Cancel restores "
                                   + "the previous value."
+                        }
+
+                        Item { implicitWidth: 1 }
+                        CheckBox {
+                            id: blurBackgroundBox
+                            text: "Blur background behind transparent terminal"
+                            onToggled: settingsDialog.previewCurrentBackground()
+                        }
+                        Item { implicitWidth: 1 }
+                        FieldHint {
+                            text: WindowHub.blurSupported()
+                                  ? (Math.round(opacitySlider.value) < 100
+                                     ? "Blurs desktop windows behind the terminal using KWin (KF6) or Windows DWM. Automatically disabled on opaque tabs to save GPU power."
+                                     : "Lower Background opacity below 100 % to see the desktop blur effect.")
+                                  : "Background blur requires a compositor with KWin blur (KDE Frameworks 6) or Windows 10/11 DWM."
+                        }
+
+                        FormLabel { text: "Background image:" }
+                        RowLayout {
+                            Layout.fillWidth: true
+                            spacing: 6
+                            TextField {
+                                id: bgImageField
+                                Layout.fillWidth: true
+                                placeholderText: "None (local PNG, JPEG, WebP, SVG or BMP)"
+                                onEditingFinished: settingsDialog.previewCurrentBackground()
+                            }
+                            Button {
+                                text: "Browse…"
+                                icon.name: "document-open"
+                                onClicked: bgImageDialog.open()
+                            }
+                            Button {
+                                text: "Clear"
+                                icon.name: "edit-clear"
+                                enabled: bgImageField.text.trim() !== ""
+                                onClicked: {
+                                    bgImageField.text = "";
+                                    settingsDialog.bgImageError = "";
+                                    settingsDialog.previewCurrentBackground();
+                                }
+                            }
+                        }
+                        Item { implicitWidth: 1; visible: settingsDialog.bgImageError !== "" }
+                        Label {
+                            visible: settingsDialog.bgImageError !== ""
+                            Layout.fillWidth: true
+                            wrapMode: Text.WordWrap
+                            color: "#e06c75"
+                            text: settingsDialog.bgImageError
+                        }
+
+                        FormLabel { text: "Image fit:" }
+                        ComboBox {
+                            id: bgImageFillBox
+                            Component.onCompleted: window.usePlainPopupBackground(popup)
+                            enabled: bgImageField.text.trim() !== ""
+                            model: ["Cover (crop to fill)", "Contain (fit inside)", "Stretch", "Tile"]
+                            onActivated: settingsDialog.previewCurrentBackground()
+                        }
+
+                        FormLabel { text: "Image opacity:" }
+                        RowLayout {
+                            enabled: bgImageField.text.trim() !== ""
+                            Slider {
+                                id: bgImageOpacitySlider
+                                Layout.fillWidth: true
+                                from: 5
+                                to: 100
+                                onMoved: {
+                                    const snapped = Math.round(value);
+                                    if (value !== snapped)
+                                        value = snapped;
+                                    settingsDialog.previewCurrentBackground();
+                                }
+                            }
+                            Label {
+                                Layout.minimumWidth: imgOpacityMetrics.advanceWidth("100 %")
+                                horizontalAlignment: Text.AlignRight
+                                text: Math.round(bgImageOpacitySlider.value) + " %"
+                                FontMetrics { id: imgOpacityMetrics }
+                            }
+                        }
+                        Item { implicitWidth: 1 }
+                        FieldHint {
+                            text: "Blends a local image behind the terminal text (cached once across tabs "
+                                  + "and bounded in VRAM for low memory use; local files up to 32 MiB)."
                         }
                     }
                 }
