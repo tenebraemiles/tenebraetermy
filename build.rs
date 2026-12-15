@@ -12,8 +12,26 @@ fn env_flag(name: &str) -> bool {
         .is_some_and(|v| !v.is_empty() && v != "0" && !v.eq_ignore_ascii_case("false"))
 }
 
+fn find_qmake() -> String {
+    if let Ok(qmake) = std::env::var("QMAKE")
+        && !qmake.is_empty()
+    {
+        return qmake;
+    }
+    for candidate in ["qmake6", "qmake-qt6", "qmake"] {
+        if Command::new(candidate)
+            .arg("--version")
+            .output()
+            .is_ok_and(|o| o.status.success())
+        {
+            return candidate.to_owned();
+        }
+    }
+    "qmake6".to_owned()
+}
+
 fn qmake_query(var: &str) -> String {
-    let qmake = std::env::var("QMAKE").unwrap_or_else(|_| "qmake6".to_owned());
+    let qmake = find_qmake();
     let out = Command::new(&qmake)
         .args(["-query", var])
         .output()
@@ -283,9 +301,11 @@ fn main() {
         builder
     };
     if windows {
-        // RegisterHotKey (drop-down mode's shortcut, cpp/dropdown.cpp) and the app id (cpp/app.h).
+        // RegisterHotKey (drop-down mode's shortcut, cpp/dropdown.cpp), the app id (cpp/app.h),
+        // and DwmSetWindowAttribute (blur/acrylic backdrop, cpp/windowhub.cpp).
         println!("cargo::rustc-link-lib=user32");
         println!("cargo::rustc-link-lib=shell32");
+        println!("cargo::rustc-link-lib=dwmapi");
     }
     let builder = builder
         .file("src/session.rs")
@@ -307,26 +327,73 @@ fn main() {
             CppFile::from("cpp/windowhub.h").moc_arguments(MocArguments::default().uri(QML_URI)),
         )
         .cpp_file("cpp/windowhub.cpp");
-    // Drop-down mode needs KDE's layer-shell-qt and KGlobalAccel; without them it's left out
-    // (TENEBRAETERMY_NO_KDE=1 leaves it out too).
-    let kglobalaccel = headers
-        .parent()
-        .unwrap_or(&headers)
-        .join("KF6")
-        .join("KGlobalAccel");
-    let layer_shell = headers
-        .parent()
-        .unwrap_or(&headers)
-        .join("LayerShellQt")
-        .join("window.h");
+    // KDE Frameworks 6 (KF6) desktop integration on Linux: detected automatically when installed
+    // (Arch, Fedora, KDE distros) and left out on Windows or when TENEBRAETERMY_NO_KDE=1 is set
+    // (e.g. portable AppImage builds).
     let no_kde = env_flag("TENEBRAETERMY_NO_KDE");
-    // (Windows has its own drop-down mode, without KDE.)
-    let kde =
-        !windows && !no_kde && kglobalaccel.join("KGlobalAccel").exists() && layer_shell.exists();
-    if kde {
+    let sys_include = headers.parent().unwrap_or(&headers);
+    let kf6_root = [sys_include.join("KF6"), PathBuf::from("/usr/include/KF6")]
+        .into_iter()
+        .find(|p| p.is_dir());
+    let find_kf6 = |module: &str, header: &str| -> Option<PathBuf> {
+        if windows || no_kde {
+            return None;
+        }
+        let dir = kf6_root.as_ref()?.join(module);
+        dir.join(header).exists().then_some(dir)
+    };
+
+    let kf6_coreaddons = find_kf6("KCoreAddons", "KAboutData");
+    let kf6_windowsystem = find_kf6("KWindowSystem", "KWindowEffects");
+    let kf6_notifications = find_kf6("KNotifications", "KNotification");
+    let kf6_crash = find_kf6("KCrash", "KCrash");
+    let kf6_iconthemes = find_kf6("KIconThemes", "KIconTheme");
+    let kf6_globalaccel = find_kf6("KGlobalAccel", "KGlobalAccel");
+    let layer_shell = [
+        sys_include.join("LayerShellQt").join("window.h"),
+        PathBuf::from("/usr/include/LayerShellQt/window.h"),
+    ]
+    .into_iter()
+    .any(|p| p.exists());
+
+    // Drop-down mode on Linux/Wayland needs layer-shell-qt + KGlobalAccel.
+    let kde_dropdown = kf6_globalaccel.is_some() && layer_shell;
+    let mut kf6_includes: Vec<PathBuf> = Vec::new();
+    let mut kf6_defines: Vec<&'static str> = Vec::new();
+
+    if let Some(dir) = kf6_coreaddons {
+        println!("cargo::rustc-link-lib=KF6CoreAddons");
+        kf6_includes.push(dir);
+        kf6_defines.push("TENEBRAETERMY_KF6_COREADDONS");
+    }
+    if let Some(dir) = kf6_windowsystem {
+        println!("cargo::rustc-link-lib=KF6WindowSystem");
+        kf6_includes.push(dir);
+        kf6_defines.push("TENEBRAETERMY_KF6_WINDOWSYSTEM");
+    }
+    if let Some(dir) = kf6_notifications {
+        println!("cargo::rustc-link-lib=KF6Notifications");
+        kf6_includes.push(dir);
+        kf6_defines.push("TENEBRAETERMY_KF6_NOTIFICATIONS");
+    }
+    if let Some(dir) = kf6_crash {
+        println!("cargo::rustc-link-lib=KF6Crash");
+        kf6_includes.push(dir);
+        kf6_defines.push("TENEBRAETERMY_KF6_CRASH");
+    }
+    if let Some(dir) = kf6_iconthemes {
+        println!("cargo::rustc-link-lib=KF6IconThemes");
+        kf6_includes.push(dir);
+        kf6_defines.push("TENEBRAETERMY_KF6_ICONTHEMES");
+    }
+    if kde_dropdown {
         println!("cargo::rustc-link-lib=LayerShellQtInterface");
         println!("cargo::rustc-link-lib=KF6GlobalAccel");
-    } else if !windows {
+        if let Some(dir) = kf6_globalaccel {
+            kf6_includes.push(dir);
+        }
+        kf6_defines.push("TENEBRAETERMY_KDE");
+    } else if !windows && !no_kde {
         println!(
             "cargo::warning=layer-shell-qt or KGlobalAccel not found: building without drop-down mode"
         );
@@ -342,9 +409,11 @@ fn main() {
             if cc.get_compiler().is_like_msvc() {
                 cc.flag("/utf-8");
             }
-            if kde {
-                cc.define("TENEBRAETERMY_KDE", "1");
-                cc.include(&kglobalaccel);
+            for inc in &kf6_includes {
+                cc.include(inc);
+            }
+            for def in &kf6_defines {
+                cc.define(def, "1");
             }
             if bundle_icons {
                 cc.define("TENEBRAETERMY_BUNDLED_ICONS", "1");

@@ -4,4 +4,7 @@
         <file alias="tenebraetermy.svg">tenebraetermy.svg</file>
         <file alias="tenebraetermy-small.svg">tenebraetermy-small.svg</file>
     </qresource>
+    <qresource prefix="/knotifications6">
+        <file alias="tenebraetermy.notifyrc">tenebraetermy.notifyrc</file>
+    </qresource>
 </RCC>

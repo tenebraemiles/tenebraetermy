@@ -16,6 +16,7 @@ PREFIX=${PREFIX:-"$HOME/.local"}
 BIN_DIR="$PREFIX/bin"
 ICON_DIR="$PREFIX/share/icons/hicolor"
 APP_DIR="$PREFIX/share/applications"
+NOTIFY_DIR="$PREFIX/share/knotifications6"
 DATA_DIR="$PREFIX/share/tenebraetermy"
 NAME=tenebraetermy
 PNG_SIZES="16 22 24 32 48 64 128 256"
@@ -27,7 +28,7 @@ refresh_caches() {
 }
 
 if [ "${1:-}" = "--uninstall" ]; then
-    rm -f "$BIN_DIR/$NAME" "$APP_DIR/$NAME.desktop" "$ICON_DIR/scalable/apps/$NAME.svg"
+    rm -f "$BIN_DIR/$NAME" "$APP_DIR/$NAME.desktop" "$NOTIFY_DIR/$NAME.notifyrc" "$ICON_DIR/scalable/apps/$NAME.svg"
     rm -rf "$DATA_DIR"
     for size in $PNG_SIZES; do
         rm -f "$ICON_DIR/${size}x${size}/apps/$NAME.png"
@@ -58,6 +59,8 @@ fi
 mkdir -p "$APP_DIR"
 sed "s|^Exec=.*|Exec=$BIN_DIR/$NAME|" "$ROOT/assets/$NAME.desktop" > "$APP_DIR/$NAME.desktop"
 chmod 644 "$APP_DIR/$NAME.desktop"
+
+install -Dm644 "$ROOT/assets/$NAME.notifyrc" "$NOTIFY_DIR/$NAME.notifyrc"
 
 # Shell integration scripts (see the README): source the one for your shell from its rc file.
 for shell in bash zsh fish; do

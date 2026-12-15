@@ -21,6 +21,17 @@
 #include <rhi/qrhi.h>
 #include <rhi/qrhi_platform.h>
 
+#ifdef TENEBRAETERMY_KF6_COREADDONS
+#include <KAboutData>
+#include <kcoreaddons_version.h>
+#endif
+#ifdef TENEBRAETERMY_KF6_CRASH
+#include <KCrash>
+#endif
+#ifdef TENEBRAETERMY_KF6_ICONTHEMES
+#include <KIconTheme>
+#endif
+
 #include "images.h"
 
 // Path of the settings file (what QML's Settings and QSettings use), e.g.
@@ -196,6 +207,11 @@ inline int runApplication(const QString &version)
     QSettings::setDefaultFormat(QSettings::IniFormat);
     allowTranslucentWindows();
 #endif
+#ifdef TENEBRAETERMY_KF6_ICONTHEMES
+    // Initialize the KDE/Breeze icon theme before QApplication so icons resolve cleanly even
+    // outside a Plasma session (recommended by KF6 KIconThemes).
+    KIconTheme::initTheme();
+#endif
     QApplication app(argc, argv);
     QApplication::setOrganizationName(QStringLiteral("tenebraetermy"));
     QApplication::setApplicationName(QStringLiteral("tenebraetermy"));
@@ -207,8 +223,45 @@ inline int runApplication(const QString &version)
     // (scripts/install-user.sh): Qt registers the id with the desktop portal, which rejects ids
     // without a .desktop file. Without it, Wayland still uses the executable name, the same id.
     const QString desktopFile = QStringLiteral("tenebraetermy.desktop");
-    if (!QStandardPaths::locate(QStandardPaths::ApplicationsLocation, desktopFile).isEmpty())
+    const bool hasDesktopFile =
+        !QStandardPaths::locate(QStandardPaths::ApplicationsLocation, desktopFile).isEmpty();
+    if (hasDesktopFile)
         QApplication::setDesktopFileName(QStringLiteral("tenebraetermy"));
+#endif
+#ifdef TENEBRAETERMY_KF6_COREADDONS
+    KAboutData aboutData(
+        QStringLiteral("tenebraetermy"),
+        QStringLiteral("Tenebraetermy"),
+        version,
+        QStringLiteral("GPU-accelerated terminal emulator"),
+        KAboutLicense::GPL_V3,
+        QStringLiteral("Copyright © 2026 The Tenebraetermy contributors"),
+        QString(),
+        QStringLiteral("https://github.com/tenebraemiles/tenebraetermy"),
+        QStringLiteral("https://github.com/tenebraemiles/tenebraetermy/issues"));
+    aboutData.setOrganizationDomain("tenebraetermy");
+#ifndef Q_OS_WIN
+    aboutData.setDesktopFileName(hasDesktopFile ? QStringLiteral("tenebraetermy") : QString());
+#endif
+    aboutData.addComponent(QStringLiteral("KDE Frameworks"),
+                           QStringLiteral("Desktop integration and window effects"),
+                           QStringLiteral(KCOREADDONS_VERSION_STRING),
+                           QStringLiteral("https://develop.kde.org/products/frameworks/"),
+                           KAboutLicense::LGPL_V3);
+    aboutData.addComponent(QStringLiteral("alacritty_terminal"),
+                           QStringLiteral("Terminal emulation engine"),
+                           QString(),
+                           QStringLiteral("https://github.com/alacritty/alacritty"));
+    aboutData.addComponent(QStringLiteral("cosmic-text"),
+                           QStringLiteral("Text shaping and font rendering"),
+                           QString(),
+                           QStringLiteral("https://github.com/pop-os/cosmic-text"));
+    KAboutData::setApplicationData(aboutData);
+    // Keep organizationName consistent with existing ~/.config/tenebraetermy/ storage.
+    QApplication::setOrganizationName(QStringLiteral("tenebraetermy"));
+#endif
+#ifdef TENEBRAETERMY_KF6_CRASH
+    KCrash::initialize();
 #endif
     QApplication::setWindowIcon(appIcon());
     useWindowsAppId();

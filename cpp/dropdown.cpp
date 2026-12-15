@@ -10,6 +10,43 @@
 #ifdef TENEBRAETERMY_KDE
 #include <KGlobalAccel>
 #include <LayerShellQt/window.h>
+#include <type_traits>
+
+namespace {
+template <typename W, typename = void>
+struct HasWantsActiveScreen : std::false_type {};
+
+template <typename W>
+struct HasWantsActiveScreen<W, std::void_t<decltype(std::declval<W *>()->setWantsToBeOnActiveScreen(true))>>
+    : std::true_type {};
+
+template <typename W>
+void placeLayerOnActiveScreen(W *layer)
+{
+    if constexpr (HasWantsActiveScreen<W>::value)
+        layer->setWantsToBeOnActiveScreen(true);
+    else
+        layer->setScreenConfiguration(W::ScreenFromCompositor);
+}
+
+template <typename W, typename = void>
+struct HasDesiredSize : std::false_type {};
+
+template <typename W>
+struct HasDesiredSize<W, std::void_t<decltype(std::declval<W *>()->setDesiredSize(QSize()))>>
+    : std::true_type {};
+
+template <typename W>
+void setLayerDesiredSize(W *layer, const QSize &size)
+{
+    if constexpr (HasDesiredSize<W>::value) {
+        layer->setDesiredSize(size);
+    } else {
+        Q_UNUSED(layer);
+        Q_UNUSED(size);
+    }
+}
+}
 #endif
 
 #ifdef Q_OS_WIN
@@ -190,7 +227,7 @@ void DropDownController::updateLayerSize()
     auto *layer = LayerShellQt::Window::get(m_window);
     const int height = qMax(120, screen->availableGeometry().height() * m_heightPercent / 100);
     // Width 0: as wide as the anchors make it (the whole screen).
-    layer->setDesiredSize(QSize(0, height));
+    setLayerDesiredSize(layer, QSize(0, height));
     m_window->resize(screen->geometry().width(), height);
 #endif
 }
@@ -211,7 +248,7 @@ bool DropDownController::setUp(QObject *object, int heightPercent)
     // Below a panel at the top of the screen, if there is one.
     layer->setExclusiveZone(0);
     layer->setKeyboardInteractivity(LayerShellQt::Window::KeyboardInteractivityOnDemand);
-    layer->setWantsToBeOnActiveScreen(true);
+    placeLayerOnActiveScreen(layer);
     connect(window, &QWindow::screenChanged, this, &DropDownController::updateLayerSize, Qt::UniqueConnection);
     updateLayerSize();
     return true;

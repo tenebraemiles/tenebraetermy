@@ -1,0 +1,9 @@
+[Global]
+IconName=tenebraetermy
+Name=Tenebraetermy
+Comment=GPU-accelerated terminal emulator
+
+[Event/notification]
+Name=Terminal notification
+Comment=A command finished, bell rang, or terminal activity/silence was detected
+Action=Popup

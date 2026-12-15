@@ -9,7 +9,7 @@ Their copyright notices and license texts are reproduced in the **License texts*
 A license given as "A OR B" lets you choose either. Tenebraetermy itself is licensed under
 GPL-3.0-or-later (see `LICENSE`), which is compatible with all of these licenses.
 
-## Compiled into Tenebraetermy (119 crates)
+## Compiled into Tenebraetermy (126 crates)
 
 | Crate | Version | License | Source |
 | --- | --- | --- | --- |
@@ -18,6 +18,7 @@ GPL-3.0-or-later (see `LICENSE`), which is compatible with all of these licenses
 | arrayvec | 0.7.9 | MIT OR Apache-2.0 | <https://github.com/bluss/arrayvec> |
 | atomic-waker | 1.1.2 | Apache-2.0 OR MIT | <https://github.com/smol-rs/atomic-waker> |
 | base64 | 0.22.1 | MIT OR Apache-2.0 | <https://github.com/marshallpierce/rust-base64> |
+| base64 | 0.23.1 | MIT OR Apache-2.0 | <https://github.com/marshallpierce/rust-base64> |
 | bitflags | 2.13.2 | MIT OR Apache-2.0 | <https://github.com/bitflags/bitflags> |
 | bytemuck | 1.25.2 | Zlib OR Apache-2.0 OR MIT | <https://github.com/Lokathor/bytemuck> |
 | bytemuck_derive | 1.12.1 | Zlib OR Apache-2.0 OR MIT | <https://github.com/Lokathor/bytemuck> |
@@ -30,15 +31,15 @@ GPL-3.0-or-later (see `LICENSE`), which is compatible with all of these licenses
 | cosmic-text | 0.19.0 | MIT OR Apache-2.0 | <https://github.com/pop-os/cosmic-text> |
 | crossbeam-utils | 0.8.23 | MIT OR Apache-2.0 | <https://github.com/crossbeam-rs/crossbeam> |
 | cursor-icon | 1.2.0 | MIT OR Apache-2.0 OR Zlib | <https://github.com/rust-windowing/cursor-icon> |
-| cxx | 1.0.205 | MIT OR Apache-2.0 | <https://github.com/dtolnay/cxx> |
-| cxx-gen | 0.7.205 | MIT OR Apache-2.0 | <https://github.com/dtolnay/cxx> |
+| cxx | 1.0.206 | MIT OR Apache-2.0 | <https://github.com/dtolnay/cxx> |
+| cxx-gen | 0.7.206 | MIT OR Apache-2.0 | <https://github.com/dtolnay/cxx> |
 | cxx-qt | 0.10.0 | MIT OR Apache-2.0 | <https://github.com/KDAB/cxx-qt/> |
 | cxx-qt-gen | 0.10.0 | MIT OR Apache-2.0 | <https://github.com/KDAB/cxx-qt/> |
 | cxx-qt-lib | 0.10.0 | MIT OR Apache-2.0 | <https://github.com/KDAB/cxx-qt/> |
 | cxx-qt-macro | 0.10.0 | MIT OR Apache-2.0 | <https://github.com/KDAB/cxx-qt/> |
-| cxxbridge-macro | 1.0.205 | MIT OR Apache-2.0 | <https://github.com/dtolnay/cxx> |
+| cxxbridge-macro | 1.0.206 | MIT OR Apache-2.0 | <https://github.com/dtolnay/cxx> |
 | env_filter | 2.1.0 | MIT OR Apache-2.0 | <https://github.com/rust-cli/env_logger> |
-| env_logger | 0.11.12 | MIT OR Apache-2.0 | <https://github.com/rust-cli/env_logger> |
+| env_logger | 0.11.13 | MIT OR Apache-2.0 | <https://github.com/rust-cli/env_logger> |
 | equivalent | 1.0.3 | Apache-2.0 OR MIT | <https://github.com/indexmap-rs/equivalent> |
 | errno | 0.3.15 | MIT OR Apache-2.0 | <https://github.com/lambda-fairy/rust-errno> |
 | fastrand | 2.5.0 | Apache-2.0 OR MIT | <https://github.com/smol-rs/fastrand> |
@@ -52,7 +53,7 @@ GPL-3.0-or-later (see `LICENSE`), which is compatible with all of these licenses
 | hashbrown | 0.17.2 | MIT OR Apache-2.0 | <https://github.com/rust-lang/hashbrown> |
 | hermit-abi | 0.5.3 | MIT OR Apache-2.0 | <https://github.com/hermit-os/hermit-rs> |
 | home | 0.5.12 | MIT OR Apache-2.0 | <https://github.com/rust-lang/cargo> |
-| indexmap | 2.14.2 | Apache-2.0 OR MIT | <https://github.com/indexmap-rs/indexmap> |
+| indexmap | 2.15.0 | Apache-2.0 OR MIT | <https://github.com/indexmap-rs/indexmap> |
 | indoc | 2.0.8 | MIT OR Apache-2.0 | <https://github.com/dtolnay/indoc> |
 | itoa | 1.0.19 | MIT OR Apache-2.0 | <https://github.com/dtolnay/itoa> |
 | libc | 0.2.191 | MIT OR Apache-2.0 | <https://github.com/rust-lang/libc> |
@@ -62,7 +63,7 @@ GPL-3.0-or-later (see `LICENSE`), which is compatible with all of these licenses
 | linux-raw-sys | 0.12.1 | Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT | <https://github.com/sunfishcode/linux-raw-sys> |
 | lock_api | 0.4.14 | MIT OR Apache-2.0 | <https://github.com/Amanieu/parking_lot> |
 | log | 0.4.35 | MIT OR Apache-2.0 | <https://github.com/rust-lang/log> |
-| memchr | 2.8.3 | Unlicense OR MIT | <https://github.com/BurntSushi/memchr> |
+| memchr | 2.8.4 | Unlicense OR MIT | <https://github.com/BurntSushi/memchr> |
 | memmap2 | 0.9.12 | MIT OR Apache-2.0 | <https://github.com/RazrFalcon/memmap2-rs> |
 | miow | 0.6.1 | MIT OR Apache-2.0 | <https://github.com/yoshuawuyts/miow> |
 | once_cell | 1.21.4 | MIT OR Apache-2.0 | <https://github.com/matklad/once_cell> |
@@ -75,32 +76,34 @@ GPL-3.0-or-later (see `LICENSE`), which is compatible with all of these licenses
 | quote | 1.0.47 | MIT OR Apache-2.0 | <https://github.com/dtolnay/quote> |
 | rangemap | 1.9.0 | MIT/Apache-2.0 | <https://github.com/jeffparsons/rangemap> |
 | read-fonts | 0.37.0 | MIT OR Apache-2.0 | <https://github.com/googlefonts/fontations> |
-| read-fonts | 0.41.0 | MIT OR Apache-2.0 | <https://github.com/googlefonts/fontations> |
+| read-fonts | 0.47.0 | MIT OR Apache-2.0 | <https://github.com/googlefonts/fontations> |
 | redox_syscall | 0.5.18 | MIT | <https://gitlab.redox-os.org/redox-os/syscall> |
 | regex | 1.13.2 | MIT OR Apache-2.0 | <https://github.com/rust-lang/regex> |
 | regex-automata | 0.4.19 | MIT OR Apache-2.0 | <https://github.com/rust-lang/regex> |
 | regex-syntax | 0.8.12 | MIT OR Apache-2.0 | <https://github.com/rust-lang/regex> |
-| roxmltree | 0.21.2 | MIT OR Apache-2.0 | <https://github.com/RazrFalcon/roxmltree> |
-| rustc-hash | 2.1.4 | Apache-2.0 OR MIT | <https://github.com/rust-lang/rustc-hash> |
+| roxmltree | 0.21.3 | MIT OR Apache-2.0 | <https://github.com/RazrFalcon/roxmltree> |
+| rustc-hash | 2.1.5 | Apache-2.0 OR MIT | <https://github.com/rust-lang/rustc-hash> |
 | rustix | 1.1.6 | Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT | <https://github.com/bytecodealliance/rustix> |
 | rustix-openpty | 0.2.0 | Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT | <https://github.com/sunfishcode/rustix-openpty> |
 | scopeguard | 1.2.0 | MIT OR Apache-2.0 | <https://github.com/bluss/scopeguard> |
 | self_cell | 1.3.0 | Apache-2.0 OR GPL-2.0-only | <https://github.com/Voultapher/self_cell> |
-| serde | 1.0.229 | MIT OR Apache-2.0 | <https://github.com/serde-rs/serde> |
-| serde_core | 1.0.229 | MIT OR Apache-2.0 | <https://github.com/serde-rs/serde> |
-| serde_derive | 1.0.229 | MIT OR Apache-2.0 | <https://github.com/serde-rs/serde> |
-| serde_json | 1.0.154 | MIT OR Apache-2.0 | <https://github.com/serde-rs/json> |
+| serde | 1.0.230 | MIT OR Apache-2.0 | <https://github.com/serde-rs/serde> |
+| serde_core | 1.0.230 | MIT OR Apache-2.0 | <https://github.com/serde-rs/serde> |
+| serde_derive | 1.0.230 | MIT OR Apache-2.0 | <https://github.com/serde-rs/serde> |
+| serde_json | 1.0.157 | MIT OR Apache-2.0 | <https://github.com/serde-rs/json> |
 | signal-hook | 0.4.6 | MIT OR Apache-2.0 | <https://github.com/vorner/signal-hook> |
 | signal-hook-registry | 1.4.9 | MIT OR Apache-2.0 | <https://github.com/vorner/signal-hook> |
 | skrifa | 0.40.0 | MIT OR Apache-2.0 | <https://github.com/googlefonts/fontations> |
-| skrifa | 0.44.0 | MIT OR Apache-2.0 | <https://github.com/googlefonts/fontations> |
+| skrifa | 0.50.0 | MIT OR Apache-2.0 | <https://github.com/googlefonts/fontations> |
 | slotmap | 1.1.1 | Zlib | <https://github.com/orlp/slotmap> |
 | smallvec | 1.16.6 | MIT OR Apache-2.0 | <https://github.com/smallvec/smallvec> |
 | smol_str | 0.3.7 | MIT OR Apache-2.0 | <https://github.com/rust-lang/rust-analyzer/tree/master/lib/smol_str> |
+| stable_deref_trait | 1.2.1 | MIT OR Apache-2.0 | <https://github.com/storyyeller/stable_deref_trait> |
 | static_assertions | 1.1.0 | MIT OR Apache-2.0 | <https://github.com/nvzqz/static-assertions-rs> |
-| swash | 0.2.10 | Apache-2.0 OR MIT | <https://github.com/dfrg/swash> |
+| swash | 0.2.11 | Apache-2.0 OR MIT | <https://github.com/dfrg/swash> |
 | syn | 2.0.119 | MIT OR Apache-2.0 | <https://github.com/dtolnay/syn> |
 | syn | 3.0.10 | MIT OR Apache-2.0 | <https://github.com/dtolnay/syn> |
+| synstructure | 0.14.0 | MIT | <https://github.com/mystor/synstructure> |
 | sys-locale | 0.3.2 | MIT OR Apache-2.0 | <https://github.com/1Password/sys-locale> |
 | termcolor | 1.4.1 | Unlicense OR MIT | <https://github.com/BurntSushi/termcolor> |
 | thiserror | 1.0.69 | MIT OR Apache-2.0 | <https://github.com/dtolnay/thiserror> |
@@ -111,7 +114,7 @@ GPL-3.0-or-later (see `LICENSE`), which is compatible with all of these licenses
 | unicode-ident | 1.0.27 | (MIT OR Apache-2.0) AND Unicode-3.0 | <https://github.com/dtolnay/unicode-ident> |
 | unicode-linebreak | 0.1.5 | Apache-2.0 | <https://github.com/axelf4/unicode-linebreak> |
 | unicode-script | 0.5.9 | MIT OR Apache-2.0 | <https://github.com/unicode-rs/unicode-script> |
-| unicode-segmentation | 1.13.3 | MIT OR Apache-2.0 | <https://github.com/unicode-rs/unicode-segmentation> |
+| unicode-segmentation | 1.14.0 | MIT OR Apache-2.0 | <https://github.com/unicode-rs/unicode-segmentation> |
 | unicode-width | 0.2.3 | MIT OR Apache-2.0 | <https://github.com/unicode-rs/unicode-width> |
 | vte | 0.15.0 | Apache-2.0 OR MIT | <https://github.com/alacritty/vte> |
 | winapi-util | 0.1.11 | Unlicense OR MIT | <https://github.com/BurntSushi/winapi-util> |
@@ -130,7 +133,11 @@ GPL-3.0-or-later (see `LICENSE`), which is compatible with all of these licenses
 | windows_x86_64_gnullvm | 0.52.6 | MIT OR Apache-2.0 | <https://github.com/microsoft/windows-rs> |
 | windows_x86_64_msvc | 0.52.6 | MIT OR Apache-2.0 | <https://github.com/microsoft/windows-rs> |
 | yazi | 0.2.2 | Apache-2.0 OR MIT | <https://github.com/dfrg/yazi> |
+| yoke | 0.8.4 | Unicode-3.0 | <https://github.com/unicode-org/icu4x> |
+| yoke-derive | 0.8.4 | Unicode-3.0 | <https://github.com/unicode-org/icu4x> |
 | zeno | 0.3.3 | Apache-2.0 OR MIT | <https://github.com/dfrg/zeno> |
+| zerofrom | 0.1.8 | Unicode-3.0 | <https://github.com/unicode-org/icu4x> |
+| zerofrom-derive | 0.1.8 | Unicode-3.0 | <https://github.com/unicode-org/icu4x> |
 | zmij | 1.0.23 | MIT | <https://github.com/dtolnay/zmij> |
 
 ## Used only while building (18 crates)
@@ -140,16 +147,16 @@ Code generators and build tools run by Cargo; they are not part of the program i
 | Crate | Version | License | Source |
 | --- | --- | --- | --- |
 | anyhow | 1.0.105 | MIT OR Apache-2.0 | <https://github.com/dtolnay/anyhow> |
-| cc | 1.13.0 | MIT OR Apache-2.0 | <https://github.com/rust-lang/cc-rs> |
+| cc | 1.14.0 | MIT OR Apache-2.0 | <https://github.com/rust-lang/cc-rs> |
 | codespan-reporting | 0.11.1 | Apache-2.0 | <https://github.com/brendanzab/codespan> |
-| cxx-build | 1.0.205 | MIT OR Apache-2.0 | <https://github.com/dtolnay/cxx> |
+| cxx-build | 1.0.206 | MIT OR Apache-2.0 | <https://github.com/dtolnay/cxx> |
 | cxx-qt-build | 0.10.0 | MIT OR Apache-2.0 | <https://github.com/KDAB/cxx-qt/> |
-| cxxbridge-flags | 1.0.205 | MIT OR Apache-2.0 | <https://github.com/dtolnay/cxx> |
-| find-msvc-tools | 0.1.17 | MIT OR Apache-2.0 | <https://github.com/rust-lang/cc-rs> |
-| getrandom | 0.4.3 | MIT OR Apache-2.0 | <https://github.com/rust-random/getrandom> |
+| cxxbridge-flags | 1.0.206 | MIT OR Apache-2.0 | <https://github.com/dtolnay/cxx> |
+| find-msvc-tools | 0.1.18 | MIT OR Apache-2.0 | <https://github.com/rust-lang/cc-rs> |
+| getrandom | 0.4.4 | MIT OR Apache-2.0 | <https://github.com/rust-random/getrandom> |
 | jobserver | 0.1.35 | MIT OR Apache-2.0 | <https://github.com/rust-lang/jobserver-rs> |
 | qt-build-utils | 0.10.0 | MIT OR Apache-2.0 | <https://github.com/KDAB/cxx-qt/> |
-| r-efi | 6.0.0 | MIT OR Apache-2.0 OR LGPL-2.1-or-later | <https://github.com/r-efi/r-efi> |
+| r-efi | 7.2.0 | MIT OR Apache-2.0 OR LGPL-2.1-or-later | <https://github.com/r-efi/r-efi> |
 | rustversion | 1.0.23 | MIT OR Apache-2.0 | <https://github.com/dtolnay/rustversion> |
 | scratch | 1.0.9 | MIT OR Apache-2.0 | <https://github.com/dtolnay/scratch> |
 | semver | 1.0.28 | MIT OR Apache-2.0 | <https://github.com/dtolnay/semver> |
@@ -165,7 +172,7 @@ source packages (identical texts are shown once).
 
 ### COPYING
 
-Used by: aho-corasick 1.1.5, memchr 2.8.3, termcolor 1.4.1, winapi-util 0.1.11
+Used by: aho-corasick 1.1.5, memchr 2.8.4, termcolor 1.4.1, winapi-util 0.1.11
 
 ```text
 This project is dual-licensed under the Unlicense and MIT licenses.
@@ -298,7 +305,7 @@ according to those terms.
 
 ### COPYRIGHT
 
-Used by: unicode-segmentation 1.13.3, unicode-width 0.2.3
+Used by: unicode-segmentation 1.14.0, unicode-width 0.2.3
 
 ```text
 Licensed under the Apache License, Version 2.0
@@ -532,6 +539,73 @@ the following restrictions:
  3. This notice may not be removed or altered from any source distribution.
 ```
 
+### LICENSE
+
+Used by: synstructure 0.14.0
+
+```text
+Copyright 2016 Nika Layzell
+
+Permission is hereby granted, free of charge, to any person obtaining a copy of this software and associated documentation files (the "Software"), to deal in the Software without restriction, including without limitation the rights to use, copy, modify, merge, publish, distribute, sublicense, and/or sell copies of the Software, and to permit persons to whom the Software is furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
+```
+
+### LICENSE
+
+Used by: yoke 0.8.4, yoke-derive 0.8.4, zerofrom 0.1.8, zerofrom-derive 0.1.8
+
+```text
+UNICODE LICENSE V3
+
+COPYRIGHT AND PERMISSION NOTICE
+
+Copyright © 2020-2024 Unicode, Inc.
+
+NOTICE TO USER: Carefully read the following legal agreement. BY
+DOWNLOADING, INSTALLING, COPYING OR OTHERWISE USING DATA FILES, AND/OR
+SOFTWARE, YOU UNEQUIVOCALLY ACCEPT, AND AGREE TO BE BOUND BY, ALL OF THE
+TERMS AND CONDITIONS OF THIS AGREEMENT. IF YOU DO NOT AGREE, DO NOT
+DOWNLOAD, INSTALL, COPY, DISTRIBUTE OR USE THE DATA FILES OR SOFTWARE.
+
+Permission is hereby granted, free of charge, to any person obtaining a
+copy of data files and any associated documentation (the "Data Files") or
+software and any associated documentation (the "Software") to deal in the
+Data Files or Software without restriction, including without limitation
+the rights to use, copy, modify, merge, publish, distribute, and/or sell
+copies of the Data Files or Software, and to permit persons to whom the
+Data Files or Software are furnished to do so, provided that either (a)
+this copyright and permission notice appear with all copies of the Data
+Files or Software, or (b) this copyright and permission notice appear in
+associated Documentation.
+
+THE DATA FILES AND SOFTWARE ARE PROVIDED "AS IS", WITHOUT WARRANTY OF ANY
+KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF
+MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT OF
+THIRD PARTY RIGHTS.
+
+IN NO EVENT SHALL THE COPYRIGHT HOLDER OR HOLDERS INCLUDED IN THIS NOTICE
+BE LIABLE FOR ANY CLAIM, OR ANY SPECIAL INDIRECT OR CONSEQUENTIAL DAMAGES,
+OR ANY DAMAGES WHATSOEVER RESULTING FROM LOSS OF USE, DATA OR PROFITS,
+WHETHER IN AN ACTION OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION,
+ARISING OUT OF OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THE DATA
+FILES OR SOFTWARE.
+
+Except as contained in this notice, the name of a copyright holder shall
+not be used in advertising or otherwise to promote the sale, use or other
+dealings in these Data Files or Software without prior written
+authorization of the copyright holder.
+
+SPDX-License-Identifier: Unicode-3.0
+
+—
+
+Portions of ICU4X may have been adapted from ICU4C and/or ICU4J.
+ICU 1.8.1 to ICU 57.1 © 1995-2016 International Business Machines Corporation and others.
+```
+
 ### LICENSE-APACHE
 
 Used by: alacritty_terminal 0.26.0
@@ -742,7 +816,7 @@ limitations under the License.
 
 ### LICENSE-APACHE
 
-Used by: arrayvec 0.7.9, atomic-waker 1.1.2, base64 0.22.1, bitflags 2.13.2, bytemuck 1.25.2, bytemuck_derive 1.12.1, cfg-if 1.0.5, clang-format 0.3.0, codespan-reporting 0.13.1, concurrent-queue 2.5.0, crossbeam-utils 0.8.23, cxx-qt 0.10.0, cxx-qt-gen 0.10.0, cxx-qt-lib 0.10.0, cxx-qt-macro 0.10.0, equivalent 1.0.3, errno 0.3.15, fastrand 2.5.0, hashbrown 0.17.2, hermit-abi 0.5.3, indexmap 2.14.2, linux-raw-sys 0.12.1, lock_api 0.4.14, log 0.4.35, miow 0.6.1, once_cell 1.21.4, parking_lot 0.12.5, parking_lot_core 0.9.12, piper 0.2.5, polling 3.12.0, regex 1.13.2, regex-automata 0.4.19, regex-syntax 0.8.12, roxmltree 0.21.2, rustix 1.1.6, rustix-openpty 0.2.0, scopeguard 1.2.0, self_cell 1.3.0, signal-hook 0.4.6, signal-hook-registry 1.4.9, smallvec 1.16.6, smol_str 0.3.7, static_assertions 1.1.0, swash 0.2.10, sys-locale 0.3.2, tinyvec 1.13.3, ttf-parser 0.25.1, unicode-bidi 0.3.18, unicode-linebreak 0.1.5, unicode-segmentation 1.13.3, unicode-width 0.2.3, yazi 0.2.2, zeno 0.3.3
+Used by: arrayvec 0.7.9, atomic-waker 1.1.2, base64 0.23.1, base64 0.22.1, bitflags 2.13.2, bytemuck 1.25.2, bytemuck_derive 1.12.1, cfg-if 1.0.5, clang-format 0.3.0, codespan-reporting 0.13.1, concurrent-queue 2.5.0, crossbeam-utils 0.8.23, cxx-qt 0.10.0, cxx-qt-gen 0.10.0, cxx-qt-lib 0.10.0, cxx-qt-macro 0.10.0, equivalent 1.0.3, errno 0.3.15, fastrand 2.5.0, hashbrown 0.17.2, hermit-abi 0.5.3, indexmap 2.15.0, linux-raw-sys 0.12.1, lock_api 0.4.14, log 0.4.35, miow 0.6.1, once_cell 1.21.4, parking_lot 0.12.5, parking_lot_core 0.9.12, piper 0.2.5, polling 3.12.0, regex 1.13.2, regex-automata 0.4.19, regex-syntax 0.8.12, roxmltree 0.21.3, rustix 1.1.6, rustix-openpty 0.2.0, scopeguard 1.2.0, self_cell 1.3.0, signal-hook 0.4.6, signal-hook-registry 1.4.9, smallvec 1.16.6, smol_str 0.3.7, stable_deref_trait 1.2.1, static_assertions 1.1.0, swash 0.2.11, sys-locale 0.3.2, tinyvec 1.13.3, ttf-parser 0.25.1, unicode-bidi 0.3.18, unicode-linebreak 0.1.5, unicode-segmentation 1.14.0, unicode-width 0.2.3, yazi 0.2.2, zeno 0.3.3
 
 ```text
 Apache License
@@ -1366,7 +1440,7 @@ Apache License
 
 ### LICENSE-APACHE
 
-Used by: cxx 1.0.205, cxx-gen 0.7.205, cxxbridge-macro 1.0.205, indoc 2.0.8, itoa 1.0.19, libc 0.2.191, linebender_resource_handle 0.1.1, link-cplusplus 1.0.12, pin-project-lite 0.2.19, proc-macro2 1.0.107, quote 1.0.47, rustc-hash 2.1.4, serde 1.0.229, serde_core 1.0.229, serde_derive 1.0.229, serde_json 1.0.154, syn 2.0.119, syn 3.0.10, thiserror 1.0.69, thiserror-impl 1.0.69, unicode-ident 1.0.27, vte 0.15.0
+Used by: cxx 1.0.206, cxx-gen 0.7.206, cxxbridge-macro 1.0.206, indoc 2.0.8, itoa 1.0.19, libc 0.2.191, linebender_resource_handle 0.1.1, link-cplusplus 1.0.12, pin-project-lite 0.2.19, proc-macro2 1.0.107, quote 1.0.47, rustc-hash 2.1.5, serde 1.0.230, serde_core 1.0.230, serde_derive 1.0.230, serde_json 1.0.157, syn 3.0.10, syn 2.0.119, thiserror 1.0.69, thiserror-impl 1.0.69, unicode-ident 1.0.27, vte 0.15.0
 
 ```text
 Apache License
@@ -1549,7 +1623,7 @@ END OF TERMS AND CONDITIONS
 
 ### LICENSE-APACHE
 
-Used by: env_filter 2.1.0, env_logger 0.11.12
+Used by: env_filter 2.1.0, env_logger 0.11.13
 
 ```text
 Apache License
@@ -1831,7 +1905,7 @@ limitations under the License.
 
 ### LICENSE-APACHE
 
-Used by: font-types 0.12.7, read-fonts 0.41.0, skrifa 0.44.0
+Used by: font-types 0.12.7, read-fonts 0.47.0, skrifa 0.50.0
 
 ```text
 Apache License
@@ -2935,7 +3009,7 @@ limitations under the License.
 
 ### license-apache-2.0
 
-Used by: windows-link 0.101.0, windows-link 0.2.1, windows-sys 0.101.0, windows-sys 0.61.2, windows-sys 0.59.0, windows-targets 0.52.6, windows_aarch64_gnullvm 0.52.6, windows_aarch64_msvc 0.52.6, windows_i686_gnu 0.52.6, windows_i686_gnullvm 0.52.6, windows_i686_msvc 0.52.6, windows_x86_64_gnu 0.52.6, windows_x86_64_gnullvm 0.52.6, windows_x86_64_msvc 0.52.6
+Used by: windows-link 0.101.0, windows-link 0.2.1, windows-sys 0.101.0, windows-sys 0.59.0, windows-sys 0.61.2, windows-targets 0.52.6, windows_aarch64_gnullvm 0.52.6, windows_aarch64_msvc 0.52.6, windows_i686_gnu 0.52.6, windows_i686_gnullvm 0.52.6, windows_i686_msvc 0.52.6, windows_x86_64_gnu 0.52.6, windows_x86_64_gnullvm 0.52.6, windows_x86_64_msvc 0.52.6
 
 ```text
 Apache License
@@ -3714,7 +3788,7 @@ Public License instead of this License.
 
 ### LICENSE-MIT
 
-Used by: aho-corasick 1.1.5, memchr 2.8.3, termcolor 1.4.1
+Used by: aho-corasick 1.1.5, memchr 2.8.4, termcolor 1.4.1
 
 ```text
 The MIT License (MIT)
@@ -3774,7 +3848,7 @@ DEALINGS IN THE SOFTWARE.
 
 ### LICENSE-MIT
 
-Used by: atomic-waker 1.1.2, concurrent-queue 2.5.0, cxx 1.0.205, cxx-gen 0.7.205, cxxbridge-macro 1.0.205, fastrand 2.5.0, hermit-abi 0.5.3, home 0.5.12, indoc 2.0.8, itoa 1.0.19, link-cplusplus 1.0.12, linux-raw-sys 0.12.1, once_cell 1.21.4, pin-project-lite 0.2.19, piper 0.2.5, polling 3.12.0, proc-macro2 1.0.107, quote 1.0.47, rustc-hash 2.1.4, rustix 1.1.6, rustix-openpty 0.2.0, serde 1.0.229, serde_core 1.0.229, serde_derive 1.0.229, serde_json 1.0.154, smol_str 0.3.7, syn 2.0.119, syn 3.0.10, thiserror 1.0.69, thiserror-impl 1.0.69, tinyvec 1.13.3, unicode-ident 1.0.27, zmij 1.0.23
+Used by: atomic-waker 1.1.2, concurrent-queue 2.5.0, cxx 1.0.206, cxx-gen 0.7.206, cxxbridge-macro 1.0.206, fastrand 2.5.0, hermit-abi 0.5.3, home 0.5.12, indoc 2.0.8, itoa 1.0.19, link-cplusplus 1.0.12, linux-raw-sys 0.12.1, once_cell 1.21.4, pin-project-lite 0.2.19, piper 0.2.5, polling 3.12.0, proc-macro2 1.0.107, quote 1.0.47, rustc-hash 2.1.5, rustix 1.1.6, rustix-openpty 0.2.0, serde 1.0.230, serde_core 1.0.230, serde_derive 1.0.230, serde_json 1.0.157, smol_str 0.3.7, syn 3.0.10, syn 2.0.119, thiserror 1.0.69, thiserror-impl 1.0.69, tinyvec 1.13.3, unicode-ident 1.0.27, zmij 1.0.23
 
 ```text
 Permission is hereby granted, free of charge, to any
@@ -3810,6 +3884,34 @@ Used by: base64 0.22.1
 The MIT License (MIT)
 
 Copyright (c) 2015 Alice Maz
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in
+all copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
+THE SOFTWARE.
+```
+
+### LICENSE-MIT
+
+Used by: base64 0.23.1
+
+```text
+The MIT License (MIT)
+
+Copyright (c) 2025 Alice Maz, Marshall Pierce
 
 Permission is hereby granted, free of charge, to any person obtaining a copy
 of this software and associated documentation files (the "Software"), to deal
@@ -4000,7 +4102,7 @@ SOFTWARE.
 
 ### LICENSE-MIT
 
-Used by: env_filter 2.1.0, env_logger 0.11.12
+Used by: env_filter 2.1.0, env_logger 0.11.13
 
 ```text
 Copyright (c) Individual contributors
@@ -4122,7 +4224,7 @@ DEALINGS IN THE SOFTWARE.
 
 ### LICENSE-MIT
 
-Used by: font-types 0.12.7, read-fonts 0.41.0, skrifa 0.44.0
+Used by: font-types 0.12.7, read-fonts 0.47.0, skrifa 0.50.0
 
 ```text
 Copyright (c) 2019 Fontations Developers
@@ -4219,7 +4321,7 @@ DEALINGS IN THE SOFTWARE.
 
 ### LICENSE-MIT
 
-Used by: indexmap 2.14.2
+Used by: indexmap 2.15.0
 
 ```text
 Copyright (c) 2016--2017
@@ -4388,7 +4490,7 @@ THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLI
 
 ### LICENSE-MIT
 
-Used by: roxmltree 0.21.2
+Used by: roxmltree 0.21.3
 
 ```text
 The MIT License (MIT)
@@ -4512,6 +4614,38 @@ DEALINGS IN THE SOFTWARE.
 
 ### LICENSE-MIT
 
+Used by: stable_deref_trait 1.2.1
+
+```text
+Copyright (c) 2017 Robert Grosse
+
+Permission is hereby granted, free of charge, to any
+person obtaining a copy of this software and associated
+documentation files (the "Software"), to deal in the
+Software without restriction, including without
+limitation the rights to use, copy, modify, merge,
+publish, distribute, sublicense, and/or sell copies of
+the Software, and to permit persons to whom the Software
+is furnished to do so, subject to the following
+conditions:
+
+The above copyright notice and this permission notice
+shall be included in all copies or substantial portions
+of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF
+ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED
+TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A
+PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT
+SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY
+CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION
+OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
+IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
+DEALINGS IN THE SOFTWARE.
+```
+
+### LICENSE-MIT
+
 Used by: static_assertions 1.1.0
 
 ```text
@@ -4540,7 +4674,7 @@ SOFTWARE.
 
 ### LICENSE-MIT
 
-Used by: swash 0.2.10, yazi 0.2.2, zeno 0.3.3
+Used by: swash 0.2.11, yazi 0.2.2, zeno 0.3.3
 
 ```text
 Copyright (c) 2020 Chad Brokaw
@@ -4626,7 +4760,7 @@ THE SOFTWARE.
 
 ### LICENSE-MIT
 
-Used by: unicode-bidi 0.3.18, unicode-segmentation 1.13.3, unicode-width 0.2.3
+Used by: unicode-bidi 0.3.18, unicode-segmentation 1.14.0, unicode-width 0.2.3
 
 ```text
 Copyright (c) 2015 The Rust Project Developers
@@ -4752,7 +4886,7 @@ THE SOFTWARE.
 
 ### license-mit
 
-Used by: windows-link 0.101.0, windows-link 0.2.1, windows-sys 0.101.0, windows-sys 0.61.2, windows-sys 0.59.0, windows-targets 0.52.6, windows_aarch64_gnullvm 0.52.6, windows_aarch64_msvc 0.52.6, windows_i686_gnu 0.52.6, windows_i686_gnullvm 0.52.6, windows_i686_msvc 0.52.6, windows_x86_64_gnu 0.52.6, windows_x86_64_gnullvm 0.52.6, windows_x86_64_msvc 0.52.6
+Used by: windows-link 0.101.0, windows-link 0.2.1, windows-sys 0.101.0, windows-sys 0.59.0, windows-sys 0.61.2, windows-targets 0.52.6, windows_aarch64_gnullvm 0.52.6, windows_aarch64_msvc 0.52.6, windows_i686_gnu 0.52.6, windows_i686_gnullvm 0.52.6, windows_i686_msvc 0.52.6, windows_x86_64_gnu 0.52.6, windows_x86_64_gnullvm 0.52.6, windows_x86_64_msvc 0.52.6
 
 ```text
 MIT License
@@ -5179,7 +5313,7 @@ Copyright notices are retained in src/* files where relevant.
 
 ### UNLICENSE
 
-Used by: aho-corasick 1.1.5, memchr 2.8.3, termcolor 1.4.1, winapi-util 0.1.11
+Used by: aho-corasick 1.1.5, memchr 2.8.4, termcolor 1.4.1, winapi-util 0.1.11
 
 ```text
 This is free and unencumbered software released into the public domain.

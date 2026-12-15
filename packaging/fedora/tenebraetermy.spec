@@ -1,0 +1,98 @@
+%global debug_package %{nil}
+
+Name:           tenebraetermy
+Version:        0.1.11
+Release:        1%{?dist}
+Summary:        GPU-accelerated terminal emulator (Qt Quick, KDE Frameworks 6, Rust)
+License:        GPL-3.0-or-later
+URL:            https://github.com/tenebraemiles/tenebraetermy
+Source0:        %{name}-%{version}.tar.gz
+
+BuildRequires:  cargo
+BuildRequires:  rust
+BuildRequires:  gcc-c++
+BuildRequires:  lld
+BuildRequires:  qt6-qtbase-devel
+BuildRequires:  qt6-qtbase-private-devel
+BuildRequires:  qt6-qtdeclarative-devel
+BuildRequires:  qt6-qtsvg-devel
+BuildRequires:  qt6-qtwayland-devel
+BuildRequires:  qt6-qtshadertools-devel
+BuildRequires:  vulkan-headers
+BuildRequires:  kf6-kcoreaddons-devel
+BuildRequires:  kf6-kwindowsystem-devel
+BuildRequires:  kf6-knotifications-devel
+BuildRequires:  kf6-kcrash-devel
+BuildRequires:  kf6-kiconthemes-devel
+BuildRequires:  kf6-kglobalaccel-devel
+BuildRequires:  layer-shell-qt-devel
+BuildRequires:  librsvg2-tools
+BuildRequires:  desktop-file-utils
+BuildRequires:  hicolor-icon-theme
+
+Requires:       qt6-qtdeclarative
+Requires:       qt6-qtsvg
+Requires:       qt6-qtwayland
+Requires:       hicolor-icon-theme
+Recommends:     qqc2-desktop-style
+Recommends:     breeze-icon-theme
+Recommends:     vulkan-loader
+
+%description
+Tenebraetermy is a GPU-accelerated terminal emulator written in Rust and Qt Quick
+with full KDE Frameworks 6 integration (KWin background blur, KNotifications,
+KAboutData, KCrash, KIconThemes, and Wayland drop-down mode via KGlobalAccel and
+LayerShellQt).
+
+%prep
+%autosetup -n %{name}-%{version}
+cargo_ver=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
+if [ "$cargo_ver" != "%{version}" ]; then
+    echo "Spec version %{version} != Cargo.toml $cargo_ver" >&2
+    exit 1
+fi
+
+%build
+export QMAKE=%{_bindir}/qmake6
+export CARGO_TARGET_DIR="%{_builddir}/%{name}-%{version}/target"
+cargo build --release --locked
+
+%check
+export QMAKE=%{_bindir}/qmake6
+export CARGO_TARGET_DIR="%{_builddir}/%{name}-%{version}/target"
+cargo test --release --locked
+
+%install
+install -Dm755 target/release/%{name} %{buildroot}%{_bindir}/%{name}
+install -Dm644 assets/%{name}.desktop %{buildroot}%{_datadir}/applications/%{name}.desktop
+desktop-file-validate %{buildroot}%{_datadir}/applications/%{name}.desktop
+install -Dm644 assets/%{name}.notifyrc %{buildroot}%{_datadir}/knotifications6/%{name}.notifyrc
+install -Dm644 assets/%{name}.svg %{buildroot}%{_datadir}/icons/hicolor/scalable/apps/%{name}.svg
+
+for size in 16 22 24 32 48 64 128 256; do
+    src="assets/%{name}.svg"
+    if [ "$size" -le 24 ]; then
+        src="assets/%{name}-small.svg"
+    fi
+    install -d "%{buildroot}%{_datadir}/icons/hicolor/${size}x${size}/apps"
+    rsvg-convert -w "$size" -h "$size" "$src" -o "%{buildroot}%{_datadir}/icons/hicolor/${size}x${size}/apps/%{name}.png"
+done
+
+for shell in bash zsh fish; do
+    install -Dm644 "shell-integration/%{name}.${shell}" "%{buildroot}%{_datadir}/%{name}/shell-integration/%{name}.${shell}"
+done
+
+%files
+%license LICENSE
+%license THIRD-PARTY-NOTICES.md
+%license licenses/*
+%{_bindir}/%{name}
+%{_datadir}/applications/%{name}.desktop
+%{_datadir}/knotifications6/%{name}.notifyrc
+%{_datadir}/icons/hicolor/scalable/apps/%{name}.svg
+%{_datadir}/icons/hicolor/*/apps/%{name}.png
+%{_datadir}/%{name}/
+
+%changelog
+* Tue Dec 15 2026 Tenebraetermy Contributors <https://github.com/tenebraemiles/tenebraetermy> - 0.1.11-1
+- Initial Fedora RPM package with full KDE Frameworks 6 integration

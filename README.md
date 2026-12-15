@@ -15,8 +15,8 @@ The name is on purpose: **T**enebrae **T**erm**Y** abbreviates to **TTY**, short
 the machines that terminals (and terminal emulators) descend from — the name Unix still uses for
 terminal devices (`/dev/tty`).
 
-- **Interface** — Qt Quick / QML (window, tabs) following the desktop theme — on KDE Plasma the `org.kde.desktop` style (Breeze, your color scheme and icons) — bridged to Rust with [`cxx-qt`](https://github.com/KDAB/cxx-qt)
-- **Rendering** — Qt RHI through a `QQuickRhiItem`, **Vulkan by default** (falls back to OpenGL when Vulkan is unavailable): one instanced draw call per frame, glyph atlas
+- **Interface & Desktop** — Qt Quick / QML (window, tabs) with **KDE Frameworks 6** (`KCoreAddons`, `KWindowSystem`, `KNotifications`, `KCrash`, `KIconThemes`, `KGlobalAccel`, `LayerShellQt`) following the desktop theme — on KDE Plasma the `org.kde.desktop` style (Breeze, your color scheme and icons) — bridged to Rust with [`cxx-qt`](https://github.com/KDAB/cxx-qt)
+- **Rendering** — Qt RHI through a `QQuickRhiItem`, **Vulkan by default** (falls back to OpenGL when Vulkan is unavailable; Direct3D 11 on Windows): one instanced draw call per frame, glyph atlas, compositor background blur and custom background images
 - **Terminal emulation** — [`alacritty_terminal`](https://crates.io/crates/alacritty_terminal) (VT parser, grid, scrollback, PTY)
 - **Fonts** — [`cosmic-text`](https://crates.io/crates/cosmic-text) (system font discovery, fallback, shaping, swash rasterization)
 
@@ -31,28 +31,36 @@ color palette in the default Tenebrae theme](docs/screenshots/main.png)
 Each [release](https://github.com/tenebraemiles/tenebraetermy/releases) has:
 
 - **Windows**: an installer and a portable zip (see [On Microsoft Windows](#on-microsoft-windows)).
-- **Arch Linux**: a package, `sudo pacman -U tenebraetermy-*.pkg.tar.zst`. It uses the system's
-  Qt and KDE libraries, so it has the KDE look (with `qqc2-desktop-style`) and the
-  [drop-down terminal](#drop-down-terminal). `packaging/arch/PKGBUILD` builds it from this tree.
+- **Arch Linux**: a package, `sudo pacman -U tenebraetermy-*.pkg.tar.zst`. It links the system's
+  Qt 6 and KDE Frameworks 6 libraries, giving you the KDE look (with `qqc2-desktop-style`), KWin
+  background blur, `KNotifications`, `KCrash`, and the [drop-down terminal](#drop-down-terminal).
+  `packaging/arch/PKGBUILD` builds it from this tree.
+- **Fedora**: an RPM package, `sudo dnf install ./tenebraetermy-*.rpm`. Built against Fedora's
+  system Qt 6 and KDE Frameworks 6 libraries with the same full KDE integration.
+  `packaging/fedora/tenebraetermy.spec` and `scripts/package-fedora.sh` build it from this tree.
+- **Debian 13 (Trixie) & Ubuntu 26.04 LTS**: `.deb` packages,
+  `sudo apt install ./tenebraetermy-*-debian13-amd64.deb` (or `ubuntu26.04`). Built against the
+  distro's system Qt 6 and KDE Frameworks 6 libraries with full KDE integration.
+  `scripts/package-deb.sh` builds them from this tree. (Older Ubuntu/Debian releases such as
+  Ubuntu 24.04 LTS / Linux Mint 22 ship Qt 6.4 and KF5, so use the AppImage there.)
 - **Other Linux distributions**: an AppImage (`chmod +x` it and run it). It brings its own Qt,
-  so it uses Qt's Fusion style with your system's colors and has no drop-down terminal.
+  so it uses Qt's Fusion style with your system's colors and omits KDE-only features.
   `scripts/package-appimage.sh` makes it.
 
 Or build it yourself:
 
 ## Requirements
 
-Qt ≥ 6.7 with Qt Quick, Qt Quick Controls and Qt Shader Tools (`qsb`). On Arch:
-`qt6-base qt6-declarative qt6-shadertools qt6-wayland vulkan-headers`. `qmake6` must be on
-`PATH` (or set `QMAKE`).
+Qt ≥ 6.7 with Qt Quick, Qt Quick Controls and Qt Shader Tools (`qsb`), plus KDE Frameworks 6 for
+full Linux desktop integration. `qmake6` or `qmake-qt6` must be on `PATH` (or set `QMAKE`).
 
-For KDE integration, install `qqc2-desktop-style` and `plasma-integration` (present on Plasma
-desktops). Without them the interface uses Qt's Fusion style with the system palette. Set
-`QT_QUICK_CONTROLS_STYLE` to force a particular style.
+- **Arch Linux**: `qt6-base qt6-declarative qt6-svg qt6-shadertools qt6-wayland vulkan-headers kcoreaddons kwindowsystem knotifications kcrash kiconthemes kglobalaccel layer-shell-qt` (and `qqc2-desktop-style` + `plasma-integration` for the Breeze look).
+- **Fedora**: `qt6-qtbase-devel qt6-qtbase-private-devel qt6-qtdeclarative-devel qt6-qtsvg-devel qt6-qtshadertools-devel qt6-qtwayland-devel vulkan-headers lld kf6-kcoreaddons-devel kf6-kwindowsystem-devel kf6-knotifications-devel kf6-kcrash-devel kf6-kiconthemes-devel kf6-kglobalaccel-devel layer-shell-qt-devel` (and `qqc2-desktop-style` + `breeze-icon-theme` at runtime).
+- **Debian 13 / Ubuntu 26.04**: `qmake6 qt6-base-dev qt6-base-private-dev qt6-declarative-dev qt6-declarative-dev-tools qt6-svg-dev qt6-wayland-dev qt6-shader-baker libvulkan-dev lld libkf6coreaddons-dev libkf6windowsystem-dev libkf6notifications-dev libkf6crash-dev libkf6iconthemes-dev libkf6globalaccel-dev liblayershellqtinterface-dev` (and `qml6-module-org-kde-desktop` + `breeze-icon-theme` at runtime).
 
-The [drop-down mode](#drop-down-terminal) needs `layer-shell-qt` and `kglobalaccel` (KDE; present
-on Plasma desktops) when building; without them it's left out (set `TENEBRAETERMY_NO_KDE=1` to
-leave it out anyway).
+Every KF6 module is detected automatically at build time; set `TENEBRAETERMY_NO_KDE=1` to build
+without KF6 (falls back to Qt's Fusion style, D-Bus notifications, and no drop-down/KWin blur).
+Set `QT_QUICK_CONTROLS_STYLE` to force a particular Controls style.
 
 ## Build & run
 
@@ -100,7 +108,8 @@ What's different on Windows:
 - Each WSL distribution gets a profile of its own (e.g. "Ubuntu (WSL)") the first time it's
   found, as in Windows Terminal; a profile you delete isn't made again.
 - The look is Windows 11's (Qt's FluentWinUI3 style), light or dark with the system, with Breeze
-  icons built in. Rendering uses Direct3D 11.
+  icons built in. Rendering uses Direct3D 11, and background blur uses native Windows DWM
+  Acrylic/Blur-Behind when enabled.
 - Settings, profiles and themes are in `%APPDATA%\tenebraetermy`.
 - [Shell integration](#shell-integration) comes as a PowerShell script, loaded automatically into
   PowerShell tabs.
@@ -118,8 +127,8 @@ from the info button on the tab bar: version, graphics backend, Qt/OS details, l
 **Copy System Info** button). Hold Shift in apps that use the mouse, like vim or htop. Middle click
 pastes from the clipboard.
 
-![About Tenebraetermy dialog showing version, active Vulkan graphics backend, Qt and OS details,
-project links, and Copy System Info](docs/screenshots/about.png)
+![About Tenebraetermy dialog showing version, active Vulkan graphics backend, Qt, KDE Frameworks 6,
+and OS details, project links, and Copy System Info](docs/screenshots/about.png)
 
 **Links** are underlined when you point at them: web addresses (`https://`, `ftp://`, `mailto:`,
 `file:`…) in the text, and links programs set themselves (OSC 8 hyperlinks, e.g. from
@@ -265,8 +274,13 @@ in a terminal's right-click menu jumps straight here with that terminal's profil
   versions become your own themes, named e.g. "Ember (edited)".) **Import…** themes made for iTerm2
   (`.itermcolors`, e.g. the iTerm2-Color-Schemes collection), Alacritty (`.toml`), Base16 (`.yaml`),
   Konsole (`.colorscheme`) or Windows Terminal (`.json`); **Export…** saves a theme as a readable
-  JSON file to share. Also background opacity (10–100 %, previewed live; only the default background
-  becomes see-through)
+  JSON file to share. Under **Background**: **Background opacity** (10–100 %, previewed live; only
+  the default background becomes see-through), **Blur background** (blurs desktop windows behind
+  transparent terminals via KWin / KF6 `KWindowSystem` on Linux or Windows 10/11 DWM Acrylic, and
+  automatically turns off on opaque tabs to save GPU power), and **Background image** (pick a local
+  PNG, JPEG, WebP, SVG or BMP with **Cover**, **Contain**, **Stretch** or **Tile** fit and 5–100 %
+  opacity; validated locally with a 32 MiB / 8192×8192 px safety limit, shared across tabs, and
+  bounded in VRAM)
 - **Behavior** — **Scrollback**: lines kept in memory (default 10,000) or unlimited;
   **Scrolling**: jump to the bottom on new output, mouse wheel speed; **Bell**: system bell sound
   (your desktop's bell), a line flashing around the terminal, both, or nothing, and marking the tab
@@ -287,9 +301,13 @@ to use the defaults, Cancel to keep your settings).
 | --- | --- |
 | [![Settings, Startup page: window size, reopening the last tabs and panes, and the drop-down terminal](docs/screenshots/settings-startup.png)](docs/screenshots/settings-startup.png) | [![Settings, Interaction page: selection, clipboard, mouse, closing and notifications](docs/screenshots/settings-interaction.png)](docs/screenshots/settings-interaction.png) |
 | **Appearance** | **Colors** |
-| [![Settings, Appearance page: live preview, font, spacing and cursor](docs/screenshots/settings-appearance.png)](docs/screenshots/settings-appearance.png) | [![Settings, Colors page: built-in themes and background opacity](docs/screenshots/settings-colors.png)](docs/screenshots/settings-colors.png) |
+| [![Settings, Appearance page: live preview, font, spacing and cursor](docs/screenshots/settings-appearance.png)](docs/screenshots/settings-appearance.png) | [![Settings, Colors page: built-in themes, background opacity, blur background and custom background image](docs/screenshots/settings-colors.png)](docs/screenshots/settings-colors.png) |
 | **Behavior** | **Tabs & Panes** |
 | [![Settings, Behavior page: scrollback, scrolling and bell](docs/screenshots/settings-behavior.png)](docs/screenshots/settings-behavior.png) | [![Settings, Tabs & Panes page: tab bar, tab size, tab title format and the SSH sessions panel](docs/screenshots/settings-tabs.png)](docs/screenshots/settings-tabs.png) |
+
+**Custom background image** (Colors page): blend a local image behind the terminal with configurable fit and opacity (optionally combined with transparency and KWin/DWM blur).
+
+![Tenebraetermy with a custom dark aurora background image blended behind crisp terminal text and color swatches](docs/screenshots/background-image.png)
 
 **Ligatures** (Appearance page) with a font that has them, here Fira Code: the same code without
 and with them.
@@ -336,9 +354,9 @@ starts (OSC 133) and which folder it's in (OSC 7). That enables:
   included), and the terminal learns when each command finishes and with which exit status
 
 To set it up, add one line to your shell's startup file (`scripts/install-user.sh` installs the
-scripts into `~/.local/share/tenebraetermy/shell-integration/`, the Arch package into
-`/usr/share/tenebraetermy/shell-integration/`; you can also use the `shell-integration/` folder
-of this repository):
+scripts into `~/.local/share/tenebraetermy/shell-integration/`, the Arch, Fedora, and Debian/Ubuntu
+packages into `/usr/share/tenebraetermy/shell-integration/`; you can also use the
+`shell-integration/` folder of this repository):
 
 ```sh
 # bash: end of ~/.bashrc
@@ -397,8 +415,11 @@ frame](docs/screenshots/drop-down.png)
 
 ## Notifications
 
-Tenebraetermy uses your desktop's notifications (KDE Plasma's, or any freedesktop notification
-service; on Windows, Windows notifications). Clicking a notification brings you to its tab, and a tab with news shows ● until you
+Tenebraetermy uses **KDE Frameworks 6 `KNotifications`** on KDE/Linux (with
+`tenebraetermy.notifyrc`, so sounds and popups can be customized in KDE System Settings →
+Notifications, and HTML-escaped bodies for safety), falling back to freedesktop D-Bus notifications
+on non-KF6 Linux builds and native Windows toast notifications on Windows. Clicking a notification
+brings you to its tab (using Wayland XDG activation tokens), and a tab with news shows ● until you
 look at it.
 
 - **Command finished** — when a command that ran at least 10 seconds (configurable in Settings →
@@ -424,9 +445,9 @@ previous / next match, wrapping around; **Esc** closes the search.
 | ----------------------- | -------------------------------------------------------------- |
 | `qml/app.qml`           | Entry point: opens the first window                            |
 | `qml/main.qml`          | Window and tab bar                                             |
-| `cpp/windowhub.*`       | `WindowHub`: opens windows, moves terminals between them       |
+| `cpp/windowhub.*`       | `WindowHub`: windows, blur effects (KF6/DWM), image validation |
 | `cpp/terminalview.*`    | `TerminalView` QML item: Qt input events, RHI rendering        |
-| `cpp/app.h`             | Startup: desktop style, Vulkan selection, QML engine           |
+| `cpp/app.h`             | Startup: KF6 (`KAboutData`, `KCrash`, `KIconTheme`), style, Vulkan |
 | `src/session.rs`        | `TerminalSession` QObject: one shell + terminal state per tab  |
 | `src/frame.rs`          | Builds per-frame GPU quads from the terminal grid              |
 | `src/font.rs`, `atlas.rs`, `boxdraw.rs` | Fonts, glyph atlas packing, procedural box drawing |
@@ -434,10 +455,13 @@ previous / next match, wrapping around; **Esc** closes the search.
 | `src/shortcuts.rs`      | Configurable shortcut actions and their defaults               |
 | `src/ssh_hosts.rs`      | SSH sessions: isolated `ssh/config` hosts, saved servers, ssh command |
 | `shaders/`              | GLSL shaders, compiled by `qsb` at build time                  |
-| `assets/`               | App icon (detailed + small-size SVG), `.desktop` entry          |
-| `scripts/install-user.sh` | Per-user install of binary, icons and launcher entry         |
+| `assets/`               | App icon (detailed + small-size SVG), `.desktop`, `.notifyrc`  |
+| `scripts/install-user.sh` | Per-user install of binary, icons, `.desktop` and `.notifyrc` |
 | `scripts/package-appimage.sh` | AppImage with Qt bundled (`target/dist`)                 |
+| `scripts/package-fedora.sh` | Fedora RPM package builder (`target/dist`)                 |
+| `scripts/package-deb.sh` | Debian/Ubuntu `.deb` package builder (`target/dist`)          |
 | `packaging/arch/PKGBUILD` | Arch Linux package built from this tree                      |
+| `packaging/fedora/tenebraetermy.spec` | Fedora RPM spec file built from this tree        |
 | `docs/releases/`        | Release notes; pushing a tag `v<version>` publishes a release  |
 | `scripts/third_party_notices.py` | Regenerates `THIRD-PARTY-NOTICES.md` from Cargo's metadata |
 | `THIRD-PARTY-NOTICES.md` | Every Rust crate used: version, license and license texts   |
@@ -502,7 +526,7 @@ contributors.
 | [regex](https://github.com/rust-lang/regex) (regex-automata) | Regular expressions for search (used by alacritty_terminal) | Andrew Gallant and the Rust project | MIT or Apache-2.0 |
 | [libc](https://github.com/rust-lang/libc), [log](https://github.com/rust-lang/log), [env_logger](https://github.com/rust-cli/env_logger) | System calls, logging | The Rust project, rust-cli | MIT or Apache-2.0 |
 
-These and all the smaller crates they depend on (137 in total) are listed with their versions and
+These and all the smaller crates they depend on (144 in total) are listed with their versions and
 licenses in [THIRD-PARTY-NOTICES.md](THIRD-PARTY-NOTICES.md), generated by
 `scripts/third_party_notices.py`.
 
@@ -510,7 +534,8 @@ licenses in [THIRD-PARTY-NOTICES.md](THIRD-PARTY-NOTICES.md), generated by
 
 | Project | Used for | By | License |
 | --- | --- | --- | --- |
-| [Qt 6](https://www.qt.io): Qt Quick, Qt Quick Controls, Qt RHI, Qt Wayland, Qt Shader Tools | Interface, GPU rendering (Vulkan/OpenGL), shader compilation at build time | The Qt Company and the Qt Project | LGPL-3.0 / GPL-3.0 (or commercial) |
+| [Qt 6](https://www.qt.io): Qt Quick, Qt Quick Controls, Qt RHI, Qt Wayland, Qt Shader Tools | Interface, GPU rendering (Vulkan/OpenGL/Direct3D 11), shader compilation at build time | The Qt Company and the Qt Project | LGPL-3.0 / GPL-3.0 (or commercial) |
+| [KDE Frameworks 6](https://develop.kde.org/products/frameworks/): `KCoreAddons`, `KWindowSystem`, `KNotifications`, `KCrash`, `KIconThemes`, `KGlobalAccel`, `LayerShellQt` | App metadata (`KAboutData`), KWin blur behind transparent windows, Plasma notifications, crash integration, Breeze icon theme init, Wayland drop-down terminal | KDE | LGPL-2.0 / LGPL-2.1 / LGPL-3.0 |
 | [qqc2-desktop-style](https://invent.kde.org/frameworks/qqc2-desktop-style) and [Kirigami](https://invent.kde.org/frameworks/kirigami) | The KDE look (Breeze, your color scheme and icons) | KDE | LGPL-2.0 / LGPL-3.0 |
 | [Plasma Integration](https://invent.kde.org/plasma/plasma-integration) | KDE platform theme for Qt applications | KDE | LGPL-2.0-or-later |
 | [Noto Color Emoji](https://github.com/googlefonts/noto-emoji) (if installed) | Color emoji | Google | SIL Open Font License 1.1 |

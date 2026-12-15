@@ -3,6 +3,7 @@
 // changed the settings, and quits when the last window closes.
 #pragma once
 
+#include <QtCore/QHash>
 #include <QtCore/QList>
 #include <QtCore/QObject>
 #include <QtCore/QPointer>
@@ -12,6 +13,7 @@
 #include "tenebraetermy/src/session.cxxqt.h"
 
 class QQmlComponent;
+class QWindow;
 
 class WindowHub : public QObject
 {
@@ -43,6 +45,14 @@ public:
     Q_INVOKABLE void announceSshHostsChanged(QObject *source);
     // Version and runtime environment info for the About dialog (computed on demand).
     Q_INVOKABLE QVariantMap aboutInfo(QObject *window = nullptr) const;
+    // Whether the compositor/OS supports background blur behind translucent windows.
+    Q_INVOKABLE bool blurSupported() const;
+    // Enable or disable compositor background blur behind `window` (KWin via KF6 WindowSystem on
+    // Linux; DWM Acrylic / Blur-Behind on Windows). No-op if state is unchanged.
+    Q_INVOKABLE void setWindowBlur(QObject *window, bool enabled);
+    // Validate a local background image path or file:// URL without decoding full pixels:
+    // rejects remote schemes, unreadable files, files >32 MiB, and images >8192x8192 px.
+    Q_INVOKABLE QVariantMap validateBackgroundImage(const QString &pathOrUrl) const;
 
 Q_SIGNALS:
     void settingsChanged(QObject *source);
@@ -51,6 +61,7 @@ Q_SIGNALS:
 private:
     QList<QPointer<QObject>> m_windows;
     QList<QPointer<QObject>> m_parked;
+    QHash<QWindow *, bool> m_blurState;
     TerminalSession *m_helper = nullptr;
     QQmlComponent *m_windowComponent = nullptr;
 };

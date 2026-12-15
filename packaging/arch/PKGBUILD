@@ -7,7 +7,8 @@ pkgdesc='GPU-accelerated terminal emulator (Qt Quick, Rust)'
 arch=('x86_64')
 url='https://github.com/tenebraemiles/tenebraetermy'
 license=('GPL-3.0-or-later')
-depends=('qt6-base' 'qt6-declarative' 'qt6-svg' 'qt6-wayland' 'layer-shell-qt' 'kglobalaccel'
+depends=('qt6-base' 'qt6-declarative' 'qt6-svg' 'qt6-wayland' 'layer-shell-qt'
+         'kcoreaddons' 'kwindowsystem' 'knotifications' 'kcrash' 'kiconthemes' 'kglobalaccel'
          'hicolor-icon-theme' 'gcc-libs' 'glibc')
 makedepends=('cargo' 'qt6-shadertools' 'vulkan-headers' 'librsvg')
 optdepends=('qqc2-desktop-style: KDE look (Breeze controls and color scheme)'
@@ -44,6 +45,7 @@ package() {
     cd "$_root"
     install -Dm755 "$srcdir/target/release/$pkgname" "$pkgdir/usr/bin/$pkgname"
     install -Dm644 "assets/$pkgname.desktop" "$pkgdir/usr/share/applications/$pkgname.desktop"
+    install -Dm644 "assets/$pkgname.notifyrc" "$pkgdir/usr/share/knotifications6/$pkgname.notifyrc"
     install -Dm644 "assets/$pkgname.svg" "$pkgdir/usr/share/icons/hicolor/scalable/apps/$pkgname.svg"
     # Small sizes use the simplified drawing (as scripts/install-user.sh does).
     local size src
