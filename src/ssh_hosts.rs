@@ -702,9 +702,20 @@ pub(crate) fn diagnose_failure(
     elapsed_ms: i64,
 ) -> Option<String> {
     let trimmed_spawn = spawn_error.trim();
+    if trimmed_spawn.is_empty() && exit_code == 0 {
+        return None;
+    }
+
     let lower = output.to_ascii_lowercase();
-    let has_ssh_error_text = lower.contains("ssh:")
-        || lower.contains("permission denied")
+    let has_wrapper_error = lower.contains("ssh: not found")
+        || lower.contains("ssh: command not found")
+        || lower.contains("not recognized")
+        || lower.contains("there is no distribution")
+        || lower.contains("wsl/");
+    let has_ssh_client_error = lower.contains("ssh:")
+        || lower.contains("usage: ssh")
+        || lower.contains("bad configuration option")
+        || lower.contains("permission denied (")
         || lower.contains("connection refused")
         || lower.contains("connection timed out")
         || lower.contains("operation timed out")
@@ -719,24 +730,20 @@ pub(crate) fn diagnose_failure(
         || lower.contains("unprotected private key")
         || lower.contains("connection closed by")
         || lower.contains("connection reset by peer")
-        || lower.contains("broken pipe")
-        || lower.contains("command not found")
-        || lower.contains("not recognized")
-        || lower.contains("there is no distribution")
-        || lower.contains("wsl/");
+        || lower.contains("broken pipe");
 
-    if trimmed_spawn.is_empty() && exit_code == 0 {
-        return None;
-    }
-    // Exit code 255 is OpenSSH's error code; 126/127 indicate missing/non-executable `ssh`.
-    // Other non-zero codes after an interactive session (e.g. remote shell's last command failed
-    // before Ctrl+D) are normal disconnects unless SSH/WSL printed an error or exited right away.
+    // OpenSSH exits 255 on transport/auth/config errors. Other non-zero codes (such as 1 on
+    // embedded routers whose `/etc/profile` leaves `$? = 1`, or 1/127/130 after a failing remote
+    // command before `exit` / Ctrl+D) are normal remote shell exits unless spawning failed,
+    // `ssh` itself couldn't be executed at startup, or an actual SSH/WSL error was reported.
+    let missing_ssh_exec = (exit_code == 126 || exit_code == 127)
+        && elapsed_ms < 5000
+        && (is_wsl || lower.contains("ssh") || output.trim().is_empty());
     let is_failure = !trimmed_spawn.is_empty()
         || exit_code == 255
-        || exit_code == 127
-        || exit_code == 126
-        || has_ssh_error_text
-        || (exit_code != 0 && elapsed_ms < 5000);
+        || missing_ssh_exec
+        || has_wrapper_error
+        || (elapsed_ms < 5000 && has_ssh_client_error);
     if !is_failure {
         return None;
     }
@@ -1343,8 +1350,41 @@ mod tests {
     fn diagnoses_ssh_failures() {
         // Clean exit is not an error.
         assert!(diagnose_failure(0, "", "", "Prod", "prod.lan", false, 500).is_none());
-        // Normal remote command failure after a long interactive session is not treated as an SSH failure.
+        // Normal remote shell exit with status 1 (e.g. ASUSWRT-Merlin `/etc/profile` leaving `$?=1`
+        // or a quick disconnect after `false`/Ctrl+C) must not trigger a failure dialog.
         assert!(diagnose_failure(1, "user@host:~$ false\nlogout", "", "Prod", "prod.lan", false, 30_000).is_none());
+        assert!(diagnose_failure(
+            1,
+            "darksoldier@MetalGear:/tmp/home/root# exit",
+            "",
+            "Asus",
+            "192.168.50.1",
+            false,
+            1200,
+        )
+        .is_none());
+        assert!(diagnose_failure(
+            1,
+            "darksoldier@MetalGear:/tmp/home/root# ",
+            "",
+            "Asus",
+            "192.168.50.1",
+            false,
+            800,
+        )
+        .is_none());
+        // A failing remote command (`command not found`, exit 127) during an interactive session is
+        // not a missing local `ssh` binary.
+        assert!(diagnose_failure(
+            127,
+            "darksoldier@MetalGear:/tmp/home/root# nope\n-sh: nope: not found\ndarksoldier@MetalGear:/tmp/home/root# exit",
+            "",
+            "Asus",
+            "192.168.50.1",
+            false,
+            12_000,
+        )
+        .is_none());
         // Connection refused.
         let refused = diagnose_failure(
             255,

@@ -2259,19 +2259,23 @@ ApplicationWindow {
                     }, { allowWarnings: "allow" });
                     const retryCmd = window.helperSession.sshCommandForProfile(
                         JSON.stringify(updatedHost), pane.sshInfo.profileCmd || "");
+                    if (retryCmd !== "")
+                        pane.startCommand = retryCmd;
+                    // If ssh kept the connection open (standard on Linux/OpenSSH 10+), keep it
+                    // running seamlessly without resetting startedAt; if ssh exited, reconnect.
+                    if (!pane.view.session.hasExited()) {
+                        pane.sshInfo = Object.assign({}, pane.sshInfo, {
+                            allowWarnings: "allow",
+                            hostObj: updatedHost
+                        });
+                        pane.view.forceActiveFocus();
+                        return;
+                    }
                     pane.sshInfo = Object.assign({}, pane.sshInfo, {
                         allowWarnings: "allow",
                         hostObj: updatedHost,
                         startedAt: Date.now()
                     });
-                    if (retryCmd !== "")
-                        pane.startCommand = retryCmd;
-                    // If ssh kept the connection open (standard on Linux/OpenSSH 10+), keep it
-                    // running seamlessly; if ssh exited on the warning, reconnect in-place.
-                    if (!pane.view.session.hasExited()) {
-                        pane.view.forceActiveFocus();
-                        return;
-                    }
                     if (retryCmd === "") {
                         window.closePane(pane);
                         return;
