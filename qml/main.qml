@@ -2120,11 +2120,104 @@ ApplicationWindow {
         // SSH metadata ({ name, host, isWsl, startedAt }) for failure diagnosis on exit/spawn error.
         property var sshInfo: null
         property bool sshErrorHandled: false
+        property bool sshWarningChecked: false
+        property bool sshWarningPending: false
+        // Watch initial SSH output for non-fatal OpenSSH warnings (e.g. non-PQ KEX) that print
+        // without terminating ssh. Disabled on normal tabs and once handled or after startup.
+        readonly property bool sshWarningWatching: sshInfo !== null
+                                                   && sshInfo.allowWarnings !== "allow"
+                                                   && !sshWarningChecked
+                                                   && !sshErrorHandled
         readonly property bool isTerminalPane: true
         readonly property alias view: view
 
+        function promptSshWarning(warning) {
+            if (!pane.sshInfo)
+                return;
+            const target = pane.sshInfo.name || pane.sshInfo.host || "Server";
+            pane.sshWarningChecked = true;
+            if (pane.tabPage && pane.tabPage.index >= 0 && pane.tabPage.index < tabs.count)
+                tabBar.currentIndex = pane.tabPage.index;
+            if (pane.sshInfo.allowWarnings === "deny") {
+                pane.sshErrorHandled = true;
+                if (pane.view && pane.view.session && !pane.view.session.hasExited())
+                    pane.view.session.terminate();
+                confirmDialog.showAlert(
+                    "SSH Connection Warning — " + target,
+                    "Connection to “" + target + "” was cancelled because SSH reported a "
+                    + "warning (remembered choice).\n\n"
+                    + "To continue anyway or be asked again, change “SSH warnings” in Edit Server.",
+                    "Close", "dialog-close",
+                    () => { if (pane && pane.tabPage) window.closePane(pane); });
+                return;
+            }
+            pane.sshWarningPending = true;
+            confirmDialog.askWithRemember(
+                "SSH Connection Warning — " + target,
+                warning,
+                "Remember my answer for this server",
+                "Continue Anyway", "dialog-warning",
+                remember => {
+                    pane.sshWarningPending = false;
+                    if (remember && pane && pane.sshInfo && pane.sshInfo.id)
+                        sshPanel.saveWarningChoice(pane.sshInfo.id, "allow");
+                    if (!pane || !pane.view || !pane.sshInfo)
+                        return;
+                    const updatedHost = Object.assign({}, pane.sshInfo.hostObj || {
+                        name: pane.sshInfo.name,
+                        host: pane.sshInfo.host
+                    }, { allowWarnings: "allow" });
+                    const retryCmd = window.helperSession.sshCommandForProfile(
+                        JSON.stringify(updatedHost), pane.sshInfo.profileCmd || "");
+                    pane.sshInfo = Object.assign({}, pane.sshInfo, {
+                        allowWarnings: "allow",
+                        hostObj: updatedHost,
+                        startedAt: Date.now()
+                    });
+                    if (retryCmd !== "")
+                        pane.startCommand = retryCmd;
+                    // If ssh kept the connection open (standard on Linux/OpenSSH 10+), keep it
+                    // running seamlessly; if ssh exited on the warning, reconnect in-place.
+                    if (!pane.view.session.hasExited()) {
+                        pane.view.forceActiveFocus();
+                        return;
+                    }
+                    if (retryCmd === "") {
+                        window.closePane(pane);
+                        return;
+                    }
+                    pane.sshErrorHandled = false;
+                    const profile = window.profileById(pane.profileId);
+                    const dir = pane.directory !== "" ? pane.directory : window.startDirectory(profile);
+                    pane.view.session.restart(retryCmd, dir);
+                    pane.view.forceActiveFocus();
+                },
+                remember => {
+                    pane.sshWarningPending = false;
+                    pane.sshErrorHandled = true;
+                    if (remember && pane && pane.sshInfo && pane.sshInfo.id)
+                        sshPanel.saveWarningChoice(pane.sshInfo.id, "deny");
+                    if (pane && pane.tabPage)
+                        window.closePane(pane);
+                });
+        }
+
+        function checkLiveSshWarning() {
+            if (!pane.sshWarningWatching || !pane.sshInfo || !pane.view)
+                return;
+            if (pane.view.session.hasExited())
+                return;
+            const output = pane.view.session.recentOutput(30);
+            if (output === "")
+                return;
+            const warning = window.helperSession.sshLiveWarningPrompt(
+                output, pane.sshInfo.name || "", pane.sshInfo.host || "");
+            if (warning !== "")
+                pane.promptSshWarning(warning);
+        }
+
         function handleTermination(spawnErr) {
-            if (pane.sshErrorHandled)
+            if (pane.sshErrorHandled || pane.sshWarningPending)
                 return;
             if (pane.sshInfo) {
                 const elapsed = Date.now() - (pane.sshInfo.startedAt || 0);
@@ -2133,63 +2226,13 @@ ApplicationWindow {
                 const err = spawnErr || view.session.spawnError();
                 const target = pane.sshInfo.name || pane.sshInfo.host || "Server";
 
-                if (pane.sshInfo.allowWarnings !== "allow") {
+                if (pane.sshInfo.allowWarnings !== "allow" && !pane.sshWarningChecked) {
                     const warning = window.helperSession.sshWarningPrompt(
                         code, output, err,
                         pane.sshInfo.name || "", pane.sshInfo.host || "",
                         elapsed);
                     if (warning !== "") {
-                        pane.sshErrorHandled = true;
-                        if (pane.tabPage && pane.tabPage.index >= 0 && pane.tabPage.index < tabs.count)
-                            tabBar.currentIndex = pane.tabPage.index;
-                        if (pane.sshInfo.allowWarnings === "deny") {
-                            confirmDialog.showAlert(
-                                "SSH Connection Warning — " + target,
-                                "Connection to “" + target + "” was cancelled because SSH reported a "
-                                + "warning (remembered choice).\n\n"
-                                + "To continue anyway or be asked again, change “SSH warnings” in Edit Server.",
-                                "Close", "dialog-close",
-                                () => { if (pane && pane.tabPage) window.closePane(pane); });
-                            return;
-                        }
-                        confirmDialog.askWithRemember(
-                            "SSH Connection Warning — " + target,
-                            warning,
-                            "Remember my answer for this server",
-                            "Continue Anyway", "dialog-warning",
-                            remember => {
-                                if (remember && pane && pane.sshInfo && pane.sshInfo.id)
-                                    sshPanel.saveWarningChoice(pane.sshInfo.id, "allow");
-                                if (!pane || !pane.view || !pane.sshInfo)
-                                    return;
-                                const updatedHost = Object.assign({}, pane.sshInfo.hostObj || {
-                                    name: pane.sshInfo.name,
-                                    host: pane.sshInfo.host
-                                }, { allowWarnings: "allow" });
-                                const retryCmd = window.helperSession.sshCommandForProfile(
-                                    JSON.stringify(updatedHost), pane.sshInfo.profileCmd || "");
-                                if (retryCmd === "") {
-                                    window.closePane(pane);
-                                    return;
-                                }
-                                pane.startCommand = retryCmd;
-                                pane.sshInfo = Object.assign({}, pane.sshInfo, {
-                                    allowWarnings: "allow",
-                                    hostObj: updatedHost,
-                                    startedAt: Date.now()
-                                });
-                                pane.sshErrorHandled = false;
-                                const profile = window.profileById(pane.profileId);
-                                const dir = pane.directory !== "" ? pane.directory : window.startDirectory(profile);
-                                pane.view.session.restart(retryCmd, dir);
-                                pane.view.forceActiveFocus();
-                            },
-                            remember => {
-                                if (remember && pane && pane.sshInfo && pane.sshInfo.id)
-                                    sshPanel.saveWarningChoice(pane.sshInfo.id, "deny");
-                                if (pane && pane.tabPage)
-                                    window.closePane(pane);
-                            });
+                        pane.promptSshWarning(warning);
                         return;
                     }
                 }
@@ -2324,6 +2367,28 @@ ApplicationWindow {
                                           "Paste", "edit-paste",
                                           () => view.session.confirmPaste(true),
                                           () => view.session.confirmPaste(false));
+                    }
+                }
+
+                // Watch initial SSH connection output for non-fatal warnings (zero cost on normal tabs
+                // and disabled automatically after startup or once handled).
+                Timer {
+                    id: sshWarningCheckTimer
+                    interval: 150
+                    onTriggered: pane.checkLiveSshWarning()
+                }
+                Timer {
+                    id: sshWarningWindowTimer
+                    interval: 15000
+                    running: pane.sshWarningWatching
+                    onTriggered: pane.sshWarningChecked = true
+                }
+                Connections {
+                    target: view.session
+                    enabled: pane.sshWarningWatching
+                    function onOutputReceived() {
+                        if (!sshWarningCheckTimer.running)
+                            sshWarningCheckTimer.start();
                     }
                 }
 
@@ -2676,7 +2741,7 @@ ApplicationWindow {
         // The part on screen: the panel moves in from its side as this grows.
         property real shownWidth: open ? fullWidth : 0
         property var hosts: []
-        readonly property string configPath: window.helperSession.sshConfigPath()
+        readonly property string configPath: window.helperSession ? window.helperSession.sshConfigPath() : ""
 
         // TerminalView handles shortcuts while a terminal has focus; when focus is inside the SSH
         // panel (e.g. searchBox or hostList) or elsewhere in the window, handle the toggle here.

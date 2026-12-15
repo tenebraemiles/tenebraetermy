@@ -473,22 +473,23 @@ fn host_has_ssh() -> bool {
     } else {
         &["ssh"]
     };
-    if std::env::var_os("PATH").is_some_and(|path| {
+    let on_path = std::env::var_os("PATH").is_some_and(|path| {
         std::env::split_paths(&path)
             .any(|dir| names.iter().any(|name| dir.join(name).is_file()))
-    }) {
-        return true;
-    }
+    });
     #[cfg(windows)]
     {
-        let system = std::env::var_os("SystemRoot")
-            .map(PathBuf::from)
-            .unwrap_or_else(|| PathBuf::from(r"C:\Windows"));
-        if system.join(r"System32\OpenSSH\ssh.exe").is_file() {
-            return true;
+        on_path || {
+            let system = std::env::var_os("SystemRoot")
+                .map(PathBuf::from)
+                .unwrap_or_else(|| PathBuf::from(r"C:\Windows"));
+            system.join(r"System32\OpenSSH\ssh.exe").is_file()
         }
     }
-    false
+    #[cfg(not(windows))]
+    {
+        on_path
+    }
 }
 
 /// If `profile_command` launches Git Bash on Windows (`...\Git\bin\bash.exe` or `...\Git\usr\bin\bash.exe`),
@@ -563,14 +564,13 @@ pub(crate) fn profile_supports_ssh(profile_command: &str) -> bool {
         return false;
     }
     #[cfg(windows)]
-    if host_has_ssh() || git_bash_ssh_path(trimmed).is_some() {
-        return true;
+    {
+        host_has_ssh() || git_bash_ssh_path(trimmed).is_some()
     }
     #[cfg(not(windows))]
-    if host_has_ssh() {
-        return true;
+    {
+        host_has_ssh()
     }
-    false
 }
 
 /// Convert a Windows path to a POSIX shell expression using `wslpath`.
@@ -922,6 +922,134 @@ fn has_real_fatal_error(lower: &str, trimmed_spawn: &str, exit_code: i32) -> boo
         || lower.contains("kex_exchange_identification")
 }
 
+/// Whether a single trimmed, lowercased line is a routine known-hosts notice (not an advisory warning).
+fn is_benign_known_hosts_notice(line_lower: &str) -> bool {
+    line_lower.starts_with("warning: permanently added ")
+}
+
+/// Whether `output` contains an OpenSSH startup advisory warning (such as non-post-quantum key
+/// exchange or weak crypto) while the SSH session is still running.
+fn has_live_ssh_warning(output: &str, lower: &str) -> bool {
+    if lower.contains("post-quantum")
+        || lower.contains("post quantum")
+        || lower.contains("openssh.com/pq.html")
+        || lower.contains("no-pq-kex")
+        || lower.contains("weak crypto")
+        || lower.contains("warnweakcrypto")
+    {
+        return true;
+    }
+    for line in output.lines() {
+        let trimmed = line.trim().to_ascii_lowercase();
+        if trimmed.is_empty() || is_benign_known_hosts_notice(&trimmed) {
+            continue;
+        }
+        if trimmed.starts_with("** warning:") {
+            return true;
+        }
+        if trimmed.starts_with("warning:")
+            && (trimmed.contains("connection is")
+                || trimmed.contains("identity file")
+                || trimmed.contains("port forwarding")
+                || trimmed.contains("forwarding")
+                || trimmed.contains("deprecated")
+                || trimmed.contains("cipher")
+                || trimmed.contains("kex")
+                || trimmed.contains("key exchange")
+                || trimmed.contains("hmac")
+                || trimmed.contains("host key")
+                || trimmed.contains("signature")
+                || trimmed.contains("x11")
+                || trimmed.contains("xauth")
+                || trimmed.contains("agent"))
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// Extract the relevant warning lines from `output` (up to 4 lines), falling back to the last 4
+/// non-empty lines when no specific warning line was matched.
+fn warning_detail_lines(output: &str) -> String {
+    let lines: Vec<&str> = output
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .collect();
+    let matched: Vec<&str> = lines
+        .iter()
+        .copied()
+        .filter(|line| {
+            let l = line.to_ascii_lowercase();
+            !is_benign_known_hosts_notice(&l)
+                && (l.starts_with("**")
+                    || l.starts_with("warning:")
+                    || l.contains("post-quantum")
+                    || l.contains("post quantum")
+                    || l.contains("openssh.com/pq.html")
+                    || l.contains("no-pq-kex")
+                    || l.contains("weak crypto")
+                    || l.contains("deprecated"))
+        })
+        .take(4)
+        .collect();
+    if !matched.is_empty() {
+        return matched.join("\n");
+    }
+    let start = lines.len().saturating_sub(4);
+    lines[start..].join("\n")
+}
+
+/// Format a user-facing SSH warning prompt for `output`.
+fn format_warning_prompt(output: &str, host_name: &str, host_addr: &str) -> String {
+    let target = if !host_addr.is_empty() && host_addr != host_name {
+        format!("“{host_name}” ({host_addr})")
+    } else if !host_name.is_empty() {
+        format!("“{host_name}”")
+    } else {
+        "this server".to_owned()
+    };
+    let lower = output.to_ascii_lowercase();
+    let is_pq = lower.contains("post-quantum")
+        || lower.contains("post quantum")
+        || lower.contains("openssh.com/pq.html")
+        || lower.contains("no-pq-kex");
+    let detail = warning_detail_lines(output);
+    let base = if is_pq {
+        format!(
+            "The SSH connection to {target} is not using a post-quantum key exchange algorithm.\n\n\
+             This session may be vulnerable to “store now, decrypt later” attacks, and the server \
+             may need to be upgraded.\n\n\
+             Do you want to continue connecting anyway?"
+        )
+    } else {
+        format!(
+            "SSH reported a warning while connecting to {target}, and no fatal connection error \
+             was detected.\n\n\
+             Do you want to continue connecting anyway?"
+        )
+    };
+    if detail.is_empty() {
+        base
+    } else {
+        format!("{base}\n\nDetails:\n{detail}")
+    }
+}
+
+/// User-facing warning prompt detected from a live (still-running) SSH connection's initial
+/// output, or `None` if no non-fatal OpenSSH startup warning is present (or if a fatal error is).
+pub(crate) fn live_warning_prompt(output: &str, host_name: &str, host_addr: &str) -> Option<String> {
+    let lower = output.to_ascii_lowercase();
+    if has_real_fatal_error(&lower, "", 0) {
+        return None;
+    }
+    if !has_live_ssh_warning(output, &lower) {
+        return None;
+    }
+    Some(format_warning_prompt(output, host_name, host_addr))
+}
+
 /// Whether a failed SSH connection reported only an advisory warning (such as non-post-quantum
 /// key exchange, weak crypto, or another non-fatal OpenSSH warning) with no real fatal error.
 pub(crate) fn is_warning_only_failure(
@@ -938,7 +1066,11 @@ pub(crate) fn is_warning_only_failure(
     if has_real_fatal_error(&lower, trimmed_spawn, exit_code) {
         return false;
     }
-    let has_warning = lower.contains("warning:")
+    let has_non_benign_warning_line = output.lines().any(|line| {
+        let l = line.trim().to_ascii_lowercase();
+        !is_benign_known_hosts_notice(&l) && l.contains("warning:")
+    });
+    let has_warning = has_non_benign_warning_line
         || lower.contains("post-quantum")
         || lower.contains("post quantum")
         || lower.contains("openssh.com/pq.html")
@@ -950,7 +1082,7 @@ pub(crate) fn is_warning_only_failure(
     }
     exit_code == 255
         || (exit_code != 0 && elapsed_ms < 5000)
-        || lower.contains("warning:")
+        || has_non_benign_warning_line
         || lower.contains("post-quantum")
         || lower.contains("post quantum")
 }
@@ -968,44 +1100,7 @@ pub(crate) fn ssh_warning_prompt(
     if !is_warning_only_failure(exit_code, output, spawn_error, elapsed_ms) {
         return None;
     }
-    let target = if !host_addr.is_empty() && host_addr != host_name {
-        format!("“{host_name}” ({host_addr})")
-    } else if !host_name.is_empty() {
-        format!("“{host_name}”")
-    } else {
-        "this server".to_owned()
-    };
-    let lower = output.to_ascii_lowercase();
-    let is_pq = lower.contains("post-quantum")
-        || lower.contains("post quantum")
-        || lower.contains("openssh.com/pq.html")
-        || lower.contains("no-pq-kex");
-    let lines: Vec<&str> = output
-        .lines()
-        .map(str::trim)
-        .filter(|l| !l.is_empty())
-        .collect();
-    let start = lines.len().saturating_sub(4);
-    let detail = lines[start..].join("\n");
-    let base = if is_pq {
-        format!(
-            "The SSH connection to {target} is not using a post-quantum key exchange algorithm.\n\n\
-             This session may be vulnerable to “store now, decrypt later” attacks, and the server \
-             may need to be upgraded.\n\n\
-             Do you want to continue connecting anyway?"
-        )
-    } else {
-        format!(
-            "SSH reported a warning while connecting to {target}, and no fatal connection error \
-             was detected.\n\n\
-             Do you want to continue connecting anyway?"
-        )
-    };
-    if detail.is_empty() {
-        Some(base)
-    } else {
-        Some(format!("{base}\n\nDetails:\n{detail}"))
-    }
+    Some(format_warning_prompt(output, host_name, host_addr))
 }
 
 /// The command that opens a server from the list (run by `/bin/sh -c` on Unix, as it is on
@@ -1367,5 +1462,36 @@ mod tests {
         assert_eq!(hosts[0]["allowWarnings"], "allow");
         assert_eq!(hosts[1]["allowWarnings"], "deny");
         fs::remove_dir_all(dir).unwrap();
+
+        // Live (still-running) SSH connection that prints the non-PQ warning and then opens the
+        // remote prompt: should prompt and keep the ** WARNING lines in Details (not the prompt).
+        let live_asus = format!(
+            "{pq_out}\n\nASUSWRT-Merlin RT-AX86U 3004.388.8\ndarksoldier@RT-AX86U:/tmp/home/root# "
+        );
+        let live_msg = live_warning_prompt(&live_asus, "Asus", "192.168.50.1").unwrap();
+        assert!(live_msg.contains("post-quantum"));
+        assert!(live_msg.contains("** WARNING: connection is not using"));
+        assert!(!live_msg.contains("ASUSWRT-Merlin"));
+
+        // Benign known_hosts notice and legal MOTD banners must not trigger a live warning popup.
+        assert!(
+            live_warning_prompt(
+                "Warning: Permanently added '[192.168.50.1]:2022' (ED25519) to the list of known hosts.\nuser@router:~# ",
+                "Asus",
+                "192.168.50.1",
+            )
+            .is_none()
+        );
+        assert!(
+            live_warning_prompt(
+                "WARNING: Unauthorized access to this system is prohibited.\nuser@host:~$ ",
+                "Prod",
+                "prod.example",
+            )
+            .is_none()
+        );
+
+        // Fatal errors alongside a warning still suppress the live warning popup.
+        assert!(live_warning_prompt(&auth_out, "Legacy", "legacy.lan").is_none());
     }
 }

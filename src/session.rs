@@ -6,7 +6,7 @@
 // The cxx-qt bridge below generates `pub` items and fully qualified paths for the C++ side (and
 // needs `SessionRust` to be `pub`); in this program they're only used inside the crate. The bridge
 // doesn't accept attributes of its own, so these lints are allowed for this file.
-#![allow(unreachable_pub, unused_qualifications)]
+#![allow(unreachable_pub, unused_qualifications, clippy::too_many_arguments)]
 
 use std::io::{BufWriter, Write};
 use std::pin::Pin;
@@ -287,6 +287,11 @@ pub mod qobject {
         #[qinvokable]
         fn restart(self: Pin<&mut TerminalSession>, command: &QString, directory: &QString);
 
+        /// Terminate the running shell/command in-place while keeping current terminal output
+        /// visible (e.g. when cancelling an SSH connection behind an alert dialog).
+        #[qinvokable]
+        fn terminate(self: Pin<&mut TerminalSession>);
+
         /// Show `text` without starting a shell (a preview, rendered exactly like a terminal).
         /// Line breaks may be plain "\n"; escape sequences (colors, bold...) work as in a terminal.
         #[qinvokable]
@@ -504,6 +509,17 @@ pub mod qobject {
             host_name: &QString,
             host_addr: &QString,
             elapsed_ms: f64,
+        ) -> QString;
+
+        /// Detect a non-fatal OpenSSH startup warning in a still-running SSH session's output;
+        /// returns a warning prompt asking whether to continue anyway, or "".
+        #[qinvokable]
+        #[cxx_name = "sshLiveWarningPrompt"]
+        fn ssh_live_warning_prompt(
+            self: &TerminalSession,
+            output: &QString,
+            host_name: &QString,
+            host_addr: &QString,
         ) -> QString;
 
         /// Read a theme made for another terminal (iTerm2, Alacritty, Base16, Konsole, Windows
@@ -1731,6 +1747,12 @@ impl TerminalSession {
         self.update_grid();
     }
 
+    fn terminate(self: Pin<&mut Self>) {
+        if let Some(terminal) = &self.terminal {
+            terminal.shutdown();
+        }
+    }
+
     fn set_display_text(mut self: Pin<&mut Self>, text: &QString) {
         // A terminal needs "\r\n" to start the next line at the left edge.
         let text = text.to_string().replace("\r\n", "\n").replace('\n', "\r\n");
@@ -2147,6 +2169,21 @@ impl TerminalSession {
             &host_name.to_string(),
             &host_addr.to_string(),
             elapsed,
+        )
+        .map(|s| QString::from(&s))
+        .unwrap_or_default()
+    }
+
+    fn ssh_live_warning_prompt(
+        &self,
+        output: &QString,
+        host_name: &QString,
+        host_addr: &QString,
+    ) -> QString {
+        crate::ssh_hosts::live_warning_prompt(
+            &output.to_string(),
+            &host_name.to_string(),
+            &host_addr.to_string(),
         )
         .map(|s| QString::from(&s))
         .unwrap_or_default()
