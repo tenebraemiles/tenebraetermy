@@ -563,6 +563,7 @@ impl FrameBuilder {
                         cell.c,
                         cell.zerowidth(),
                         FontStyle::new(bold, italic),
+                        flags.contains(Flags::WIDE_CHAR),
                         system_guard,
                     );
                     self.placed
@@ -582,8 +583,13 @@ impl FrameBuilder {
                 let mut size = [ag.size[0] as f32, ag.size[1] as f32];
 
                 // Fit color emoji bitmaps cleanly into the cell.
-                if ag.is_color && (size[0] > w + 1.0 || size[1] > m.height + 1.0) {
-                    let s = (w / size[0]).min(m.height / size[1]);
+                if ag.is_color
+                    && (size[0] > w + 1.0
+                        || size[1] > m.height + 1.0
+                        || pos[0] < x - 1.0
+                        || pos[0] + size[0] > x + w + 1.0)
+                {
+                    let s = (w / size[0]).min(m.height / size[1]).min(1.0);
                     size = [(size[0] * s).round(), (size[1] * s).round()];
                     pos = [
                         x + ((w - size[0]) / 2.0).round(),

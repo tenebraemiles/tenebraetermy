@@ -699,8 +699,16 @@ impl ScanReader {
                 }
                 return Ok(n);
             }
+            // Leave headroom on large reads so short rewrites (e.g. OSC 133 -> OSC 8) fit directly
+            // in `buf` without spilling into `pending`, which could otherwise wait until the next
+            // PTY event if `EventLoop::pty_read` hits `MAX_LOCKED_READ` on the same cycle.
+            let max_read = if buf.len() > 256 {
+                buf.len() - 256
+            } else {
+                buf.len()
+            };
             // Ok(0) is the end of the output, or on Windows: nothing more to read for now.
-            let n = source.read(buf)?;
+            let n = source.read(&mut buf[..max_read])?;
             if n == 0 {
                 return Ok(0);
             }

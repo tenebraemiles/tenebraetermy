@@ -34,7 +34,8 @@ use crate::links::{self, Link};
 use crate::shell_integration::{self, ShellEvent};
 use crate::shortcuts::{Action, Shortcuts};
 use crate::terminal::{
-    DEFAULT_WORD_SEPARATORS, Startup, TermOptions, TermSize, Terminal, UNLIMITED_HISTORY,
+    DEFAULT_WORD_SEPARATORS, PtyResponder, Startup, TermOptions, TermSize, Terminal,
+    UNLIMITED_HISTORY,
 };
 
 /// Shared URL regex (compiled once, reused across all tabs and link lookups).
@@ -675,6 +676,10 @@ pub mod qobject {
         #[cxx_name = "frameMaskAtlasSize"]
         fn frame_mask_atlas_size(self: &TerminalSession) -> u32;
 
+        /// Monotonic generation counter for the mask atlas (changes on every clear/reset).
+        #[cxx_name = "frameMaskAtlasGeneration"]
+        fn frame_mask_atlas_generation(self: &TerminalSession) -> u64;
+
         /// Pending color emoji atlas uploads as `[x, y, width, height, offset]` groups.
         #[cxx_name = "frameColorUploads"]
         fn frame_color_uploads(self: &TerminalSession) -> &[u32];
@@ -685,6 +690,10 @@ pub mod qobject {
         /// Width and height of the RGBA8 color emoji atlas texture.
         #[cxx_name = "frameColorAtlasSize"]
         fn frame_color_atlas_size(self: &TerminalSession) -> u32;
+
+        /// Monotonic generation counter for the color atlas (changes on every clear/reset).
+        #[cxx_name = "frameColorAtlasGeneration"]
+        fn frame_color_atlas_generation(self: &TerminalSession) -> u64;
 
         /// Background color as 0xAARRGGBB (straight alpha = background opacity).
         #[cxx_name = "frameClearColor"]
@@ -725,18 +734,31 @@ fn fragment_shader() -> &'static [u8] {
     include_bytes!(concat!(env!("OUT_DIR"), "/terminal.frag.qsb"))
 }
 
-/// Forwards terminal events from the PTY thread to the session's Qt thread.
+/// Forwards terminal events from the PTY thread to the session's Qt thread, while answering
+/// synchronous terminal queries (`CSI 6 n`, `DA1`/`DA2`, `DECRQM`, `CSI 14 t`, `CSI 18 t`)
+/// directly on the PTY thread so replies are never delayed or reordered by the GUI event loop.
 #[derive(Clone)]
 pub(crate) struct EventProxy {
     thread: cxx_qt::CxxQtThread<TerminalSession>,
     wakeup_pending: Arc<AtomicBool>,
+    responder: Arc<PtyResponder>,
 }
 
 impl EventListener for EventProxy {
     fn send_event(&self, event: Event) {
-        // Coalesce redraw requests: the PTY thread can produce thousands per second.
-        if matches!(event, Event::Wakeup) && self.wakeup_pending.swap(true, Ordering::AcqRel) {
-            return;
+        match event {
+            Event::PtyWrite(text) => {
+                let _ = self.responder.write(text.into_bytes());
+                return;
+            }
+            Event::TextAreaSizeRequest(format) => {
+                let reply = format(self.responder.window_size()).into_bytes();
+                let _ = self.responder.write(reply);
+                return;
+            }
+            // Coalesce redraw requests: the PTY thread can produce thousands per second.
+            Event::Wakeup if self.wakeup_pending.swap(true, Ordering::AcqRel) => return,
+            _ => {}
         }
         let _ = self
             .thread
@@ -818,6 +840,8 @@ pub struct SessionRust {
     pending_paste: Option<String>,
     /// Whether a blinking cursor is in its visible phase.
     cursor_blink_on: bool,
+    /// When the user last typed or committed input (keeps the cursor steady while typing).
+    last_input: Option<Instant>,
     /// Active search, and the current ("focused") match.
     search: Option<RegexSearch>,
     search_focus: Option<FocusedMatch>,
@@ -869,6 +893,7 @@ impl Default for SessionRust {
             warn_multiline_paste: true,
             pending_paste: None,
             cursor_blink_on: true,
+            last_input: None,
             search: None,
             search_focus: None,
             background_opacity: 1.0,
@@ -1219,24 +1244,28 @@ impl TerminalSession {
             terminal.resize(size, cw, ch);
         } else if let (Some(thread), Some(text)) = (self.thread.clone(), self.display_text.clone())
         {
+            let responder = Arc::new(PtyResponder::default());
             let proxy = EventProxy {
                 thread,
                 wakeup_pending: self.wakeup_pending.clone(),
+                responder: responder.clone(),
             };
             let options = self.term_options.clone();
-            let terminal = Terminal::new_display(proxy, size, cw, ch, options, &text);
+            let terminal = Terminal::new_display(proxy, responder, size, cw, ch, options, &text);
             self.as_mut().rust_mut().terminal = Some(terminal);
         } else if !self.spawn_failed
             && let (Some(thread), Some(startup)) = (self.thread.clone(), self.startup.clone())
         {
             // Start the shell only once the real size is known, so it never sees a bogus size.
+            let responder = Arc::new(PtyResponder::default());
             let proxy = EventProxy {
                 thread,
                 wakeup_pending: self.wakeup_pending.clone(),
+                responder: responder.clone(),
             };
             log::debug!("starting shell with {size:?}");
             let options = self.term_options.clone();
-            match Terminal::new(proxy, size, cw, ch, &startup, options) {
+            match Terminal::new(proxy, responder, size, cw, ch, &startup, options) {
                 Ok(terminal) => self.as_mut().rust_mut().terminal = Some(terminal),
                 Err(e) => {
                     let msg = e.to_string();
@@ -1863,6 +1892,17 @@ impl TerminalSession {
     }
 
     fn blink_tick(mut self: Pin<&mut Self>) {
+        // Keep the cursor visible while the user is actively typing.
+        if self
+            .last_input
+            .is_some_and(|t| t.elapsed() < Duration::from_millis(500))
+        {
+            if !self.cursor_blink_on {
+                self.as_mut().rust_mut().cursor_blink_on = true;
+                self.redraw_requested();
+            }
+            return;
+        }
         let blinking = self.focused
             && self
                 .terminal
@@ -2321,10 +2361,18 @@ impl TerminalSession {
         };
         terminal.write(bytes);
         // Typing shows the cursor and jumps back to the live output; keep the scroll bar in sync.
-        self.as_mut().rust_mut().cursor_blink_on = true;
+        let was_hidden = !self.cursor_blink_on;
+        {
+            let mut this = self.as_mut().rust_mut();
+            this.cursor_blink_on = true;
+            this.last_input = Some(Instant::now());
+        }
         if scrolled {
             self.as_mut().rust_mut().mouse.hover_dirty = true;
             self.as_mut().update_scroll_state();
+        }
+        if was_hidden || scrolled {
+            self.redraw_requested();
         }
         KeyAction::Handled as i32
     }
@@ -2426,8 +2474,16 @@ impl TerminalSession {
         if !text.is_empty() {
             self.as_mut().rust_mut().scroll(Scroll::Bottom);
             self.write(text.into_bytes());
-            self.as_mut().rust_mut().cursor_blink_on = true;
+            let was_hidden = !self.cursor_blink_on;
+            {
+                let mut this = self.as_mut().rust_mut();
+                this.cursor_blink_on = true;
+                this.last_input = Some(Instant::now());
+            }
             self.as_mut().update_scroll_state();
+            if was_hidden {
+                self.redraw_requested();
+            }
         }
     }
 
@@ -2796,6 +2852,10 @@ impl TerminalSession {
             .map_or(atlas::INITIAL_MASK_SIZE, |f| f.atlas.mask.size)
     }
 
+    fn frame_mask_atlas_generation(&self) -> u64 {
+        self.frame.as_ref().map_or(0, |f| f.atlas.mask.generation)
+    }
+
     fn frame_color_uploads(&self) -> &[u32] {
         self.frame.as_ref().map_or(&[], |f| &f.atlas.color.uploads)
     }
@@ -2810,6 +2870,10 @@ impl TerminalSession {
         self.frame
             .as_ref()
             .map_or(atlas::INITIAL_COLOR_SIZE, |f| f.atlas.color.size)
+    }
+
+    fn frame_color_atlas_generation(&self) -> u64 {
+        self.frame.as_ref().map_or(0, |f| f.atlas.color.generation)
     }
 
     fn frame_clear_color(&self) -> u32 {

@@ -6,7 +6,8 @@ use std::fs::File;
 #[cfg(unix)]
 use std::os::fd::AsRawFd;
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, OnceLock};
 
 use alacritty_terminal::Term;
 use alacritty_terminal::event::{Notify, OnResize, WindowSize};
@@ -87,10 +88,54 @@ pub(crate) struct Startup {
     pub working_directory: Option<PathBuf>,
 }
 
+/// Shared handle allowing `EventProxy` to answer terminal queries (`CSI 6 n`, `DA1`/`DA2`,
+/// `DECRQM`, `CSI 14 t`, `CSI 18 t`) directly from the PTY reader thread without waiting on the
+/// Qt GUI event loop.
+#[derive(Default)]
+pub(crate) struct PtyResponder {
+    notifier: OnceLock<Notifier>,
+    /// Packed `(num_lines, num_cols, cell_width, cell_height)` as four `u16`s.
+    window_size: AtomicU64,
+}
+
+impl PtyResponder {
+    pub(crate) fn set_window_size(&self, size: WindowSize) {
+        let packed = (u64::from(size.num_lines) << 48)
+            | (u64::from(size.num_cols) << 32)
+            | (u64::from(size.cell_width) << 16)
+            | u64::from(size.cell_height);
+        self.window_size.store(packed, Ordering::Release);
+    }
+
+    pub(crate) fn window_size(&self) -> WindowSize {
+        let packed = self.window_size.load(Ordering::Acquire);
+        WindowSize {
+            num_lines: (packed >> 48) as u16,
+            num_cols: (packed >> 32) as u16,
+            cell_width: (packed >> 16) as u16,
+            cell_height: packed as u16,
+        }
+    }
+
+    fn set_notifier(&self, notifier: Notifier) {
+        let _ = self.notifier.set(notifier);
+    }
+
+    pub(crate) fn write(&self, bytes: Vec<u8>) -> bool {
+        if let Some(notifier) = self.notifier.get() {
+            notifier.notify(bytes);
+            true
+        } else {
+            false
+        }
+    }
+}
+
 pub(crate) struct Terminal {
     pub term: Arc<FairMutex<Term<EventProxy>>>,
     /// The PTY event loop; None for a display-only terminal (see `new_display`).
     notifier: Option<Notifier>,
+    responder: Arc<PtyResponder>,
     pub size: TermSize,
     cell: (u16, u16),
     options: TermOptions,
@@ -105,12 +150,15 @@ pub(crate) struct Terminal {
 impl Terminal {
     pub(crate) fn new(
         proxy: EventProxy,
+        responder: Arc<PtyResponder>,
         size: TermSize,
         cell_width: u16,
         cell_height: u16,
         startup: &Startup,
         options: TermOptions,
     ) -> std::io::Result<Self> {
+        let initial_window_size = Self::window_size(size, (cell_width, cell_height));
+        responder.set_window_size(initial_window_size);
         let term = Arc::new(FairMutex::new(Term::new(
             options.config(),
             &size,
@@ -139,11 +187,7 @@ impl Terminal {
             #[cfg(windows)]
             escape_args: false,
         };
-        let pty = tty::new(
-            &pty_options,
-            Self::window_size(size, (cell_width, cell_height)),
-            0,
-        )?;
+        let pty = tty::new(&pty_options, initial_window_size, 0)?;
         #[cfg(unix)]
         let (shell_pid, pty_file) = (pty.child().id(), pty.file().try_clone().ok());
         #[cfg(windows)]
@@ -159,11 +203,13 @@ impl Terminal {
         let event_loop =
             EventLoop::new(term.clone(), proxy, pty, pty_options.drain_on_exit, false)?;
         let notifier = Notifier(event_loop.channel());
+        responder.set_notifier(Notifier(event_loop.channel()));
         event_loop.spawn();
 
         Ok(Self {
             term,
             notifier: Some(notifier),
+            responder,
             size,
             cell: (cell_width, cell_height),
             options,
@@ -178,18 +224,21 @@ impl Terminal {
     /// rendered exactly like a real session. Used for the font preview in Settings.
     pub(crate) fn new_display(
         proxy: EventProxy,
+        responder: Arc<PtyResponder>,
         size: TermSize,
         cell_width: u16,
         cell_height: u16,
         options: TermOptions,
         text: &str,
     ) -> Self {
+        responder.set_window_size(Self::window_size(size, (cell_width, cell_height)));
         let term = Arc::new(FairMutex::new(Term::new(options.config(), &size, proxy)));
         let mut processor: Processor = Processor::new();
         processor.advance(&mut *term.lock(), text.as_bytes());
         Self {
             term,
             notifier: None,
+            responder,
             size,
             cell: (cell_width, cell_height),
             options,
@@ -234,6 +283,7 @@ impl Terminal {
         );
         self.term.lock().resize(size);
         let window_size = Self::window_size(size, self.cell);
+        self.responder.set_window_size(window_size);
         if let Some(notifier) = &mut self.notifier {
             notifier.on_resize(window_size);
         }
@@ -480,6 +530,38 @@ mod tests {
         // Well within the 32767 characters a command line can have.
         assert!(line.len() < 16_000, "{}", line.len());
         assert_eq!(with_powershell_integration("cmd.exe".to_owned()), "cmd.exe");
+    }
+}
+
+#[cfg(test)]
+mod responder_tests {
+    use super::*;
+
+    #[test]
+    fn responder_packs_window_size_round_trip() {
+        let responder = PtyResponder::default();
+        let expected = WindowSize {
+            num_lines: 62,
+            num_cols: 243,
+            cell_width: 11,
+            cell_height: 24,
+        };
+        responder.set_window_size(expected);
+        let actual = responder.window_size();
+        assert_eq!(
+            (
+                actual.num_lines,
+                actual.num_cols,
+                actual.cell_width,
+                actual.cell_height
+            ),
+            (
+                expected.num_lines,
+                expected.num_cols,
+                expected.cell_width,
+                expected.cell_height
+            )
+        );
     }
 }
 
