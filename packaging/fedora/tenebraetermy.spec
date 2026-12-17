@@ -1,7 +1,7 @@
 %global debug_package %{nil}
 
 Name:           tenebraetermy
-Version:        0.2.1
+Version:        0.2.2
 Release:        1%{?dist}
 Summary:        GPU-accelerated terminal emulator (Qt Quick, KDE Frameworks 6, Rust)
 License:        GPL-3.0-or-later
@@ -94,6 +94,9 @@ done
 %{_datadir}/%{name}/
 
 %changelog
+* Thu Dec 17 2026 Tenebraetermy Contributors <https://github.com/tenebraemiles/tenebraetermy> - 0.2.2-1
+- Answer synchronous terminal queries directly on the PTY thread, fit oversized fallback glyphs into cells, track glyph atlas generations, and keep cursor steady while typing
+
 * Tue Dec 15 2026 Tenebraetermy Contributors <https://github.com/tenebraemiles/tenebraetermy> - 0.2.1-1
 - Fix false SSH failure dialog when closing sessions whose remote shell exits with a non-zero status
 

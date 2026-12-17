@@ -477,19 +477,26 @@ impl Fonts {
     }
 
     /// Shape the text of a single cell (a base char plus any combining characters).
+    /// `wide` is true when the terminal grid allocated two cells (`Flags::WIDE_CHAR`).
     pub(crate) fn shape(
         &mut self,
         c: char,
         zerowidth: Option<&[char]>,
         style: FontStyle,
+        wide: bool,
         system_guard: &mut Option<FontSystemGuard>,
     ) -> &[ShapedGlyph] {
         match zerowidth {
             None | Some([]) if c.is_ascii() => {
                 let slot = style as usize * 128 + c as usize;
                 if self.ascii_cache[slot].is_none() {
-                    let glyphs =
-                        self.shape_uncached(c.encode_utf8(&mut [0; 4]), style, false, system_guard);
+                    let glyphs = self.shape_uncached(
+                        c.encode_utf8(&mut [0; 4]),
+                        style,
+                        false,
+                        None,
+                        system_guard,
+                    );
                     self.ascii_cache[slot] = Some(GlyphList::from_vec(glyphs));
                 }
                 self.ascii_cache[slot]
@@ -502,10 +509,18 @@ impl Fonts {
                     if self.char_cache.len() >= MAX_SHAPING_CACHE {
                         self.char_cache.clear();
                     }
+                    let emoji = is_emoji(c, &[]);
+                    let cell_w = if wide {
+                        self.metrics.width * 2.0
+                    } else {
+                        self.metrics.width
+                    };
+                    let max_fallback_width = (!emoji && !is_private_use(c)).then_some(cell_w);
                     let glyphs = self.shape_uncached(
                         c.encode_utf8(&mut [0; 4]),
                         style,
-                        is_emoji(c, &[]),
+                        emoji,
+                        max_fallback_width,
                         system_guard,
                     );
                     self.char_cache.insert(key, GlyphList::from_vec(glyphs));
@@ -522,7 +537,20 @@ impl Fonts {
                         self.shape_cache[bucket].clear();
                     }
                     let owned = self.scratch_key.clone();
-                    let glyphs = self.shape_uncached(&owned, style, is_emoji(c, zw), system_guard);
+                    let emoji = is_emoji(c, zw);
+                    let cell_w = if wide {
+                        self.metrics.width * 2.0
+                    } else {
+                        self.metrics.width
+                    };
+                    let max_fallback_width = (!emoji && !is_private_use(c)).then_some(cell_w);
+                    let glyphs = self.shape_uncached(
+                        &owned,
+                        style,
+                        emoji,
+                        max_fallback_width,
+                        system_guard,
+                    );
                     self.shape_cache[bucket].insert(owned, GlyphList::from_vec(glyphs));
                 }
                 self.shape_cache[bucket]
@@ -560,12 +588,12 @@ impl Fonts {
         system_guard: &mut Option<FontSystemGuard>,
     ) -> Option<Vec<CellGlyphs>> {
         debug_assert!(run.is_ascii());
-        let glyphs = self.shape_uncached(run, style, false, system_guard);
+        let glyphs = self.shape_uncached(run, style, false, None, system_guard);
         // Check if shaping the run produces the exact same glyph IDs as cell-by-cell shaping.
         let mut same = true;
         let mut idx = 0usize;
         for c in run.chars() {
-            let single = self.shape(c, None, style, system_guard);
+            let single = self.shape(c, None, style, false, system_guard);
             if idx + single.len() > glyphs.len()
                 || single
                     .iter()
@@ -601,6 +629,7 @@ impl Fonts {
         text: &str,
         style: FontStyle,
         emoji: bool,
+        max_fallback_width: Option<f32>,
         system_guard: &mut Option<FontSystemGuard>,
     ) -> Vec<ShapedGlyph> {
         let (weight, slant) = match style {
@@ -625,12 +654,41 @@ impl Fonts {
             .set_text(text, &attrs, Shaping::Advanced, None);
         self.scratch_buffer.shape_until_scroll(system, false);
 
+        let mut max_fallback_advance = 0.0f32;
         let mut out = Vec::new();
         for run in self.scratch_buffer.layout_runs() {
             for glyph in run.glyphs {
+                if max_fallback_width.is_some()
+                    && !is_primary_face(system, glyph.font_id, &self.family)
+                {
+                    max_fallback_advance = max_fallback_advance.max(glyph.w);
+                }
                 out.push(ShapedGlyph::from_layout(glyph));
             }
         }
+
+        // If a non-PUA fallback symbol is significantly wider than the cell (common with narrow
+        // monospace fonts like Terminess falling back to wide symbol fonts), re-shape at a
+        // fitted vector size so it stays crisp and never overlaps adjacent cells or the cursor.
+        if let Some(max_w) = max_fallback_width
+            && max_fallback_advance > max_w * 1.15
+        {
+            let fitted = (self.size * (max_w / max_fallback_advance)).clamp(4.0, self.size);
+            self.scratch_buffer
+                .set_metrics(Metrics::new(fitted, self.metrics.height));
+            self.scratch_buffer
+                .set_text(text, &attrs, Shaping::Advanced, None);
+            self.scratch_buffer.shape_until_scroll(system, false);
+            out.clear();
+            for run in self.scratch_buffer.layout_runs() {
+                for glyph in run.glyphs {
+                    out.push(ShapedGlyph::from_layout(glyph));
+                }
+            }
+            self.scratch_buffer
+                .set_metrics(Metrics::new(self.size, self.metrics.height));
+        }
+
         out
     }
 
@@ -760,6 +818,23 @@ const EMOJI_FAMILIES: &[&str] = &[
     "JoyPixels",
     "Apple Color Emoji",
 ];
+
+/// Private Use Area code points (Nerd Font icons, Powerline separators, etc.) are intentionally
+/// sized to match icon/powerline conventions and should not be shrunk by fallback fitting.
+fn is_private_use(c: char) -> bool {
+    matches!(
+        c as u32,
+        0xE000..=0xF8FF | 0xF0000..=0xFFFFD | 0x100000..=0x10FFFD
+    )
+}
+
+fn is_primary_face(system: &FontSystem, font_id: cosmic_text::fontdb::ID, family: &str) -> bool {
+    system.db().face(font_id).is_some_and(|face| {
+        face.families
+            .iter()
+            .any(|(name, _)| name.eq_ignore_ascii_case(family))
+    })
+}
 
 /// Whether a cell should be rendered with the color emoji font.
 fn is_emoji(c: char, zerowidth: &[char]) -> bool {

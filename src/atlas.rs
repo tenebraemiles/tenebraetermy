@@ -40,6 +40,9 @@ struct Shelf {
 
 pub(crate) struct AtlasPlane {
     pub size: u32,
+    /// Monotonic counter incremented on every clear/reset so the renderer discards stale uploads
+    /// even when the atlas dimensions stay unchanged (e.g. clearing at `MAX_ATLAS_SIZE`).
+    pub generation: u64,
     initial_size: u32,
     first_grown_size: u32,
     /// Extra transparent pixels added on all four sides of each uploaded glyph (for linear filtering).
@@ -55,6 +58,7 @@ impl AtlasPlane {
     fn new(initial_size: u32, first_grown_size: u32, border: u32) -> Self {
         Self {
             size: initial_size,
+            generation: 1,
             initial_size,
             first_grown_size,
             border,
@@ -66,6 +70,7 @@ impl AtlasPlane {
     }
 
     fn clear(&mut self) {
+        self.generation = self.generation.wrapping_add(1);
         self.shelves.clear();
         self.next_y = 0;
         self.clear_uploads();
@@ -324,8 +329,13 @@ mod tests {
         while atlas.mask.size < MAX_ATLAS_SIZE {
             atlas.grow_or_clear(AtlasFull::Mask);
         }
+        let gen_before = atlas.mask.generation;
         atlas.grow_or_clear(AtlasFull::Mask);
         assert_eq!(atlas.mask.size, MAX_ATLAS_SIZE);
+        assert_ne!(
+            atlas.mask.generation, gen_before,
+            "same-size clear still advances generation"
+        );
         assert!(
             atlas.mask.allocate(1, 1).is_some(),
             "clearing makes room again"

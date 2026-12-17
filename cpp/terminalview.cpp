@@ -212,6 +212,14 @@ public:
         session->prepareFrame();
         m_wantedMaskAtlasSize = int(session->frameMaskAtlasSize());
         m_wantedColorAtlasSize = int(session->frameColorAtlasSize());
+        const quint64 maskGen = session->frameMaskAtlasGeneration();
+        const quint64 colorGen = session->frameColorAtlasGeneration();
+        const bool maskReset =
+            resetUploads || m_wantedMaskAtlasSize != prevMaskSize || maskGen != m_maskAtlasGen;
+        const bool colorReset =
+            resetUploads || m_wantedColorAtlasSize != prevColorSize || colorGen != m_colorAtlasGen;
+        m_maskAtlasGen = maskGen;
+        m_colorAtlasGen = colorGen;
 
         auto instances = session->frameInstances();
         m_instanceData.assign(instances.begin(), instances.end());
@@ -221,13 +229,11 @@ public:
         // so glyph uploads queued by Rust are never silently dropped.
         auto maskUploads = session->frameMaskUploads();
         auto maskData = session->frameMaskUploadData();
-        mergeUploads(m_maskUploads, m_maskUploadData, maskUploads, maskData,
-                     resetUploads || m_wantedMaskAtlasSize != prevMaskSize);
+        mergeUploads(m_maskUploads, m_maskUploadData, maskUploads, maskData, maskReset);
 
         auto colorUploads = session->frameColorUploads();
         auto colorData = session->frameColorUploadData();
-        mergeUploads(m_colorUploads, m_colorUploadData, colorUploads, colorData,
-                     resetUploads || m_wantedColorAtlasSize != prevColorSize);
+        mergeUploads(m_colorUploads, m_colorUploadData, colorUploads, colorData, colorReset);
 
         // The render target holds premultiplied alpha (see the fragment shader), so the clear
         // color must be premultiplied too.
@@ -359,6 +365,8 @@ private:
         m_cornersUploaded = false;
         m_maskAtlasSize = 0;
         m_colorAtlasSize = 0;
+        m_maskAtlasGen = 0;
+        m_colorAtlasGen = 0;
         m_sampleCount = 0;
         m_renderPassDescriptor = nullptr;
         m_smallInstanceFrames = 0;
@@ -405,8 +413,10 @@ private:
     bool m_atlasLost = true;
     int m_maskAtlasSize = 0;
     int m_wantedMaskAtlasSize = 1024;
+    quint64 m_maskAtlasGen = 0;
     int m_colorAtlasSize = 0;
     int m_wantedColorAtlasSize = 16;
+    quint64 m_colorAtlasGen = 0;
     int m_smallInstanceFrames = 0;
 
     std::vector<uint8_t> m_instanceData;
