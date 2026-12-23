@@ -119,13 +119,16 @@ What's different on Windows:
 
 ## Mouse and settings
 
-Right click opens a menu with **Copy**, **Paste**, **New Tab** (choose a profile for the new tab),
-**Split** and **Close Pane**, **Rename Tab…**, **Find…**, **Clear Scrollback**, **Save Output As…**
-(all the text, scrollback included, to a text file), **Edit Current Profile…** (opens Settings
-directly on this terminal's profile), **Settings…** and **About Tenebraetermy** (also available
-from the info button on the tab bar: version, graphics backend, Qt/OS details, links and a
-**Copy System Info** button). Hold Shift in apps that use the mouse, like vim or htop. Middle click
-pastes from the clipboard.
+Right click opens a menu with **Copy**, **Paste**, **Start Selection Here** / **End Selection Here**
+(pick a start point, scroll anywhere in scrollback, then pick the finish point), **New Tab** (choose
+a profile for the new tab), **Split** and **Close Pane**, **Rename Tab…**, **Find…**,
+**Clear Scrollback**, **Save Output As…** (all the text, scrollback included, to a text file),
+**Edit Current Profile…** (opens Settings directly on this terminal's profile), **Settings…** and
+**About Tenebraetermy** (also available from the info button on the tab bar: version, graphics
+backend, Qt/OS details, links and a **Copy System Info** button). Dragging a text selection past the
+top or bottom edge of the viewport auto-scrolls smoothly through scrollback (and scrolling the mouse
+wheel while dragging extends the selection too). Hold Shift in apps that use the mouse, like vim or
+htop. Middle click pastes from the clipboard.
 
 ![About Tenebraetermy dialog showing version, active Vulkan graphics backend, Qt, KDE Frameworks 6,
 and OS details, project links, and Copy System Info](docs/screenshots/about.png)
