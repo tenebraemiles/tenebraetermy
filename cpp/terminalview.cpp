@@ -441,6 +441,11 @@ TerminalView::TerminalView(QQuickItem *parent)
     // Blend the rendered texture (premultiplied alpha) so a translucent background shows through.
     setAlphaBlending(true);
     setCursor(Qt::IBeamCursor);
+    m_selectionScrollTimer.setInterval(35);
+    connect(&m_selectionScrollTimer, &QTimer::timeout, this, [this] {
+        if (!m_session || !m_session->selectionAutoScroll(m_dragPosPx.x(), m_dragPosPx.y(), true))
+            m_selectionScrollTimer.stop();
+    });
 }
 
 void TerminalView::attach(TerminalSession *session)
@@ -460,6 +465,7 @@ void TerminalView::attach(TerminalSession *session)
 
 TerminalSession *TerminalView::releaseSession()
 {
+    m_selectionScrollTimer.stop();
     TerminalSession *session = m_session;
     disconnect(session, nullptr, this, nullptr);
     session->setFocused(false);
@@ -630,18 +636,32 @@ void TerminalView::mouseDoubleClickEvent(QMouseEvent *event)
 
 void TerminalView::mouseReleaseEvent(QMouseEvent *event)
 {
+    m_selectionScrollTimer.stop();
     const QPointF p = event->position() * devicePixelRatio();
     m_session->mouseRelease(p.x(), p.y(), int(event->button()), modifiers(event->modifiers()));
     event->accept();
+}
+
+void TerminalView::mouseUngrabEvent()
+{
+    m_selectionScrollTimer.stop();
+    QQuickRhiItem::mouseUngrabEvent();
 }
 
 void TerminalView::mouseMoveEvent(QMouseEvent *event)
 {
     showPointer();
     const QPointF p = event->position() * devicePixelRatio();
+    m_dragPosPx = p;
     m_overLink = m_session->mouseMove(p.x(), p.y(), int(event->buttons().toInt()),
                                       modifiers(event->modifiers())) == 1;
     updateLinkPointer(event->modifiers());
+    if ((event->buttons() & Qt::LeftButton) && m_session->selectionAutoScroll(p.x(), p.y(), false)) {
+        if (!m_selectionScrollTimer.isActive())
+            m_selectionScrollTimer.start();
+    } else if (m_selectionScrollTimer.isActive()) {
+        m_selectionScrollTimer.stop();
+    }
     event->accept();
 }
 
@@ -691,6 +711,7 @@ void TerminalView::focusInEvent(QFocusEvent *event)
 
 void TerminalView::focusOutEvent(QFocusEvent *event)
 {
+    m_selectionScrollTimer.stop();
     QQuickRhiItem::focusOutEvent(event);
     if (!m_preeditText.isEmpty()) {
         m_preeditText.clear();
@@ -720,6 +741,7 @@ void TerminalView::updateVisibilityResources()
     } else if (m_resourcesActive && (m_hasBeenVisible || !isVisible())) {
         // Hidden tab, minimized window, or hidden drop-down window: give back GPU render targets,
         // glyph atlases, and Rust frame caches (tens of MB on large screens).
+        m_selectionScrollTimer.stop();
         m_resourcesActive = false;
         QQuickRhiItem::releaseResources();
         update();

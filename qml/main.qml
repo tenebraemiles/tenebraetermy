@@ -3985,7 +3985,9 @@ ApplicationWindow {
 
         // The pane the menu was opened on.
         property Item target: null
+        property point clickPos: Qt.point(0, 0)
         property bool hasSelection: false
+        property bool hasSelectionStart: false
         // The link under the pointer when the menu opened ("" if none).
         property string link: ""
         // Whether the shell marks its prompts (shell integration).
@@ -3996,6 +3998,16 @@ ApplicationWindow {
         // spacing doesn't leave a 12 px dead gap at the top of the menu.
         property bool linkItemsAttached: true
         readonly property var _linkItems: [openLinkItem, copyLinkItem, linkSeparator]
+        property bool selectionEndItemsAttached: true
+        readonly property var _selectionEndItems: [endSelectionItem, cancelSelectionItem]
+
+        function indexOfMenuItem(item) {
+            for (let i = 0; i < count; ++i) {
+                if (itemAt(i) === item)
+                    return i;
+            }
+            return -1;
+        }
 
         function setLinkItemsAttached(show) {
             if (show === linkItemsAttached)
@@ -4012,12 +4024,35 @@ ApplicationWindow {
             linkItemsAttached = show;
         }
 
+        function setSelectionEndItemsAttached(show) {
+            if (show === selectionEndItemsAttached)
+                return;
+            if (show) {
+                const startIdx = indexOfMenuItem(startSelectionItem);
+                if (startIdx >= 0) {
+                    insertItem(startIdx + 1, cancelSelectionItem);
+                    insertItem(startIdx, endSelectionItem);
+                }
+            } else {
+                const cancelIdx = indexOfMenuItem(cancelSelectionItem);
+                if (cancelIdx >= 0)
+                    takeItem(cancelIdx);
+                const endIdx = indexOfMenuItem(endSelectionItem);
+                if (endIdx >= 0)
+                    takeItem(endIdx);
+            }
+            selectionEndItemsAttached = show;
+        }
+
         function openFor(pane, position) {
             target = pane;
+            clickPos = position;
             hasSelection = pane.view.session.hasSelection();
+            hasSelectionStart = pane.view.session.hasSelectionStart();
             link = pane.view.session.linkAt(position.x, position.y);
             promptMarks = pane.view.session.hasPromptMarks();
             setLinkItemsAttached(link !== "");
+            setSelectionEndItemsAttached(hasSelectionStart);
             loaded = true;
             popup(pane.view, position.x, position.y);
         }
@@ -4063,6 +4098,24 @@ ApplicationWindow {
             shortcut: window.shortcutFor("paste")
             enabled: contextMenu.visible
             onTriggered: if (contextMenu.target && contextMenu.target.view) contextMenu.target.view.session.paste()
+        }
+        MenuItem {
+            id: endSelectionItem
+            text: "&End Selection Here"
+            icon.name: "dialog-ok"
+            onTriggered: if (contextMenu.target && contextMenu.target.view) contextMenu.target.view.session.endSelectionAt(contextMenu.clickPos.x, contextMenu.clickPos.y)
+        }
+        MenuItem {
+            id: startSelectionItem
+            text: "St&art Selection Here"
+            icon.name: "input-mouse"
+            onTriggered: if (contextMenu.target && contextMenu.target.view) contextMenu.target.view.session.startSelectionAt(contextMenu.clickPos.x, contextMenu.clickPos.y)
+        }
+        MenuItem {
+            id: cancelSelectionItem
+            text: "Ca&ncel Selection Start"
+            icon.name: "dialog-cancel"
+            onTriggered: if (contextMenu.target && contextMenu.target.view) contextMenu.target.view.session.cancelSelectionStart()
         }
         MenuSeparator {}
         // Open a new tab with any profile (following this pane's folder when configured).

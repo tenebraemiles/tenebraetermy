@@ -5,6 +5,7 @@
 #pragma once
 
 #include <QtCore/QMetaObject>
+#include <QtCore/QTimer>
 #include <QtQml/qqmlregistration.h>
 #include <QtQuick/QQuickRhiItem>
 
@@ -57,6 +58,7 @@ protected:
     void mousePressEvent(QMouseEvent *event) override;
     void mouseDoubleClickEvent(QMouseEvent *event) override;
     void mouseReleaseEvent(QMouseEvent *event) override;
+    void mouseUngrabEvent() override;
     void mouseMoveEvent(QMouseEvent *event) override;
     void hoverMoveEvent(QHoverEvent *event) override;
     void wheelEvent(QWheelEvent *event) override;
@@ -85,6 +87,8 @@ private:
     bool m_resourcesActive = true;
     bool m_hasBeenVisible = false;
     ulong m_lastPressTimestamp = 0;
+    QTimer m_selectionScrollTimer;
+    QPointF m_dragPosPx;
     QString m_preeditText;
     QRectF m_lastCursorRect;
 };

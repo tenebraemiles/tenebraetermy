@@ -221,6 +221,26 @@ pub mod qobject {
         #[cxx_name = "hasSelection"]
         fn has_selection(self: &TerminalSession) -> bool;
 
+        /// Whether a two-click selection start point is currently anchored.
+        #[qinvokable]
+        #[cxx_name = "hasSelectionStart"]
+        fn has_selection_start(self: &TerminalSession) -> bool;
+
+        /// Anchor the start of a text selection at logical coordinates `(x, y)` in the view.
+        #[qinvokable]
+        #[cxx_name = "startSelectionAt"]
+        fn start_selection_at(self: Pin<&mut TerminalSession>, x: f64, y: f64);
+
+        /// Complete a text selection from the anchored start point to logical coordinates `(x, y)`.
+        #[qinvokable]
+        #[cxx_name = "endSelectionAt"]
+        fn end_selection_at(self: Pin<&mut TerminalSession>, x: f64, y: f64);
+
+        /// Clear a pending selection start anchor without selecting anything.
+        #[qinvokable]
+        #[cxx_name = "cancelSelectionStart"]
+        fn cancel_selection_start(self: Pin<&mut TerminalSession>);
+
         /// Whether the shell process has already exited (e.g. while parked during a tab move).
         #[qinvokable]
         #[cxx_name = "hasExited"]
@@ -627,6 +647,16 @@ pub mod qobject {
         #[cxx_name = "mouseLeave"]
         fn mouse_leave(self: Pin<&mut TerminalSession>);
 
+        /// Auto-scroll during an active drag selection when the pointer is above or below the
+        /// grid. When `apply` is false, only checks whether auto-scrolling can continue.
+        #[cxx_name = "selectionAutoScroll"]
+        fn selection_auto_scroll(
+            self: Pin<&mut TerminalSession>,
+            x: f64,
+            y: f64,
+            apply: bool,
+        ) -> bool;
+
         fn wheel(
             self: Pin<&mut TerminalSession>,
             x: f64,
@@ -845,6 +875,8 @@ pub struct SessionRust {
     /// Active search, and the current ("focused") match.
     search: Option<RegexSearch>,
     search_focus: Option<FocusedMatch>,
+    /// Anchored start point for right-click "Start Selection Here" / "End Selection Here".
+    selection_anchor: Option<SelectionAnchor>,
     background_opacity: f32,
     shortcuts: Arc<Shortcuts>,
     mouse: Mouse,
@@ -896,6 +928,7 @@ impl Default for SessionRust {
             last_input: None,
             search: None,
             search_focus: None,
+            selection_anchor: None,
             background_opacity: 1.0,
             shortcuts: DEFAULT_SHORTCUTS.clone(),
             mouse: Mouse::default(),
@@ -1059,9 +1092,12 @@ impl SessionRust {
         let (cw, ch) = (cell.width as f64, cell.height as f64);
         let pad = self.padding() as f64;
         let (x, y) = ((x - pad).max(0.0), (y - pad).max(0.0));
+        let max_x = terminal.size.columns as f64 * cw;
         let col = ((x / cw) as usize).min(terminal.size.columns - 1);
         let line = ((y / ch) as usize).min(terminal.size.lines - 1);
-        let side = if x % cw < cw / 2.0 {
+        let side = if x >= max_x {
+            Side::Right
+        } else if x % cw < cw / 2.0 {
             Side::Left
         } else {
             Side::Right
@@ -1105,6 +1141,23 @@ impl SessionRust {
     fn selection_text(&self) -> Option<String> {
         let text = self.terminal.as_ref()?.term.lock().selection_to_string()?;
         (!text.is_empty()).then_some(text)
+    }
+
+    /// Publish the current selection to the Linux/Unix primary selection and (when enabled) the
+    /// clipboard. On Windows there is no primary selection, so skip extracting text when
+    /// `copy_on_select` is off.
+    fn publish_selection(&self) {
+        if (cfg!(not(windows)) || self.copy_on_select)
+            && let Some(text) = self.selection_text()
+        {
+            let text = QString::from(&text);
+            if cfg!(not(windows)) {
+                qobject::set_clipboard_text(&text, true);
+            }
+            if self.copy_on_select {
+                qobject::set_clipboard_text(&text, false);
+            }
+        }
     }
 
     fn paste_text(&mut self, text: &str) {
@@ -1499,6 +1552,7 @@ impl TerminalSession {
         {
             let mut this = self.as_mut().rust_mut();
             this.search_focus = None;
+            this.selection_anchor = None;
             this.mouse.hover_dirty = true;
         }
         self.as_mut().update_scroll_state();
@@ -1770,6 +1824,7 @@ impl TerminalSession {
             this.spawn_error.clear();
             this.search = None;
             this.search_focus = None;
+            this.selection_anchor = None;
             this.mouse.hover_dirty = true;
             this.command_started = None;
         }
@@ -2273,6 +2328,64 @@ impl TerminalSession {
         })
     }
 
+    fn has_selection_start(&self) -> bool {
+        self.selection_anchor.is_some()
+    }
+
+    fn start_selection_at(mut self: Pin<&mut Self>, x: f64, y: f64) {
+        let Some((col, line, _)) = self.cell_at(x * self.dpr, y * self.dpr) else {
+            return;
+        };
+        let anchor = {
+            let Some(terminal) = &self.terminal else {
+                return;
+            };
+            let mut term = terminal.term.lock();
+            let point = viewport_to_point(term.grid().display_offset(), Point::new(line, Column(col)));
+            let anchor = SelectionAnchor::new(&term, point);
+            // Highlight the anchored cell so the user can see where the selection starts.
+            let mut selection = Selection::new(SelectionType::Simple, point, Side::Left);
+            selection.update(point, Side::Right);
+            term.selection = Some(selection);
+            anchor
+        };
+        self.as_mut().rust_mut().selection_anchor = Some(anchor);
+        self.redraw_requested();
+    }
+
+    fn end_selection_at(mut self: Pin<&mut Self>, x: f64, y: f64) {
+        let Some(anchor) = self.as_mut().rust_mut().selection_anchor.take() else {
+            return;
+        };
+        let Some((col, line, _)) = self.cell_at(x * self.dpr, y * self.dpr) else {
+            return;
+        };
+        if let Some(terminal) = &self.terminal {
+            let mut term = terminal.term.lock();
+            let start = anchor.to_point(&term);
+            let end = viewport_to_point(term.grid().display_offset(), Point::new(line, Column(col)));
+            let (first, last) = if start <= end {
+                (start, end)
+            } else {
+                (end, start)
+            };
+            let mut selection = Selection::new(SelectionType::Simple, first, Side::Left);
+            selection.update(last, Side::Right);
+            term.selection = Some(selection);
+        }
+        self.publish_selection();
+        self.redraw_requested();
+    }
+
+    fn cancel_selection_start(mut self: Pin<&mut Self>) {
+        if self.as_mut().rust_mut().selection_anchor.take().is_some() {
+            if let Some(terminal) = &self.terminal {
+                terminal.term.lock().selection = None;
+            }
+            self.redraw_requested();
+        }
+    }
+
     fn has_exited(&self) -> bool {
         self.exited
     }
@@ -2366,6 +2479,7 @@ impl TerminalSession {
             let mut this = self.as_mut().rust_mut();
             this.cursor_blink_on = true;
             this.last_input = Some(Instant::now());
+            this.selection_anchor = None;
         }
         if scrolled {
             self.as_mut().rust_mut().mouse.hover_dirty = true;
@@ -2514,6 +2628,7 @@ impl TerminalSession {
                 let now = Instant::now();
                 let ty = {
                     let mut this = self.as_mut().rust_mut();
+                    this.selection_anchor = None;
                     this.mouse.clicks = match this.mouse.last_click {
                         Some((t, cell)) if now - t < this.double_click && cell == (col, line) => {
                             this.mouse.clicks % 3 + 1
@@ -2585,20 +2700,7 @@ impl TerminalSession {
         }
 
         if button == qt::LEFT_BUTTON {
-            // Selected text goes to the primary selection (Unix/X11/Wayland), and to the clipboard
-            // with "copy on select". On Windows there is no primary selection, so skip extracting
-            // selection text when copy_on_select is off.
-            if (cfg!(not(windows)) || self.copy_on_select)
-                && let Some(text) = self.selection_text()
-            {
-                let text = QString::from(&text);
-                if cfg!(not(windows)) {
-                    qobject::set_clipboard_text(&text, true);
-                }
-                if self.copy_on_select {
-                    qobject::set_clipboard_text(&text, false);
-                }
-            }
+            self.publish_selection();
         }
     }
 
@@ -2681,6 +2783,65 @@ impl TerminalSession {
         }
     }
 
+    fn selection_auto_scroll(mut self: Pin<&mut Self>, x: f64, y: f64, apply: bool) -> bool {
+        if self.mouse.pressed != Some(qt::LEFT_BUTTON) || self.mouse.reported_press {
+            return false;
+        }
+        let Some((col, line, side)) = self.cell_at(x, y) else {
+            return false;
+        };
+        let Some(frame) = self.frame.as_ref() else {
+            return false;
+        };
+        let cell_h = frame.cell().height as f64;
+        let pad = self.padding() as f64;
+        let view_h = self.size_px.1;
+        let Some(terminal) = &self.terminal else {
+            return false;
+        };
+        let grid_h = terminal.size.lines as f64 * cell_h;
+        let delta = drag_scroll_delta(y, pad, grid_h, view_h, cell_h);
+        if delta == 0 {
+            return false;
+        }
+
+        let (can_scroll, changed) = {
+            let mut term = terminal.term.lock();
+            if term.selection.is_none() || term.mode().contains(TermMode::ALT_SCREEN) {
+                return false;
+            }
+            let history = term.grid().history_size();
+            let offset = term.grid().display_offset();
+            let can_scroll = if delta > 0 {
+                offset < history
+            } else {
+                offset > 0
+            };
+            if !apply || !can_scroll {
+                (can_scroll, false)
+            } else {
+                term.scroll_display(Scroll::Delta(delta));
+                let new_offset = term.grid().display_offset();
+                let point = viewport_to_point(new_offset, Point::new(line, Column(col)));
+                if let Some(selection) = &mut term.selection {
+                    selection.update(point, side);
+                }
+                let still_can = if delta > 0 {
+                    new_offset < history
+                } else {
+                    new_offset > 0
+                };
+                (still_can, new_offset != offset)
+            }
+        };
+
+        if changed {
+            self.as_mut().rust_mut().mouse.hover_dirty = true;
+            self.refresh();
+        }
+        can_scroll
+    }
+
     fn wheel(
         mut self: Pin<&mut Self>,
         x: f64,
@@ -2731,7 +2892,28 @@ impl TerminalSession {
             };
             self.write(key.repeat(lines.unsigned_abs() as usize).into_bytes());
         } else {
-            self.scroll_and_redraw(Scroll::Delta(lines));
+            let drag_cell = if self.mouse.pressed == Some(qt::LEFT_BUTTON)
+                && !self.mouse.reported_press
+            {
+                self.cell_at(x, y)
+            } else {
+                None
+            };
+            if let Some(terminal) = &self.terminal {
+                let mut term = terminal.term.lock();
+                term.scroll_display(Scroll::Delta(lines));
+                if let Some((col, line, side)) = drag_cell {
+                    let point = viewport_to_point(
+                        term.grid().display_offset(),
+                        Point::new(line, Column(col)),
+                    );
+                    if let Some(selection) = &mut term.selection {
+                        selection.update(point, side);
+                    }
+                }
+            }
+            self.as_mut().rust_mut().mouse.hover_dirty = true;
+            self.refresh();
         }
     }
 
@@ -2921,6 +3103,39 @@ impl FocusedMatch {
     }
 }
 
+/// Anchored starting point for a two-click context-menu selection, numbered from the top of
+/// scrollback so new output pushing lines into history keeps it pinned to the same text.
+#[derive(Clone, Copy)]
+struct SelectionAnchor {
+    line: i64,
+    column: Column,
+}
+
+impl SelectionAnchor {
+    fn new<T>(term: &Term<T>, point: Point) -> Self {
+        Self {
+            line: point.line.0 as i64 + term.grid().history_size() as i64,
+            column: point.column,
+        }
+    }
+
+    fn to_point<T>(self, term: &Term<T>) -> Point {
+        let history = term.grid().history_size() as i64;
+        let min_line = i64::from(term.topmost_line().0);
+        let max_line = i64::from(term.bottommost_line().0);
+        let max_col = term.columns().saturating_sub(1);
+        let line = self.line - history;
+        if line < min_line {
+            Point::new(Line(min_line as i32), Column(0))
+        } else {
+            Point::new(
+                Line(line.min(max_line) as i32),
+                Column(self.column.0.min(max_col)),
+            )
+        }
+    }
+}
+
 /// Folder of the user's theme files, next to the settings file.
 fn user_themes_dir() -> std::path::PathBuf {
     crate::themes::directory(std::path::Path::new(
@@ -2959,6 +3174,31 @@ fn viewport_corner<T>(term: &Term<T>, bottom: bool) -> Point {
     }
 }
 
+/// Compute how many lines to scroll on one drag-selection auto-scroll tick:
+/// positive scrolls up into history, negative scrolls down toward the bottom, 0 stays put.
+fn drag_scroll_delta(
+    y: f64,
+    pad: f64,
+    grid_height: f64,
+    view_height: f64,
+    cell_height: f64,
+) -> i32 {
+    if cell_height <= 0.0 || grid_height <= 0.0 || view_height <= 0.0 {
+        return 0;
+    }
+    let top_edge = pad.max(2.0);
+    let bottom_edge = (pad + grid_height).min((view_height - 2.0).max(top_edge));
+    if y < top_edge {
+        let overshoot = top_edge - y;
+        (1 + (overshoot / cell_height).floor() as i32).clamp(1, 12)
+    } else if y > bottom_edge {
+        let overshoot = y - bottom_edge;
+        -((1 + (overshoot / cell_height).floor() as i32).clamp(1, 12))
+    } else {
+        0
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2970,5 +3210,60 @@ mod tests {
         assert_eq!(paste_line_count("a\r\nb\r\nc"), 3);
         assert_eq!(paste_line_count("a\rb"), 2);
         assert_eq!(paste_line_count("rm -rf /\n"), 2);
+    }
+
+    #[test]
+    fn drag_selection_auto_scroll_zones_and_speed() {
+        // 20 rows of 20 px with 5 px padding inside a 420 px viewport.
+        let (pad, grid_h, view_h, cell_h) = (5.0, 400.0, 420.0, 20.0);
+        // Inside the grid: no auto-scroll.
+        assert_eq!(drag_scroll_delta(5.0, pad, grid_h, view_h, cell_h), 0);
+        assert_eq!(drag_scroll_delta(200.0, pad, grid_h, view_h, cell_h), 0);
+        assert_eq!(drag_scroll_delta(405.0, pad, grid_h, view_h, cell_h), 0);
+        // Above top edge: positive (scroll up), faster farther out, capped at 12.
+        assert_eq!(drag_scroll_delta(4.0, pad, grid_h, view_h, cell_h), 1);
+        assert_eq!(drag_scroll_delta(-20.0, pad, grid_h, view_h, cell_h), 2);
+        assert_eq!(drag_scroll_delta(-500.0, pad, grid_h, view_h, cell_h), 12);
+        // Below bottom edge: negative (scroll down), faster farther out, capped at -12.
+        assert_eq!(drag_scroll_delta(406.0, pad, grid_h, view_h, cell_h), -1);
+        assert_eq!(drag_scroll_delta(450.0, pad, grid_h, view_h, cell_h), -3);
+        assert_eq!(drag_scroll_delta(1000.0, pad, grid_h, view_h, cell_h), -12);
+        // Zero-padding exact-fit maximized viewport still triggers at screen edges.
+        assert_eq!(drag_scroll_delta(0.0, 0.0, 400.0, 400.0, 20.0), 1);
+        assert_eq!(drag_scroll_delta(399.0, 0.0, 400.0, 400.0, 20.0), -1);
+    }
+
+    #[test]
+    fn selection_anchor_tracks_scrollback_and_selects_both_directions() {
+        use alacritty_terminal::event::VoidListener;
+        use alacritty_terminal::term::Config;
+        use alacritty_terminal::vte::ansi::Processor;
+
+        let mut term = Term::new(
+            Config::default(),
+            &TermSize {
+                columns: 40,
+                lines: 5,
+            },
+            VoidListener,
+        );
+        let mut parser: Processor = Processor::new();
+        for i in 0..8 {
+            parser.advance(&mut term, format!("line {i:02} hello world\r\n").as_bytes());
+        }
+        // Anchor at "hello" on an earlier scrollback line, then push more output.
+        let anchor_point = Point::new(Line(-2), Column(8));
+        let anchor = SelectionAnchor::new(&term, anchor_point);
+        for i in 8..12 {
+            parser.advance(&mut term, format!("line {i:02} more text\r\n").as_bytes());
+        }
+        let resolved = anchor.to_point(&term);
+        assert_eq!(resolved, Point::new(Line(-6), Column(8)));
+
+        // Forward selection from resolved anchor through column 12 on the same line -> "hello".
+        let mut sel = Selection::new(SelectionType::Simple, resolved, Side::Left);
+        sel.update(Point::new(resolved.line, Column(12)), Side::Right);
+        term.selection = Some(sel);
+        assert_eq!(term.selection_to_string().as_deref(), Some("hello"));
     }
 }
