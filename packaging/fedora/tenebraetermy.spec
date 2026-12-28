@@ -1,7 +1,7 @@
 %global debug_package %{nil}
 
 Name:           tenebraetermy
-Version:        0.2.3
+Version:        0.2.4
 Release:        1%{?dist}
 Summary:        GPU-accelerated terminal emulator (Qt Quick, KDE Frameworks 6, Rust)
 License:        GPL-3.0-or-later
@@ -94,6 +94,9 @@ done
 %{_datadir}/%{name}/
 
 %changelog
+* Mon Dec 28 2026 Tenebraetermy Contributors <https://github.com/tenebraemiles/tenebraetermy> - 0.2.4-1
+- Add SSH folders with drag-and-drop ordering/moving, reusable saved usernames and server domains, and update dependencies
+
 * Wed Dec 23 2026 Tenebraetermy Contributors <https://github.com/tenebraemiles/tenebraetermy> - 0.2.3-1
 - Add automatic scrolling during drag text selection and right-click Start/End Selection Here menu actions
 
