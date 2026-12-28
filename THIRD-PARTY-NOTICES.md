@@ -54,9 +54,9 @@ GPL-3.0-or-later (see `LICENSE`), which is compatible with all of these licenses
 | hermit-abi | 0.5.3 | MIT OR Apache-2.0 | <https://github.com/hermit-os/hermit-rs> |
 | home | 0.5.12 | MIT OR Apache-2.0 | <https://github.com/rust-lang/cargo> |
 | indexmap | 2.15.0 | Apache-2.0 OR MIT | <https://github.com/indexmap-rs/indexmap> |
-| indoc | 2.0.8 | MIT OR Apache-2.0 | <https://github.com/dtolnay/indoc> |
+| indoc | 2.0.9 | MIT OR Apache-2.0 | <https://github.com/dtolnay/indoc> |
 | itoa | 1.0.19 | MIT OR Apache-2.0 | <https://github.com/dtolnay/itoa> |
-| libc | 0.2.191 | MIT OR Apache-2.0 | <https://github.com/rust-lang/libc> |
+| libc | 0.2.192 | MIT OR Apache-2.0 | <https://github.com/rust-lang/libc> |
 | libm | 0.2.16 | MIT | <https://github.com/rust-lang/compiler-builtins> |
 | linebender_resource_handle | 0.1.1 | Apache-2.0 OR MIT | <https://github.com/linebender/raw_resource_handle> |
 | link-cplusplus | 1.0.12 | MIT OR Apache-2.0 | <https://github.com/dtolnay/link-cplusplus> |
@@ -72,9 +72,9 @@ GPL-3.0-or-later (see `LICENSE`), which is compatible with all of these licenses
 | pin-project-lite | 0.2.19 | Apache-2.0 OR MIT | <https://github.com/taiki-e/pin-project-lite> |
 | piper | 0.2.5 | MIT OR Apache-2.0 | <https://github.com/smol-rs/piper> |
 | polling | 3.12.0 | Apache-2.0 OR MIT | <https://github.com/smol-rs/polling> |
-| proc-macro2 | 1.0.107 | MIT OR Apache-2.0 | <https://github.com/dtolnay/proc-macro2> |
+| proc-macro2 | 1.0.113 | MIT OR Apache-2.0 | <https://github.com/dtolnay/proc-macro2> |
 | quote | 1.0.47 | MIT OR Apache-2.0 | <https://github.com/dtolnay/quote> |
-| rangemap | 1.9.0 | MIT/Apache-2.0 | <https://github.com/jeffparsons/rangemap> |
+| rangemap | 1.10.0 | MIT/Apache-2.0 | <https://github.com/jeffparsons/rangemap> |
 | read-fonts | 0.37.0 | MIT OR Apache-2.0 | <https://github.com/googlefonts/fontations> |
 | read-fonts | 0.47.0 | MIT OR Apache-2.0 | <https://github.com/googlefonts/fontations> |
 | redox_syscall | 0.5.18 | MIT | <https://gitlab.redox-os.org/redox-os/syscall> |
@@ -83,7 +83,7 @@ GPL-3.0-or-later (see `LICENSE`), which is compatible with all of these licenses
 | regex-syntax | 0.8.12 | MIT OR Apache-2.0 | <https://github.com/rust-lang/regex> |
 | roxmltree | 0.21.3 | MIT OR Apache-2.0 | <https://github.com/RazrFalcon/roxmltree> |
 | rustc-hash | 2.1.5 | Apache-2.0 OR MIT | <https://github.com/rust-lang/rustc-hash> |
-| rustix | 1.1.6 | Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT | <https://github.com/bytecodealliance/rustix> |
+| rustix | 1.1.7 | Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT | <https://github.com/bytecodealliance/rustix> |
 | rustix-openpty | 0.2.0 | Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT | <https://github.com/sunfishcode/rustix-openpty> |
 | scopeguard | 1.2.0 | MIT OR Apache-2.0 | <https://github.com/bluss/scopeguard> |
 | self_cell | 1.3.0 | Apache-2.0 OR GPL-2.0-only | <https://github.com/Voultapher/self_cell> |
@@ -91,18 +91,18 @@ GPL-3.0-or-later (see `LICENSE`), which is compatible with all of these licenses
 | serde_core | 1.0.230 | MIT OR Apache-2.0 | <https://github.com/serde-rs/serde> |
 | serde_derive | 1.0.230 | MIT OR Apache-2.0 | <https://github.com/serde-rs/serde> |
 | serde_json | 1.0.157 | MIT OR Apache-2.0 | <https://github.com/serde-rs/json> |
-| signal-hook | 0.4.6 | MIT OR Apache-2.0 | <https://github.com/vorner/signal-hook> |
+| signal-hook | 0.4.7 | MIT OR Apache-2.0 | <https://github.com/vorner/signal-hook> |
 | signal-hook-registry | 1.4.9 | MIT OR Apache-2.0 | <https://github.com/vorner/signal-hook> |
 | skrifa | 0.40.0 | MIT OR Apache-2.0 | <https://github.com/googlefonts/fontations> |
 | skrifa | 0.50.0 | MIT OR Apache-2.0 | <https://github.com/googlefonts/fontations> |
 | slotmap | 1.1.1 | Zlib | <https://github.com/orlp/slotmap> |
-| smallvec | 1.16.6 | MIT OR Apache-2.0 | <https://github.com/smallvec/smallvec> |
+| smallvec | 1.16.7 | MIT OR Apache-2.0 | <https://github.com/smallvec/smallvec> |
 | smol_str | 0.3.7 | MIT OR Apache-2.0 | <https://github.com/rust-lang/rust-analyzer/tree/master/lib/smol_str> |
 | stable_deref_trait | 1.2.1 | MIT OR Apache-2.0 | <https://github.com/storyyeller/stable_deref_trait> |
 | static_assertions | 1.1.0 | MIT OR Apache-2.0 | <https://github.com/nvzqz/static-assertions-rs> |
 | swash | 0.2.11 | Apache-2.0 OR MIT | <https://github.com/dfrg/swash> |
 | syn | 2.0.119 | MIT OR Apache-2.0 | <https://github.com/dtolnay/syn> |
-| syn | 3.0.10 | MIT OR Apache-2.0 | <https://github.com/dtolnay/syn> |
+| syn | 3.0.12 | MIT OR Apache-2.0 | <https://github.com/dtolnay/syn> |
 | synstructure | 0.14.0 | MIT | <https://github.com/mystor/synstructure> |
 | sys-locale | 0.3.2 | MIT OR Apache-2.0 | <https://github.com/1Password/sys-locale> |
 | termcolor | 1.4.1 | Unlicense OR MIT | <https://github.com/BurntSushi/termcolor> |
@@ -147,14 +147,14 @@ Code generators and build tools run by Cargo; they are not part of the program i
 | Crate | Version | License | Source |
 | --- | --- | --- | --- |
 | anyhow | 1.0.105 | MIT OR Apache-2.0 | <https://github.com/dtolnay/anyhow> |
-| cc | 1.14.0 | MIT OR Apache-2.0 | <https://github.com/rust-lang/cc-rs> |
+| cc | 1.16.0 | MIT OR Apache-2.0 | <https://github.com/rust-lang/cc-rs> |
 | codespan-reporting | 0.11.1 | Apache-2.0 | <https://github.com/brendanzab/codespan> |
 | cxx-build | 1.0.206 | MIT OR Apache-2.0 | <https://github.com/dtolnay/cxx> |
 | cxx-qt-build | 0.10.0 | MIT OR Apache-2.0 | <https://github.com/KDAB/cxx-qt/> |
 | cxxbridge-flags | 1.0.206 | MIT OR Apache-2.0 | <https://github.com/dtolnay/cxx> |
 | find-msvc-tools | 0.1.18 | MIT OR Apache-2.0 | <https://github.com/rust-lang/cc-rs> |
 | getrandom | 0.4.4 | MIT OR Apache-2.0 | <https://github.com/rust-random/getrandom> |
-| jobserver | 0.1.35 | MIT OR Apache-2.0 | <https://github.com/rust-lang/jobserver-rs> |
+| jobserver | 0.1.36 | MIT OR Apache-2.0 | <https://github.com/rust-lang/jobserver-rs> |
 | qt-build-utils | 0.10.0 | MIT OR Apache-2.0 | <https://github.com/KDAB/cxx-qt/> |
 | r-efi | 7.2.0 | MIT OR Apache-2.0 OR LGPL-2.1-or-later | <https://github.com/r-efi/r-efi> |
 | rustversion | 1.0.23 | MIT OR Apache-2.0 | <https://github.com/dtolnay/rustversion> |
@@ -218,7 +218,7 @@ at your option.
 
 ### COPYRIGHT
 
-Used by: rustix 1.1.6
+Used by: rustix 1.1.7
 
 ```text
 Short version for non-lawyers:
@@ -816,7 +816,7 @@ limitations under the License.
 
 ### LICENSE-APACHE
 
-Used by: arrayvec 0.7.9, atomic-waker 1.1.2, base64 0.23.1, base64 0.22.1, bitflags 2.13.2, bytemuck 1.25.2, bytemuck_derive 1.12.1, cfg-if 1.0.5, clang-format 0.3.0, codespan-reporting 0.13.1, concurrent-queue 2.5.0, crossbeam-utils 0.8.23, cxx-qt 0.10.0, cxx-qt-gen 0.10.0, cxx-qt-lib 0.10.0, cxx-qt-macro 0.10.0, equivalent 1.0.3, errno 0.3.15, fastrand 2.5.0, hashbrown 0.17.2, hermit-abi 0.5.3, indexmap 2.15.0, linux-raw-sys 0.12.1, lock_api 0.4.14, log 0.4.35, miow 0.6.1, once_cell 1.21.4, parking_lot 0.12.5, parking_lot_core 0.9.12, piper 0.2.5, polling 3.12.0, regex 1.13.2, regex-automata 0.4.19, regex-syntax 0.8.12, roxmltree 0.21.3, rustix 1.1.6, rustix-openpty 0.2.0, scopeguard 1.2.0, self_cell 1.3.0, signal-hook 0.4.6, signal-hook-registry 1.4.9, smallvec 1.16.6, smol_str 0.3.7, stable_deref_trait 1.2.1, static_assertions 1.1.0, swash 0.2.11, sys-locale 0.3.2, tinyvec 1.13.3, ttf-parser 0.25.1, unicode-bidi 0.3.18, unicode-linebreak 0.1.5, unicode-segmentation 1.14.0, unicode-width 0.2.3, yazi 0.2.2, zeno 0.3.3
+Used by: arrayvec 0.7.9, atomic-waker 1.1.2, base64 0.23.1, base64 0.22.1, bitflags 2.13.2, bytemuck 1.25.2, bytemuck_derive 1.12.1, cfg-if 1.0.5, clang-format 0.3.0, codespan-reporting 0.13.1, concurrent-queue 2.5.0, crossbeam-utils 0.8.23, cxx-qt 0.10.0, cxx-qt-gen 0.10.0, cxx-qt-lib 0.10.0, cxx-qt-macro 0.10.0, equivalent 1.0.3, errno 0.3.15, fastrand 2.5.0, hashbrown 0.17.2, hermit-abi 0.5.3, indexmap 2.15.0, linux-raw-sys 0.12.1, lock_api 0.4.14, log 0.4.35, miow 0.6.1, once_cell 1.21.4, parking_lot 0.12.5, parking_lot_core 0.9.12, piper 0.2.5, polling 3.12.0, regex 1.13.2, regex-automata 0.4.19, regex-syntax 0.8.12, roxmltree 0.21.3, rustix 1.1.7, rustix-openpty 0.2.0, scopeguard 1.2.0, self_cell 1.3.0, signal-hook 0.4.7, signal-hook-registry 1.4.9, smallvec 1.16.7, smol_str 0.3.7, stable_deref_trait 1.2.1, static_assertions 1.1.0, swash 0.2.11, sys-locale 0.3.2, tinyvec 1.13.3, ttf-parser 0.25.1, unicode-bidi 0.3.18, unicode-linebreak 0.1.5, unicode-segmentation 1.14.0, unicode-width 0.2.3, yazi 0.2.2, zeno 0.3.3
 
 ```text
 Apache License
@@ -1440,7 +1440,7 @@ Apache License
 
 ### LICENSE-APACHE
 
-Used by: cxx 1.0.206, cxx-gen 0.7.206, cxxbridge-macro 1.0.206, indoc 2.0.8, itoa 1.0.19, libc 0.2.191, linebender_resource_handle 0.1.1, link-cplusplus 1.0.12, pin-project-lite 0.2.19, proc-macro2 1.0.107, quote 1.0.47, rustc-hash 2.1.5, serde 1.0.230, serde_core 1.0.230, serde_derive 1.0.230, serde_json 1.0.157, syn 3.0.10, syn 2.0.119, thiserror 1.0.69, thiserror-impl 1.0.69, unicode-ident 1.0.27, vte 0.15.0
+Used by: cxx 1.0.206, cxx-gen 0.7.206, cxxbridge-macro 1.0.206, indoc 2.0.9, itoa 1.0.19, libc 0.2.192, linebender_resource_handle 0.1.1, link-cplusplus 1.0.12, pin-project-lite 0.2.19, proc-macro2 1.0.113, quote 1.0.47, rustc-hash 2.1.5, serde 1.0.230, serde_core 1.0.230, serde_derive 1.0.230, serde_json 1.0.157, syn 3.0.12, syn 2.0.119, thiserror 1.0.69, thiserror-impl 1.0.69, unicode-ident 1.0.27, vte 0.15.0
 
 ```text
 Apache License
@@ -2604,7 +2604,7 @@ limitations under the License.
 
 ### LICENSE-APACHE
 
-Used by: rangemap 1.9.0
+Used by: rangemap 1.10.0
 
 ```text
 Apache License
@@ -3009,7 +3009,7 @@ limitations under the License.
 
 ### license-apache-2.0
 
-Used by: windows-link 0.101.0, windows-link 0.2.1, windows-sys 0.101.0, windows-sys 0.59.0, windows-sys 0.61.2, windows-targets 0.52.6, windows_aarch64_gnullvm 0.52.6, windows_aarch64_msvc 0.52.6, windows_i686_gnu 0.52.6, windows_i686_gnullvm 0.52.6, windows_i686_msvc 0.52.6, windows_x86_64_gnu 0.52.6, windows_x86_64_gnullvm 0.52.6, windows_x86_64_msvc 0.52.6
+Used by: windows-link 0.101.0, windows-link 0.2.1, windows-sys 0.59.0, windows-sys 0.61.2, windows-sys 0.101.0, windows-targets 0.52.6, windows_aarch64_gnullvm 0.52.6, windows_aarch64_msvc 0.52.6, windows_i686_gnu 0.52.6, windows_i686_gnullvm 0.52.6, windows_i686_msvc 0.52.6, windows_x86_64_gnu 0.52.6, windows_x86_64_gnullvm 0.52.6, windows_x86_64_msvc 0.52.6
 
 ```text
 Apache License
@@ -3217,7 +3217,7 @@ Apache License
 
 ### LICENSE-Apache-2.0_WITH_LLVM-exception
 
-Used by: linux-raw-sys 0.12.1, rustix 1.1.6, rustix-openpty 0.2.0
+Used by: linux-raw-sys 0.12.1, rustix 1.1.7, rustix-openpty 0.2.0
 
 ```text
 Apache License
@@ -3848,7 +3848,7 @@ DEALINGS IN THE SOFTWARE.
 
 ### LICENSE-MIT
 
-Used by: atomic-waker 1.1.2, concurrent-queue 2.5.0, cxx 1.0.206, cxx-gen 0.7.206, cxxbridge-macro 1.0.206, fastrand 2.5.0, hermit-abi 0.5.3, home 0.5.12, indoc 2.0.8, itoa 1.0.19, link-cplusplus 1.0.12, linux-raw-sys 0.12.1, once_cell 1.21.4, pin-project-lite 0.2.19, piper 0.2.5, polling 3.12.0, proc-macro2 1.0.107, quote 1.0.47, rustc-hash 2.1.5, rustix 1.1.6, rustix-openpty 0.2.0, serde 1.0.230, serde_core 1.0.230, serde_derive 1.0.230, serde_json 1.0.157, smol_str 0.3.7, syn 3.0.10, syn 2.0.119, thiserror 1.0.69, thiserror-impl 1.0.69, tinyvec 1.13.3, unicode-ident 1.0.27, zmij 1.0.23
+Used by: atomic-waker 1.1.2, concurrent-queue 2.5.0, cxx 1.0.206, cxx-gen 0.7.206, cxxbridge-macro 1.0.206, fastrand 2.5.0, hermit-abi 0.5.3, home 0.5.12, indoc 2.0.9, itoa 1.0.19, link-cplusplus 1.0.12, linux-raw-sys 0.12.1, once_cell 1.21.4, pin-project-lite 0.2.19, piper 0.2.5, polling 3.12.0, proc-macro2 1.0.113, quote 1.0.47, rustc-hash 2.1.5, rustix 1.1.7, rustix-openpty 0.2.0, serde 1.0.230, serde_core 1.0.230, serde_derive 1.0.230, serde_json 1.0.157, smol_str 0.3.7, syn 3.0.12, syn 2.0.119, thiserror 1.0.69, thiserror-impl 1.0.69, tinyvec 1.13.3, unicode-ident 1.0.27, zmij 1.0.23
 
 ```text
 Permission is hereby granted, free of charge, to any
@@ -4353,7 +4353,7 @@ DEALINGS IN THE SOFTWARE.
 
 ### LICENSE-MIT
 
-Used by: libc 0.2.191
+Used by: libc 0.2.192
 
 ```text
 Copyright (c) The Rust Project Developers
@@ -4476,7 +4476,7 @@ DEALINGS IN THE SOFTWARE.
 
 ### LICENSE-MIT
 
-Used by: rangemap 1.9.0
+Used by: rangemap 1.10.0
 
 ```text
 Copyright 2019 Jeffrey Parsons
@@ -4550,7 +4550,7 @@ DEALINGS IN THE SOFTWARE.
 
 ### LICENSE-MIT
 
-Used by: signal-hook 0.4.6, signal-hook-registry 1.4.9
+Used by: signal-hook 0.4.7, signal-hook-registry 1.4.9
 
 ```text
 Copyright (c) 2017 tokio-jsonrpc developers
@@ -4582,7 +4582,7 @@ DEALINGS IN THE SOFTWARE.
 
 ### LICENSE-MIT
 
-Used by: smallvec 1.16.6
+Used by: smallvec 1.16.7
 
 ```text
 Copyright (c) 2018 The Servo Project Developers
@@ -4886,7 +4886,7 @@ THE SOFTWARE.
 
 ### license-mit
 
-Used by: windows-link 0.101.0, windows-link 0.2.1, windows-sys 0.101.0, windows-sys 0.59.0, windows-sys 0.61.2, windows-targets 0.52.6, windows_aarch64_gnullvm 0.52.6, windows_aarch64_msvc 0.52.6, windows_i686_gnu 0.52.6, windows_i686_gnullvm 0.52.6, windows_i686_msvc 0.52.6, windows_x86_64_gnu 0.52.6, windows_x86_64_gnullvm 0.52.6, windows_x86_64_msvc 0.52.6
+Used by: windows-link 0.101.0, windows-link 0.2.1, windows-sys 0.59.0, windows-sys 0.61.2, windows-sys 0.101.0, windows-targets 0.52.6, windows_aarch64_gnullvm 0.52.6, windows_aarch64_msvc 0.52.6, windows_i686_gnu 0.52.6, windows_i686_gnullvm 0.52.6, windows_i686_msvc 0.52.6, windows_x86_64_gnu 0.52.6, windows_x86_64_gnullvm 0.52.6, windows_x86_64_msvc 0.52.6
 
 ```text
 MIT License

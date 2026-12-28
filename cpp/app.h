@@ -64,7 +64,7 @@ inline bool preferVulkan()
     if (qEnvironmentVariableIsSet("QSG_RHI_BACKEND"))
         return false;
 
-#if QT_CONFIG(vulkan) && !defined(Q_OS_WIN) && !defined(Q_OS_DARWIN)
+#if QT_CONFIG(vulkan) && __has_include(<vulkan/vulkan.h>) && !defined(Q_OS_WIN) && !defined(Q_OS_DARWIN)
     // Probe with a throwaway instance + QRhi: this catches missing drivers and unusable GPUs.
     QVulkanInstance instance;
     if (!instance.create())

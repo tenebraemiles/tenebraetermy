@@ -571,7 +571,7 @@ impl Scanner {
                 );
                 self.prompt_open = true;
             }
-            Some(b'B' | b'C' | b'D') if self.prompt_open => {
+            Some(b'B'..=b'D') if self.prompt_open => {
                 close_prompt(self, out, false);
                 match text.first() {
                     Some(b'C') => events.push(ShellEvent::CommandStarted),
