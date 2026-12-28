@@ -2879,6 +2879,23 @@ ApplicationWindow {
         // The part on screen: the panel moves in from its side as this grows.
         property real shownWidth: open ? fullWidth : 0
         property var hosts: []
+        property var folders: []
+        property var savedUsers: []
+        property var savedDomains: []
+        property var collapsedFolders: ({})
+        property bool dragActive: false
+        property string dragKind: ""      // "host" | "folder"
+        property string dragId: ""        // host.id or folderName
+        property string dragLabel: ""
+        property real dragY: 0
+        property string dropMode: ""      // "into-folder" | "before" | "after" | "folder-slot"
+        property string dropFolder: ""
+        property int dropIndex: -1
+        property int dropTargetRow: -1
+        property real dropLineY: -1
+        property int dropFolderSlot: -1
+        property bool dropOnUngroupedBar: false
+        property int dragScrollDir: 0
         readonly property string configPath: window.helperSession ? window.helperSession.sshConfigPath() : ""
 
         // TerminalView handles shortcuts while a terminal has focus; when focus is inside the SSH
@@ -2886,7 +2903,7 @@ ApplicationWindow {
         Shortcut {
             sequences: (window.shortcutMap["ssh-panel"] || []).filter(s => s)
             enabled: (!window.currentView || !window.currentView.activeFocus)
-                     && !hostEditor.visible && !confirmDialog.visible
+                     && !hostEditor.visible && !sshFolderDialog.visible && !confirmDialog.visible
                      && !renameDialog.visible && !window.settingsOpen
                      && !aboutDialogLoader.active
             context: Qt.WindowShortcut
@@ -2917,39 +2934,524 @@ ApplicationWindow {
             }
         }
 
+        function cleanDomain(domain) {
+            const s = String(domain || "").trim().replace(/^\.+|\.+$/g, "");
+            if (s === "" || s.startsWith("-") || /\s/.test(s))
+                return "";
+            return s;
+        }
+
+        function effectiveHost(host, domain) {
+            const h = String(host || "").trim();
+            const d = cleanDomain(domain);
+            if (h === "" || d === "")
+                return h;
+            if (h.endsWith(".") || h.startsWith("[") || h.includes(":") || /^\d+(?:\.\d+){3}$/.test(h))
+                return h;
+            const hl = h.toLowerCase();
+            const dl = d.toLowerCase();
+            if (hl === dl || hl.endsWith("." + dl))
+                return h;
+            return h + "." + d;
+        }
+
         function load() {
-            hosts = window.parseJson(window.helperSession.loadSshHosts(), { hosts: [] }).hosts || [];
+            const data = window.parseJson(window.helperSession.loadSshHosts(),
+                                          { hosts: [], folders: [], savedUsers: [], savedDomains: [] });
+            hosts = data.hosts || [];
+            folders = data.folders || [];
+            savedUsers = data.savedUsers || [];
+            savedDomains = data.savedDomains || [];
             refresh();
         }
 
         property var filteredHosts: []
 
-        function save(list) {
-            const error = window.helperSession.saveSshHosts(JSON.stringify({ hosts: list }));
+        function save(list, users, domains, folderList) {
+            const payload = {
+                hosts: list,
+                folders: folderList !== undefined ? folderList : folders,
+                savedUsers: users !== undefined ? users : savedUsers,
+                savedDomains: domains !== undefined ? domains : savedDomains
+            };
+            const error = window.helperSession.saveSshHosts(JSON.stringify(payload));
             if (error !== "")
                 confirmDialog.ask("Couldn't Save the Servers", error, "OK", "dialog-ok", null, null);
             load();
             WindowHub.announceSshHostsChanged(window);
         }
 
-        // The list shown: matching the search, by group (servers without one last), then by name.
+        function addSavedUser(user) {
+            const u = String(user || "").trim();
+            if (u === "" || u.startsWith("-") || savedUsers.includes(u))
+                return;
+            save(hosts, savedUsers.concat([u]), savedDomains, folders);
+        }
+
+        function removeSavedUser(user) {
+            const u = String(user || "").trim();
+            save(hosts, savedUsers.filter(x => x !== u), savedDomains, folders);
+        }
+
+        function addSavedDomain(domain) {
+            const d = cleanDomain(domain);
+            if (d === "" || savedDomains.some(x => x.toLowerCase() === d.toLowerCase()))
+                return;
+            save(hosts, savedUsers, savedDomains.concat([d]), folders);
+        }
+
+        function removeSavedDomain(domain) {
+            const d = cleanDomain(domain).toLowerCase();
+            save(hosts, savedUsers, savedDomains.filter(x => x.toLowerCase() !== d), folders);
+        }
+
+        function canonicalFolder(name) {
+            const trimmed = String(name || "").trim();
+            if (trimmed === "")
+                return "";
+            const found = folders.find(f => f.toLowerCase() === trimmed.toLowerCase());
+            return found !== undefined ? found : trimmed;
+        }
+
+        function createFolder(name) {
+            const trimmed = String(name || "").trim();
+            if (trimmed === "" || folders.some(f => f.toLowerCase() === trimmed.toLowerCase()))
+                return;
+            save(hosts, savedUsers, savedDomains, folders.concat([trimmed]));
+        }
+
+        function renameFolder(oldName, newName) {
+            const oldClean = String(oldName || "").trim();
+            const newClean = String(newName || "").trim();
+            if (oldClean === "" || newClean === "" || oldClean === newClean)
+                return;
+            const oldLow = oldClean.toLowerCase();
+            const newLow = newClean.toLowerCase();
+            const updatedHosts = hosts.map(h => {
+                if (String(h.group || "").trim().toLowerCase() === oldLow)
+                    return Object.assign({}, h, { group: newClean });
+                return h;
+            });
+            const updatedFolders = [];
+            for (let i = 0; i < folders.length; ++i) {
+                const f = folders[i];
+                const replaced = f.toLowerCase() === oldLow ? newClean : f;
+                if (!updatedFolders.some(x => x.toLowerCase() === replaced.toLowerCase()))
+                    updatedFolders.push(replaced);
+            }
+            if (!updatedFolders.some(x => x.toLowerCase() === newLow))
+                updatedFolders.push(newClean);
+            const nextCollapsed = Object.assign({}, collapsedFolders);
+            if (nextCollapsed[oldClean]) {
+                nextCollapsed[newClean] = true;
+                delete nextCollapsed[oldClean];
+                collapsedFolders = nextCollapsed;
+            }
+            save(updatedHosts, savedUsers, savedDomains, updatedFolders);
+        }
+
+        function deleteFolder(name) {
+            const target = String(name || "").trim();
+            if (target === "")
+                return;
+            const low = target.toLowerCase();
+            const count = hosts.filter(h => String(h.group || "").trim().toLowerCase() === low).length;
+            const msg = count > 0
+                ? "Delete folder “" + target + "”? Its " + count + " server" + (count === 1 ? "" : "s") + " will be moved to Ungrouped."
+                : "Delete empty folder “" + target + "”?";
+            confirmDialog.ask("Delete Folder?", msg, "Delete", "edit-delete", () => {
+                const updatedHosts = hosts.map(h => {
+                    if (String(h.group || "").trim().toLowerCase() === low)
+                        return Object.assign({}, h, { group: "" });
+                    return h;
+                });
+                const updatedFolders = folders.filter(f => f.toLowerCase() !== low);
+                const nextCollapsed = Object.assign({}, collapsedFolders);
+                delete nextCollapsed[target];
+                collapsedFolders = nextCollapsed;
+                save(updatedHosts, savedUsers, savedDomains, updatedFolders);
+            }, null);
+        }
+
+        function toggleFolder(folderName) {
+            const next = Object.assign({}, collapsedFolders);
+            next[folderName] = !next[folderName];
+            collapsedFolders = next;
+            refresh();
+        }
+
+        function sortHosts(arr) {
+            return arr.slice().sort((a, b) => {
+                const oa = (typeof a.order === "number" && isFinite(a.order)) ? a.order : 1e9;
+                const ob = (typeof b.order === "number" && isFinite(b.order)) ? b.order : 1e9;
+                if (oa !== ob)
+                    return oa - ob;
+                const na = String(a.name || "").toLowerCase();
+                const nb = String(b.name || "").toLowerCase();
+                return na < nb ? -1 : na > nb ? 1 : 0;
+            });
+        }
+
+        // The list shown: ordered folders (collapsible) with ordered servers inside, then ungrouped.
         function refresh() {
             const words = searchBox.text.toLowerCase().split(/\s+/).filter(w => w !== "");
+            const searching = words.length > 0;
             const matching = hosts.filter(h => {
-                const text = [h.name, h.host, h.user, h.description, h.group].join(" ").toLowerCase();
+                const fullHost = effectiveHost(h.host, h.domain);
+                const text = [h.name, h.host, h.domain, fullHost, h.user, h.description, h.group].join(" ").toLowerCase();
                 return words.every(w => text.includes(w));
             });
-            const key = h => (h.group ? "0" + h.group.toLowerCase() : "1") + "\u0000" + String(h.name).toLowerCase();
-            matching.sort((a, b) => key(a) < key(b) ? -1 : key(a) > key(b) ? 1 : 0);
-            const grouped = hosts.some(h => h.group);
-            filteredHosts = matching;
+
+            // Collect ordered folder names (explicit folders plus any referenced by matching hosts).
+            const orderedFolders = folders.slice();
+            for (let i = 0; i < matching.length; ++i) {
+                const g = String(matching[i].group || "").trim();
+                if (g !== "" && !orderedFolders.some(f => f.toLowerCase() === g.toLowerCase()))
+                    orderedFolders.push(g);
+            }
+
+            const buckets = {};
+            const ungrouped = [];
+            for (let i = 0; i < matching.length; ++i) {
+                const h = matching[i];
+                const g = String(h.group || "").trim();
+                if (g === "") {
+                    ungrouped.push(h);
+                } else {
+                    const canon = orderedFolders.find(f => f.toLowerCase() === g.toLowerCase()) || g;
+                    if (!buckets[canon])
+                        buckets[canon] = [];
+                    buckets[canon].push(h);
+                }
+            }
+
+            const flatHosts = [];
             hostModel.clear();
-            for (let i = 0; i < matching.length; ++i)
-                hostModel.append({ hostIndex: i, name: String(matching[i].name), section: grouped ? (matching[i].group || "Other") : "" });
+            for (let fi = 0; fi < orderedFolders.length; ++fi) {
+                const folder = orderedFolders[fi];
+                const items = sortHosts(buckets[folder] || []);
+                if (searching && items.length === 0)
+                    continue;
+                const collapsed = !searching && !!collapsedFolders[folder];
+                hostModel.append({
+                    rowKind: "folder",
+                    folderName: folder,
+                    hostIndex: -1,
+                    name: folder,
+                    itemCount: items.length,
+                    collapsed: collapsed
+                });
+                if (!collapsed) {
+                    for (let j = 0; j < items.length; ++j) {
+                        const idx = flatHosts.length;
+                        flatHosts.push(items[j]);
+                        hostModel.append({
+                            rowKind: "host",
+                            folderName: folder,
+                            hostIndex: idx,
+                            name: String(items[j].name || ""),
+                            itemCount: 0,
+                            collapsed: false
+                        });
+                    }
+                }
+            }
+
+            const sortedUngrouped = sortHosts(ungrouped);
+            if (orderedFolders.length > 0 && sortedUngrouped.length > 0) {
+                const collapsed = !searching && !!collapsedFolders[""];
+                hostModel.append({
+                    rowKind: "ungrouped",
+                    folderName: "",
+                    hostIndex: -1,
+                    name: "Ungrouped",
+                    itemCount: sortedUngrouped.length,
+                    collapsed: collapsed
+                });
+                if (!collapsed) {
+                    for (let j = 0; j < sortedUngrouped.length; ++j) {
+                        const idx = flatHosts.length;
+                        flatHosts.push(sortedUngrouped[j]);
+                        hostModel.append({
+                            rowKind: "host",
+                            folderName: "",
+                            hostIndex: idx,
+                            name: String(sortedUngrouped[j].name || ""),
+                            itemCount: 0,
+                            collapsed: false
+                        });
+                    }
+                }
+            } else {
+                for (let j = 0; j < sortedUngrouped.length; ++j) {
+                    const idx = flatHosts.length;
+                    flatHosts.push(sortedUngrouped[j]);
+                    hostModel.append({
+                        rowKind: "host",
+                        folderName: "",
+                        hostIndex: idx,
+                        name: String(sortedUngrouped[j].name || ""),
+                        itemCount: 0,
+                        collapsed: false
+                    });
+                }
+            }
+            filteredHosts = flatHosts;
+        }
+
+        function beginDrag(kind, id, label, listY) {
+            dragKind = kind;
+            dragId = id;
+            dragLabel = label;
+            dragActive = true;
+            updateDrag(listY);
+        }
+
+        function cancelDrag() {
+            dragScrollTimer.stop();
+            dragScrollDir = 0;
+            dragActive = false;
+            dragKind = "";
+            dragId = "";
+            dragLabel = "";
+            dropMode = "";
+            dropFolder = "";
+            dropIndex = -1;
+            dropTargetRow = -1;
+            dropLineY = -1;
+            dropFolderSlot = -1;
+            dropOnUngroupedBar = false;
+        }
+
+        function updateDrag(listY) {
+            if (!dragActive)
+                return;
+            dragY = listY;
+            if (listY < 28 && hostList.contentY > 0) {
+                dragScrollDir = -1;
+                if (!dragScrollTimer.running)
+                    dragScrollTimer.start();
+            } else if (listY > hostList.height - 28 && hostList.contentY + hostList.height < hostList.contentHeight) {
+                dragScrollDir = 1;
+                if (!dragScrollTimer.running)
+                    dragScrollTimer.start();
+            } else {
+                dragScrollDir = 0;
+                dragScrollTimer.stop();
+            }
+
+            dropMode = "";
+            dropFolder = "";
+            dropIndex = -1;
+            dropTargetRow = -1;
+            dropLineY = -1;
+            dropFolderSlot = -1;
+            dropOnUngroupedBar = false;
+
+            // Dropping a server onto the bottom "Move to Ungrouped" bar.
+            if (dragKind === "host" && ungroupedDropBar.visible && listY >= hostList.height) {
+                dropMode = "into-folder";
+                dropFolder = "";
+                dropOnUngroupedBar = true;
+                return;
+            }
+
+            const cy = Math.max(0, listY + hostList.contentY);
+
+            if (dragKind === "folder") {
+                // Collect folder header positions and snap to the nearest slot between folders.
+                const slots = [];
+                for (let i = 0; i < hostModel.count; ++i) {
+                    const row = hostModel.get(i);
+                    if (row.rowKind !== "folder")
+                        continue;
+                    const item = hostList.itemAtIndex(i);
+                    if (!item)
+                        continue;
+                    slots.push({
+                        folderIdx: folders.findIndex(f => f.toLowerCase() === row.folderName.toLowerCase()),
+                        y: item.y,
+                        mid: item.y + item.height / 2,
+                        bottom: item.y + item.height
+                    });
+                }
+                if (slots.length === 0)
+                    return;
+                let targetSlot = folders.length;
+                let lineY = slots[slots.length - 1].bottom - hostList.contentY;
+                for (let s = 0; s < slots.length; ++s) {
+                    if (cy < slots[s].mid) {
+                        targetSlot = slots[s].folderIdx;
+                        lineY = slots[s].y - hostList.contentY;
+                        break;
+                    }
+                }
+                dropMode = "folder-slot";
+                dropFolderSlot = targetSlot;
+                dropLineY = Math.max(0, Math.min(hostList.height - 2, lineY));
+                return;
+            }
+
+            // Dragging a host entry: drop onto a folder/ungrouped header or before/after a host row.
+            const idx = hostList.indexAt(hostList.width / 2, cy);
+            if (idx < 0) {
+                if (hostModel.count === 0)
+                    return;
+                const lastIdx = hostModel.count - 1;
+                const lastRow = hostModel.get(lastIdx);
+                const lastItem = hostList.itemAtIndex(lastIdx);
+                if (lastRow.rowKind === "folder" || lastRow.rowKind === "ungrouped") {
+                    dropMode = "into-folder";
+                    dropFolder = lastRow.folderName;
+                    dropTargetRow = lastIdx;
+                } else {
+                    dropMode = "after";
+                    dropIndex = lastIdx;
+                    dropFolder = lastRow.folderName;
+                    dropLineY = lastItem ? Math.min(hostList.height - 2, lastItem.y + lastItem.height - hostList.contentY) : -1;
+                }
+                return;
+            }
+
+            const row = hostModel.get(idx);
+            const item = hostList.itemAtIndex(idx);
+            if (!item)
+                return;
+
+            if (row.rowKind === "folder" || row.rowKind === "ungrouped") {
+                dropMode = "into-folder";
+                dropFolder = row.folderName;
+                dropTargetRow = idx;
+                return;
+            }
+
+            const relY = (cy - item.y) / Math.max(1, item.height);
+            dropFolder = row.folderName;
+            dropIndex = idx;
+            if (relY < 0.5) {
+                dropMode = "before";
+                dropLineY = Math.max(0, item.y - hostList.contentY);
+            } else {
+                dropMode = "after";
+                dropLineY = Math.min(hostList.height - 2, item.y + item.height - hostList.contentY);
+            }
+        }
+
+        function finishDrag() {
+            const kind = dragKind;
+            const id = dragId;
+            const mode = dropMode;
+            const targetFolder = dropFolder;
+            const targetIndex = dropIndex;
+            const folderSlot = dropFolderSlot;
+            cancelDrag();
+
+            if (kind === "folder" && mode === "folder-slot" && folderSlot >= 0) {
+                const from = folders.findIndex(f => f.toLowerCase() === id.toLowerCase());
+                if (from < 0)
+                    return;
+                let to = folderSlot;
+                if (to === from || to === from + 1)
+                    return;
+                const nextFolders = folders.slice();
+                const moved = nextFolders.splice(from, 1)[0];
+                if (to > from)
+                    to -= 1;
+                nextFolders.splice(to, 0, moved);
+                save(hosts, savedUsers, savedDomains, nextFolders);
+                return;
+            }
+
+            if (kind !== "host" || mode === "")
+                return;
+
+            const dragged = hosts.find(h => h.id === id);
+            if (!dragged)
+                return;
+            const oldFolder = canonicalFolder(dragged.group || "");
+            const destFolder = canonicalFolder(targetFolder);
+
+            let refId = "";
+            if ((mode === "before" || mode === "after") && targetIndex >= 0 && targetIndex < hostModel.count) {
+                const refRow = hostModel.get(targetIndex);
+                if (refRow.rowKind === "host" && refRow.hostIndex >= 0 && refRow.hostIndex < filteredHosts.length)
+                    refId = filteredHosts[refRow.hostIndex].id;
+            }
+            if (refId === id && oldFolder.toLowerCase() === destFolder.toLowerCase())
+                return;
+
+            const destLow = destFolder.toLowerCase();
+            const oldLow = oldFolder.toLowerCase();
+            const destList = sortHosts(hosts.filter(h =>
+                h.id !== id && canonicalFolder(h.group || "").toLowerCase() === destLow
+            ));
+
+            let insertPos = destList.length;
+            if (refId !== "") {
+                const refPos = destList.findIndex(h => h.id === refId);
+                if (refPos >= 0)
+                    insertPos = mode === "before" ? refPos : refPos + 1;
+            }
+
+            const movedHost = Object.assign({}, dragged, { group: destFolder });
+            destList.splice(insertPos, 0, movedHost);
+
+            const orderById = {};
+            const groupById = {};
+            for (let i = 0; i < destList.length; ++i) {
+                orderById[destList[i].id] = i;
+                groupById[destList[i].id] = destFolder;
+            }
+            if (oldLow !== destLow) {
+                const srcList = sortHosts(hosts.filter(h =>
+                    h.id !== id && canonicalFolder(h.group || "").toLowerCase() === oldLow
+                ));
+                for (let i = 0; i < srcList.length; ++i)
+                    orderById[srcList[i].id] = i;
+            }
+
+            const updatedHosts = hosts.map(h => {
+                if (orderById[h.id] === undefined)
+                    return h;
+                const patch = { order: orderById[h.id] };
+                if (groupById[h.id] !== undefined)
+                    patch.group = groupById[h.id];
+                return Object.assign({}, h, patch);
+            });
+
+            // Auto-expand the destination folder when dropping into a collapsed folder.
+            if (mode === "into-folder" && collapsedFolders[destFolder]) {
+                const nextCollapsed = Object.assign({}, collapsedFolders);
+                nextCollapsed[destFolder] = false;
+                collapsedFolders = nextCollapsed;
+            }
+
+            save(updatedHosts, savedUsers, savedDomains, folders);
+        }
+
+        Timer {
+            id: dragScrollTimer
+            interval: 30
+            repeat: true
+            onTriggered: {
+                if (!sshPanel.dragActive || sshPanel.dragScrollDir === 0) {
+                    stop();
+                    return;
+                }
+                const maxY = Math.max(0, hostList.contentHeight - hostList.height);
+                const nextY = Math.max(0, Math.min(maxY, hostList.contentY + sshPanel.dragScrollDir * 8));
+                if (nextY === hostList.contentY) {
+                    stop();
+                    return;
+                }
+                hostList.contentY = nextY;
+                sshPanel.updateDrag(sshPanel.dragY);
+            }
         }
 
         function subtitle(h) {
-            let text = (h.user ? h.user + "@" : "") + h.host + (h.port && h.port !== 22 ? ":" + h.port : "");
+            const addr = h.fromSshConfig ? h.host : effectiveHost(h.host, h.domain);
+            let text = (h.user ? h.user + "@" : "") + addr + (h.port && h.port !== 22 ? ":" + h.port : "");
             return h.fromSshConfig ? text + " · ssh config" : text;
         }
 
@@ -2999,10 +3501,11 @@ ApplicationWindow {
                     "Close", "dialog-close", null);
                 return;
             }
+            const resolvedHost = h.fromSshConfig ? (h.host || h.name || "") : effectiveHost(h.host, h.domain);
             const sshInfo = {
                 id: h.id || "",
-                name: h.name || h.host || "",
-                host: h.host || h.name || "",
+                name: h.name || resolvedHost || "",
+                host: resolvedHost || h.name || "",
                 isWsl: info.isWsl,
                 profileCmd: info.profileCmd,
                 allowWarnings: h.allowWarnings || h.allowNonPostQuantum || "",
@@ -3063,6 +3566,16 @@ ApplicationWindow {
                         ToolTip.text: text
                     }
                     ToolButton {
+                        icon.name: "document-open-folder"
+                        text: "New Folder…"
+                        display: AbstractButton.IconOnly
+                        focusPolicy: Qt.NoFocus
+                        onClicked: sshFolderDialog.askCreate()
+                        ToolTip.visible: hovered
+                        ToolTip.delay: 600
+                        ToolTip.text: text
+                    }
+                    ToolButton {
                         icon.name: "view-refresh"
                         text: "Reload"
                         display: AbstractButton.IconOnly
@@ -3102,62 +3615,225 @@ ApplicationWindow {
                     clip: true
                     model: hostModel
                     keyNavigationEnabled: true
+                    interactive: !sshPanel.dragActive
                     ScrollBar.vertical: ScrollBar {}
-                    section.property: "section"
-                    // Group names (none when no server has a group).
-                    section.delegate: Item {
-                        required property string section
-                        width: ListView.view.width
-                        height: section !== "" ? groupLabel.implicitHeight + 8 : 0
-                        Label {
-                            id: groupLabel
-                            anchors.bottom: parent.bottom
-                            leftPadding: 4
-                            visible: parent.section !== ""
-                            text: parent.section
-                            font.bold: true
-                            opacity: 0.7
+                    Keys.onReturnPressed: {
+                        if (currentIndex >= 0 && currentIndex < hostModel.count) {
+                            const row = hostModel.get(currentIndex);
+                            if (row.rowKind === "host" && row.hostIndex >= 0)
+                                sshPanel.connect(sshPanel.filteredHosts[row.hostIndex], "tab");
+                            else
+                                sshPanel.toggleFolder(row.folderName);
                         }
                     }
-                    Keys.onReturnPressed: if (currentIndex >= 0 && currentIndex < sshPanel.filteredHosts.length) sshPanel.connect(sshPanel.filteredHosts[currentIndex], "tab")
-                    Keys.onEnterPressed: if (currentIndex >= 0 && currentIndex < sshPanel.filteredHosts.length) sshPanel.connect(sshPanel.filteredHosts[currentIndex], "tab")
-                    Keys.onEscapePressed: sshPanel.toggle()
+                    Keys.onEnterPressed: {
+                        if (currentIndex >= 0 && currentIndex < hostModel.count) {
+                            const row = hostModel.get(currentIndex);
+                            if (row.rowKind === "host" && row.hostIndex >= 0)
+                                sshPanel.connect(sshPanel.filteredHosts[row.hostIndex], "tab");
+                            else
+                                sshPanel.toggleFolder(row.folderName);
+                        }
+                    }
+                    Keys.onEscapePressed: {
+                        if (sshPanel.dragActive)
+                            sshPanel.cancelDrag();
+                        else
+                            sshPanel.toggle();
+                    }
 
                     delegate: ItemDelegate {
                         id: hostRow
                         required property int index
+                        required property string rowKind
+                        required property string folderName
                         required property int hostIndex
-                        readonly property var server: sshPanel.filteredHosts[hostIndex] || ({ name: "", host: "", description: "" })
+                        required property string name
+                        required property int itemCount
+                        required property bool collapsed
+                        readonly property bool isFolderHeader: rowKind === "folder" || rowKind === "ungrouped"
+                        readonly property var server: (rowKind === "host" && hostIndex >= 0)
+                            ? (sshPanel.filteredHosts[hostIndex] || ({ name: "", host: "", description: "" }))
+                            : ({ name: "", host: "", description: "" })
+                        readonly property bool isDraggedItem: sshPanel.dragActive && (
+                            (sshPanel.dragKind === "host" && rowKind === "host" && server.id === sshPanel.dragId)
+                            || (sshPanel.dragKind === "folder" && rowKind === "folder" && folderName === sshPanel.dragId)
+                        )
+                        readonly property bool isFolderDropTarget: sshPanel.dragActive
+                            && sshPanel.dropMode === "into-folder"
+                            && sshPanel.dropTargetRow === index
+
                         width: ListView.view.width
-                        highlighted: ListView.isCurrentItem
+                        highlighted: ListView.isCurrentItem && !isFolderHeader
                         focusPolicy: Qt.NoFocus
-                        contentItem: ColumnLayout {
-                            spacing: 0
-                            Label {
-                                Layout.fillWidth: true
-                                text: hostRow.server.name
-                                elide: Text.ElideRight
-                            }
-                            Label {
-                                Layout.fillWidth: true
-                                text: sshPanel.subtitle(hostRow.server)
-                                elide: Text.ElideRight
-                                opacity: 0.7
-                                font.pointSize: Math.max(6, Qt.application.font.pointSize - 1)
+                        opacity: isDraggedItem ? 0.35 : 1.0
+                        leftPadding: (!isFolderHeader && folderName !== "") ? 22 : 8
+                        rightPadding: 8
+                        topPadding: isFolderHeader ? 6 : 5
+                        bottomPadding: isFolderHeader ? 6 : 5
+
+                        Rectangle {
+                            anchors.fill: parent
+                            radius: 4
+                            visible: hostRow.isFolderDropTarget
+                            color: Qt.rgba(palette.highlight.r, palette.highlight.g, palette.highlight.b, 0.22)
+                            border.width: 1
+                            border.color: palette.highlight
+                        }
+
+                        contentItem: Loader {
+                            sourceComponent: hostRow.isFolderHeader ? folderRowContent : hostRowContent
+                        }
+
+                        Component {
+                            id: folderRowContent
+                            RowLayout {
+                                spacing: 6
+                                Label {
+                                    text: hostRow.collapsed ? "▸" : "▾"
+                                    opacity: 0.75
+                                    font.bold: true
+                                }
+                                Label {
+                                    Layout.fillWidth: true
+                                    text: hostRow.name
+                                    font.bold: true
+                                    elide: Text.ElideRight
+                                    opacity: hostRow.rowKind === "ungrouped" ? 0.72 : 0.92
+                                }
+                                Label {
+                                    text: String(hostRow.itemCount)
+                                    opacity: 0.55
+                                    font.pointSize: Math.max(6, Qt.application.font.pointSize - 1)
+                                }
                             }
                         }
-                        ToolTip.visible: hovered && hostRow.server.description !== undefined && hostRow.server.description !== ""
+
+                        Component {
+                            id: hostRowContent
+                            ColumnLayout {
+                                spacing: 0
+                                Label {
+                                    Layout.fillWidth: true
+                                    text: hostRow.server.name
+                                    elide: Text.ElideRight
+                                }
+                                Label {
+                                    Layout.fillWidth: true
+                                    text: sshPanel.subtitle(hostRow.server)
+                                    elide: Text.ElideRight
+                                    opacity: 0.7
+                                    font.pointSize: Math.max(6, Qt.application.font.pointSize - 1)
+                                }
+                            }
+                        }
+
+                        ToolTip.visible: !sshPanel.dragActive && hovered && !isFolderHeader
+                                         && hostRow.server.description !== undefined
+                                         && hostRow.server.description !== ""
                         ToolTip.delay: 600
                         ToolTip.text: hostRow.server.description || ""
-                        onClicked: hostList.currentIndex = index
-                        onDoubleClicked: sshPanel.connect(hostRow.server, "tab")
-                        TapHandler {
-                            acceptedButtons: Qt.RightButton
-                            onTapped: (eventPoint, button) => {
-                                hostList.currentIndex = hostRow.index;
-                                hostMenu.host = hostRow.server;
-                                hostMenu.popup(hostRow, eventPoint.position.x, eventPoint.position.y);
+
+                        MouseArea {
+                            anchors.fill: parent
+                            acceptedButtons: Qt.LeftButton | Qt.RightButton
+                            cursorShape: sshPanel.dragActive ? Qt.ClosedHandCursor : Qt.ArrowCursor
+                            property real pressX: 0
+                            property real pressY: 0
+                            property bool canDrag: false
+
+                            onPressed: mouse => {
+                                if (mouse.button === Qt.RightButton) {
+                                    hostList.currentIndex = hostRow.index;
+                                    if (hostRow.rowKind === "host") {
+                                        hostMenu.host = hostRow.server;
+                                        hostMenu.popup(hostRow, mouse.x, mouse.y);
+                                    } else if (hostRow.rowKind === "folder") {
+                                        folderMenu.folderName = hostRow.folderName;
+                                        folderMenu.popup(hostRow, mouse.x, mouse.y);
+                                    }
+                                    return;
+                                }
+                                const pt = mapToItem(hostList, mouse.x, mouse.y);
+                                pressX = pt.x;
+                                pressY = pt.y;
+                                canDrag = searchBox.text.trim() === ""
+                                          && (hostRow.rowKind === "host" || hostRow.rowKind === "folder");
                             }
+
+                            onPositionChanged: mouse => {
+                                if (!canDrag || !(mouse.buttons & Qt.LeftButton))
+                                    return;
+                                const pt = mapToItem(hostList, mouse.x, mouse.y);
+                                if (!sshPanel.dragActive) {
+                                    if (Math.hypot(pt.x - pressX, pt.y - pressY) >= 6) {
+                                        const id = hostRow.rowKind === "host" ? hostRow.server.id : hostRow.folderName;
+                                        sshPanel.beginDrag(hostRow.rowKind, id, hostRow.name, pt.y);
+                                    }
+                                } else {
+                                    sshPanel.updateDrag(pt.y);
+                                }
+                            }
+
+                            onReleased: mouse => {
+                                canDrag = false;
+                                if (sshPanel.dragActive) {
+                                    sshPanel.finishDrag();
+                                    return;
+                                }
+                                if (mouse.button !== Qt.LeftButton)
+                                    return;
+                                if (hostRow.isFolderHeader) {
+                                    sshPanel.toggleFolder(hostRow.folderName);
+                                } else {
+                                    hostList.currentIndex = hostRow.index;
+                                }
+                            }
+
+                            onDoubleClicked: mouse => {
+                                if (mouse.button === Qt.LeftButton && hostRow.rowKind === "host" && !sshPanel.dragActive)
+                                    sshPanel.connect(hostRow.server, "tab");
+                            }
+
+                            onCanceled: {
+                                canDrag = false;
+                                if (sshPanel.dragActive)
+                                    sshPanel.cancelDrag();
+                            }
+                        }
+                    }
+
+                    // Crisp 2 px insertion line during drag-and-drop reordering.
+                    Rectangle {
+                        z: 10
+                        visible: sshPanel.dragActive && sshPanel.dropLineY >= 0
+                        x: 6
+                        y: Math.max(0, sshPanel.dropLineY - 1)
+                        width: parent.width - 12
+                        height: 2
+                        radius: 1
+                        color: palette.highlight
+                    }
+
+                    // Floating preview pill tracking the dragged server or folder.
+                    Rectangle {
+                        z: 11
+                        visible: sshPanel.dragActive
+                        x: 10
+                        y: Math.max(4, Math.min(parent.height - height - 4, sshPanel.dragY - height / 2))
+                        width: Math.min(parent.width - 20, dragGhostLabel.implicitWidth + 24)
+                        height: dragGhostLabel.implicitHeight + 10
+                        radius: 4
+                        color: palette.window
+                        border.width: 1
+                        border.color: palette.highlight
+                        opacity: 0.92
+                        Label {
+                            id: dragGhostLabel
+                            anchors.centerIn: parent
+                            text: (sshPanel.dragKind === "folder" ? "Folder: " : "") + sshPanel.dragLabel
+                            font.bold: sshPanel.dragKind === "folder"
+                            elide: Text.ElideRight
                         }
                     }
 
@@ -3169,9 +3845,29 @@ ApplicationWindow {
                         verticalAlignment: Text.AlignVCenter
                         wrapMode: Text.Wrap
                         opacity: 0.7
-                        text: sshPanel.hosts.length === 0
-                              ? "No servers yet. Add one with +, or edit " + sshPanel.configPath + "."
+                        text: (sshPanel.hosts.length === 0 && sshPanel.folders.length === 0)
+                              ? "No servers yet. Add one with +, create a folder, or edit " + sshPanel.configPath + "."
                               : "No servers match."
+                    }
+                }
+
+                // Shown only while dragging a server out of a folder when folders exist.
+                Rectangle {
+                    id: ungroupedDropBar
+                    Layout.fillWidth: true
+                    Layout.preferredHeight: visible ? 28 : 0
+                    visible: sshPanel.dragActive && sshPanel.dragKind === "host" && sshPanel.folders.length > 0
+                    radius: 4
+                    color: sshPanel.dropOnUngroupedBar
+                           ? Qt.rgba(palette.highlight.r, palette.highlight.g, palette.highlight.b, 0.25)
+                           : Qt.rgba(palette.mid.r, palette.mid.g, palette.mid.b, 0.12)
+                    border.width: 1
+                    border.color: sshPanel.dropOnUngroupedBar ? palette.highlight : palette.mid
+                    Label {
+                        anchors.centerIn: parent
+                        text: "Drop here to move to Ungrouped"
+                        opacity: sshPanel.dropOnUngroupedBar ? 1.0 : 0.75
+                        font.pointSize: Math.max(6, Qt.application.font.pointSize - 1)
                     }
                 }
 
@@ -3180,7 +3876,7 @@ ApplicationWindow {
                     wrapMode: Text.Wrap
                     opacity: 0.6
                     font.pointSize: Math.max(6, Qt.application.font.pointSize - 1)
-                    text: "Double-click or Enter opens a tab; right-click for more."
+                    text: "Double-click or Enter opens; drag to reorder or move between folders; right-click for more."
                 }
             }
         }
@@ -3261,6 +3957,82 @@ ApplicationWindow {
         }
     }
 
+    Menu {
+        Component.onCompleted: window.usePlainPopupBackground(this)
+        id: folderMenu
+        property string folderName: ""
+        onAboutToShow: window.fitMenuWidth(this)
+        MenuItem {
+            text: "&Add Server Here…"
+            icon.name: "list-add"
+            onTriggered: hostEditor.edit({ group: folderMenu.folderName }, true)
+        }
+        MenuItem {
+            text: "&Rename Folder…"
+            icon.name: "edit-rename"
+            onTriggered: sshFolderDialog.askRename(folderMenu.folderName)
+        }
+        MenuSeparator {}
+        MenuItem {
+            text: "&Delete Folder"
+            icon.name: "edit-delete"
+            onTriggered: sshPanel.deleteFolder(folderMenu.folderName)
+        }
+    }
+
+    Dialog {
+        id: sshFolderDialog
+        property string renamingFolder: ""
+
+        function askCreate() {
+            renamingFolder = "";
+            folderNameField.text = "";
+            open();
+            folderNameField.forceActiveFocus();
+        }
+
+        function askRename(name) {
+            renamingFolder = name;
+            folderNameField.text = name;
+            open();
+            folderNameField.forceActiveFocus();
+            folderNameField.selectAll();
+        }
+
+        title: renamingFolder === "" ? "New Folder" : "Rename Folder"
+        parent: Overlay.overlay
+        anchors.centerIn: parent
+        width: Math.min(400, window.width - 40)
+        modal: true
+        standardButtons: Dialog.Ok | Dialog.Cancel
+
+        onOpened: standardButton(Dialog.Ok).enabled = Qt.binding(() => folderNameField.text.trim() !== "")
+        onAccepted: {
+            const name = folderNameField.text.trim();
+            if (name === "")
+                return;
+            if (renamingFolder === "")
+                sshPanel.createFolder(name);
+            else
+                sshPanel.renameFolder(renamingFolder, name);
+        }
+        onClosed: if (sshPanel.open) searchBox.forceActiveFocus()
+
+        ColumnLayout {
+            anchors.fill: parent
+            spacing: 6
+            Label {
+                text: "Folder name:"
+            }
+            TextField {
+                id: folderNameField
+                Layout.fillWidth: true
+                placeholderText: "e.g. Production, Home Lab"
+                onAccepted: if (text.trim() !== "") sshFolderDialog.accept()
+            }
+        }
+    }
+
     // Add or edit a server. Servers from Tenebraetermy's ssh/config only get their notes edited here.
     Dialog {
         id: hostEditor
@@ -3283,6 +4055,7 @@ ApplicationWindow {
             const v = h || {};
             hostNameField.text = v.name || "";
             hostField.text = v.host || "";
+            domainField.text = v.domain || "";
             userField.text = v.user || "";
             portBox.value = v.port || 22;
             keyField.text = v.identityFile || "";
@@ -3305,11 +4078,12 @@ ApplicationWindow {
             const entry = Object.assign({}, isNew ? {} : original, {
                 name: hostNameField.text.trim() || hostField.text.trim(),
                 host: hostField.text.trim(),
+                domain: sshPanel.cleanDomain(domainField.text),
                 user: userField.text.trim(),
                 port: portBox.value,
                 identityFile: keyField.text.trim(),
                 jump: jumpField.text.trim(),
-                group: groupField.text.trim(),
+                group: sshPanel.canonicalFolder(groupField.text),
                 description: descriptionField.text.trim(),
                 profile: profileBox.currentIndex > 0 ? hostEditor.sshProfiles[profileBox.currentIndex - 1].id : "",
                 allowWarnings: warnPolicies[warningPolicyBox.currentIndex] || ""
@@ -3349,14 +4123,91 @@ ApplicationWindow {
                 Label { text: "Host:" }
                 TextField {
                     id: hostField; Layout.fillWidth: true; readOnly: hostEditor.fromConfig
-                    placeholderText: "server.example.com or an IP address"
+                    placeholderText: "myserver, server.example.com, or an IP address"
                     onAccepted: if (hostField.text.trim() !== "") hostEditor.accept()
                 }
+                Label { text: "Domain:" }
+                ColumnLayout {
+                    Layout.fillWidth: true
+                    spacing: 2
+
+                    RowLayout {
+                        Layout.fillWidth: true
+                        spacing: 4
+
+                        TextField {
+                            id: domainField; Layout.fillWidth: true; readOnly: hostEditor.fromConfig
+                            placeholderText: "Optional: e.g. example.com"
+                            onAccepted: if (hostField.text.trim() !== "") hostEditor.accept()
+                        }
+                        ToolButton {
+                            id: savedDomainsButton
+                            icon.name: "go-down"
+                            text: "Saved Domains"
+                            display: AbstractButton.IconOnly
+                            enabled: !hostEditor.fromConfig && sshPanel.savedDomains.length > 0
+                            onClicked: savedDomainsMenu.popup(savedDomainsButton, 0, savedDomainsButton.height)
+                            ToolTip.visible: hovered
+                            ToolTip.delay: 600
+                            ToolTip.text: sshPanel.savedDomains.length > 0
+                                          ? "Choose a saved domain"
+                                          : "No saved domains yet"
+                        }
+                        Button {
+                            readonly property string value: sshPanel.cleanDomain(domainField.text)
+                            readonly property bool isSaved: value !== "" && sshPanel.savedDomains.some(d => d.toLowerCase() === value.toLowerCase())
+                            text: isSaved ? "Remove" : "Save"
+                            enabled: !hostEditor.fromConfig && value !== ""
+                            onClicked: isSaved ? sshPanel.removeSavedDomain(value) : sshPanel.addSavedDomain(value)
+                            ToolTip.visible: hovered
+                            ToolTip.delay: 600
+                            ToolTip.text: isSaved ? "Remove from saved domains" : "Save domain for reuse"
+                        }
+                    }
+
+                    Label {
+                        readonly property string resolved: sshPanel.effectiveHost(hostField.text, domainField.text)
+                        visible: !hostEditor.fromConfig && resolved !== "" && resolved !== hostField.text.trim()
+                        Layout.fillWidth: true
+                        text: "Connects to: " + resolved
+                        opacity: 0.7
+                        elide: Text.ElideMiddle
+                        font.pointSize: Math.max(6, Qt.application.font.pointSize - 1)
+                    }
+                }
                 Label { text: "User:" }
-                TextField {
-                    id: userField; Layout.fillWidth: true; readOnly: hostEditor.fromConfig
-                    placeholderText: "Your local user name"
-                    onAccepted: if (hostField.text.trim() !== "") hostEditor.accept()
+                RowLayout {
+                    Layout.fillWidth: true
+                    spacing: 4
+
+                    TextField {
+                        id: userField; Layout.fillWidth: true; readOnly: hostEditor.fromConfig
+                        placeholderText: "Your local user name"
+                        onAccepted: if (hostField.text.trim() !== "") hostEditor.accept()
+                    }
+                    ToolButton {
+                        id: savedUsersButton
+                        icon.name: "go-down"
+                        text: "Saved Usernames"
+                        display: AbstractButton.IconOnly
+                        enabled: !hostEditor.fromConfig && sshPanel.savedUsers.length > 0
+                        onClicked: savedUsersMenu.popup(savedUsersButton, 0, savedUsersButton.height)
+                        ToolTip.visible: hovered
+                        ToolTip.delay: 600
+                        ToolTip.text: sshPanel.savedUsers.length > 0
+                                      ? "Choose a saved username"
+                                      : "No saved usernames yet"
+                    }
+                    Button {
+                        readonly property string value: userField.text.trim()
+                        readonly property bool isSaved: value !== "" && sshPanel.savedUsers.includes(value)
+                        text: isSaved ? "Remove" : "Save"
+                        enabled: !hostEditor.fromConfig && value !== "" && !value.startsWith("-")
+                        onClicked: isSaved ? sshPanel.removeSavedUser(value) : sshPanel.addSavedUser(value)
+                        ToolTip.visible: hovered
+                        ToolTip.delay: 600
+                        ToolTip.text: isSaved ? "Remove from saved usernames" : "Save username for reuse"
+                    }
                 }
                 Label { text: "Port:" }
                 SpinBox { id: portBox; from: 1; to: 65535; editable: true; enabled: !hostEditor.fromConfig
@@ -3382,11 +4233,28 @@ ApplicationWindow {
                     placeholderText: "Optional: user@gateway"
                     onAccepted: if (hostField.text.trim() !== "") hostEditor.accept()
                 }
-                Label { text: "Group:" }
-                TextField {
-                    id: groupField; Layout.fillWidth: true
-                    placeholderText: "Optional: e.g. Production"
-                    onAccepted: if (hostField.text.trim() !== "") hostEditor.accept()
+                Label { text: "Folder:" }
+                RowLayout {
+                    Layout.fillWidth: true
+                    spacing: 4
+                    TextField {
+                        id: groupField; Layout.fillWidth: true
+                        placeholderText: "Optional: e.g. Production"
+                        onAccepted: if (hostField.text.trim() !== "") hostEditor.accept()
+                    }
+                    ToolButton {
+                        id: savedFoldersButton
+                        icon.name: "go-down"
+                        text: "Choose Folder"
+                        display: AbstractButton.IconOnly
+                        enabled: sshPanel.folders.length > 0
+                        onClicked: savedFoldersMenu.popup(savedFoldersButton, 0, savedFoldersButton.height)
+                        ToolTip.visible: hovered
+                        ToolTip.delay: 600
+                        ToolTip.text: sshPanel.folders.length > 0
+                                      ? "Choose an existing folder"
+                                      : "No folders yet"
+                    }
                 }
                 Label { text: "Profile:" }
                 ComboBox {
@@ -3420,7 +4288,7 @@ ApplicationWindow {
                     wrapMode: Text.Wrap
                     opacity: 0.7
                     text: hostEditor.fromConfig
-                          ? "From " + sshPanel.configPath + ": change the connection there. The group, profile and description are kept here."
+                          ? "From " + sshPanel.configPath + ": change the connection there. The folder, profile and description are kept here."
                           : "Passwords and passphrases are never stored: ssh asks for them, or uses your ssh-agent."
                 }
             }
@@ -3431,6 +4299,48 @@ ApplicationWindow {
             title: "Choose a Private Key"
             currentFolder: StandardPaths.writableLocation(StandardPaths.HomeLocation) + "/.ssh"
             onAccepted: keyField.text = window.urlToPath(selectedFile.toString())
+        }
+
+        Menu {
+            Component.onCompleted: window.usePlainPopupBackground(this)
+            id: savedDomainsMenu
+            onAboutToShow: window.fitMenuWidth(this)
+            Repeater {
+                model: hostEditor.visible ? sshPanel.savedDomains : []
+                delegate: MenuItem {
+                    required property string modelData
+                    text: window.escapeAmpersand(modelData)
+                    onTriggered: domainField.text = modelData
+                }
+            }
+        }
+
+        Menu {
+            Component.onCompleted: window.usePlainPopupBackground(this)
+            id: savedUsersMenu
+            onAboutToShow: window.fitMenuWidth(this)
+            Repeater {
+                model: hostEditor.visible ? sshPanel.savedUsers : []
+                delegate: MenuItem {
+                    required property string modelData
+                    text: window.escapeAmpersand(modelData)
+                    onTriggered: userField.text = modelData
+                }
+            }
+        }
+
+        Menu {
+            Component.onCompleted: window.usePlainPopupBackground(this)
+            id: savedFoldersMenu
+            onAboutToShow: window.fitMenuWidth(this)
+            Repeater {
+                model: hostEditor.visible ? sshPanel.folders : []
+                delegate: MenuItem {
+                    required property string modelData
+                    text: window.escapeAmpersand(modelData)
+                    onTriggered: groupField.text = modelData
+                }
+            }
         }
     }
 

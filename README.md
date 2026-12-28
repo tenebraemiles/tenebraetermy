@@ -187,13 +187,16 @@ wider.
 
 It lists the servers from Tenebraetermy's own `ssh/config` (each `Host` alias, opened with
 `ssh -F <config> <alias>`, so all its options apply without reading or modifying `~/.ssh/config`)
-and the ones you add with **+**: name, host, user, port, key file, jump host, group, SSH warnings
-handling, description and the SSH-capable profile to open it with (e.g. a red theme for production,
-or a WSL profile on Windows to connect through WSL with automatic `wslpath` key conversion).
-Servers are grouped, searchable (type, then Enter connects to the first match), and the description
-shows as a tooltip. Double-click or Enter opens a server in a new tab; right-click to open it in a
-split or a new window, edit, duplicate, copy its `ssh` command or remove it. Restored sessions
-reconnect.
+and the ones you add with **+**: name, host, optional server domain (combined automatically when
+connecting, e.g. `myserver` + `example.com` → `myserver.example.com`, with saved domains you can
+reuse across servers), user (with saved usernames you can reuse), port, key file, jump host, folder,
+SSH warnings handling, description and the SSH-capable profile to open it with (e.g. a red theme for
+production, or a WSL profile on Windows to connect through WSL with automatic `wslpath` key
+conversion). Servers can be organized into collapsible **folders** (create, rename or delete folders
+right in the panel), reordered or moved between folders by **dragging with the mouse**, and filtered
+with the search box (type, then Enter connects to the first match); descriptions show as a tooltip.
+Double-click or Enter opens a server in a new tab; right-click to open it in a split or a new
+window, edit, duplicate, copy its `ssh` command or remove it. Restored sessions reconnect.
 
 If an SSH connection fails, the pane stays open behind an error dialog with suggested causes and
 fixes. For non-fatal OpenSSH warnings (such as non-post-quantum key exchange or weak crypto),
@@ -201,13 +204,14 @@ Tenebraetermy prompts whether to **Continue Anyway** or **Cancel**, with a **Rem
 this server** option that can be changed anytime via **SSH warnings** in **Edit Server**.
 
 Tenebraetermy creates and uses `~/.config/tenebraetermy/ssh/config` (`%APPDATA%\tenebraetermy\ssh\config`
-on Windows) for aliases, keeping only their group, profile, warning preference and description in
-`ssh-hosts.json` alongside servers added in the panel. Only the path to a key is stored: never
-passwords, passphrases or keys (ssh asks for them, or uses your ssh-agent).
+on Windows) for aliases, keeping only their folder, order, profile, warning preference and
+description in `ssh-hosts.json` alongside servers added in the panel, saved folders, saved usernames
+and saved domains. Only the path to a key is stored: never passwords, passphrases or keys (ssh asks
+for them, or uses your ssh-agent).
 
 | The panel | Adding or editing a server |
 | --- | --- |
-| [![The SSH Sessions panel on the left: servers grouped as Home and Stellar, three of them from ssh/config](docs/screenshots/ssh-sessions.png)](docs/screenshots/ssh-sessions.png) | [![Edit Server: name, host, user, port, key file, jump host, group, profile, SSH warnings and description](docs/screenshots/ssh-server-editor.png)](docs/screenshots/ssh-server-editor.png) |
+| [![The SSH Sessions panel on the left: servers organized in collapsible Home and Stellar folders](docs/screenshots/ssh-sessions.png)](docs/screenshots/ssh-sessions.png) | [![Edit Server: name, host, reusable server domain with resolved address preview, reusable user, port, key file, jump host, folder, profile, SSH warnings and description](docs/screenshots/ssh-server-editor.png)](docs/screenshots/ssh-server-editor.png) |
 
 ![The SSH Sessions panel on the right side, with the right-click menu of a server: open in a new
 tab, a split or a new window, edit, duplicate, copy the ssh command or

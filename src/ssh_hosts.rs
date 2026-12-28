@@ -255,8 +255,141 @@ pub(crate) fn ensure_config(path: &Path) -> io::Result<()> {
     }
 }
 
-/// Everything the panel shows, as JSON `{ hosts: [...] }`: Tenebraetermy's `ssh/config` aliases
-/// first (`"fromSshConfig": true`, with their notes), then the servers added here.
+/// Normalize a server domain (trim spaces and leading/trailing dots). Returns an empty string if
+/// invalid (e.g. contains whitespace/control characters or starts with `-`).
+fn clean_domain(domain: &str) -> String {
+    let trimmed = domain.trim().trim_matches('.');
+    if trimmed.is_empty()
+        || trimmed.starts_with('-')
+        || trimmed
+            .chars()
+            .any(|c| c.is_whitespace() || c.is_control())
+    {
+        return String::new();
+    }
+    trimmed.to_owned()
+}
+
+/// Resolve the connection address for a host entry: appends `.domain` when a domain is set and
+/// `host` is a bare/relative hostname (leaving IP addresses, trailing-dot FQDNs, and hosts that
+/// already end with `.domain` unchanged).
+pub(crate) fn effective_host(host: &str, domain: &str) -> String {
+    let host = host.trim();
+    let domain = clean_domain(domain);
+    if host.is_empty() || domain.is_empty() {
+        return host.to_owned();
+    }
+    if host.ends_with('.')
+        || host.starts_with('[')
+        || host.contains(':')
+        || host.parse::<std::net::IpAddr>().is_ok()
+    {
+        return host.to_owned();
+    }
+    if host.eq_ignore_ascii_case(&domain) {
+        return host.to_owned();
+    }
+    if host.len() > domain.len() + 1 {
+        let split = host.len() - domain.len() - 1;
+        if host.is_char_boundary(split)
+            && host.as_bytes()[split] == b'.'
+            && host[split + 1..].eq_ignore_ascii_case(&domain)
+        {
+            return host.to_owned();
+        }
+    }
+    format!("{host}.{domain}")
+}
+
+/// Deduplicate and sanitize a saved usernames or domains list (bounded to 64 entries).
+fn sanitize_saved_list(values: Option<&Vec<Value>>, is_domain: bool) -> Vec<String> {
+    const MAX_SAVED: usize = 64;
+    let Some(values) = values else {
+        return Vec::new();
+    };
+    let mut out: Vec<String> = Vec::new();
+    for item in values {
+        let Some(raw) = item.as_str() else {
+            continue;
+        };
+        let cleaned = if is_domain {
+            clean_domain(raw)
+        } else {
+            let trimmed = raw.trim();
+            if trimmed.is_empty()
+                || trimmed.starts_with('-')
+                || trimmed.chars().any(|c| c.is_control())
+            {
+                continue;
+            }
+            trimmed.to_owned()
+        };
+        if cleaned.is_empty() {
+            continue;
+        }
+        let dup = if is_domain {
+            out.iter().any(|x| x.eq_ignore_ascii_case(&cleaned))
+        } else {
+            out.iter().any(|x| x == &cleaned)
+        };
+        if !dup {
+            out.push(cleaned);
+            if out.len() >= MAX_SAVED {
+                break;
+            }
+        }
+    }
+    out
+}
+
+/// Deduplicate and sanitize a folder list (case-insensitive deduplication, bounded to 128).
+fn sanitize_folders(values: Option<&Vec<Value>>) -> Vec<String> {
+    const MAX_FOLDERS: usize = 128;
+    let Some(values) = values else {
+        return Vec::new();
+    };
+    let mut out: Vec<String> = Vec::new();
+    for item in values {
+        let Some(raw) = item.as_str() else {
+            continue;
+        };
+        let trimmed = raw.trim();
+        if trimmed.is_empty() || trimmed.chars().any(|c| c.is_control()) {
+            continue;
+        }
+        if !out.iter().any(|x| x.eq_ignore_ascii_case(trimmed)) {
+            out.push(trimmed.to_owned());
+            if out.len() >= MAX_FOLDERS {
+                break;
+            }
+        }
+    }
+    out
+}
+
+/// Append any non-empty folder (`group`) referenced by a host that isn't already in `folders`.
+fn merge_host_folders(folders: &mut Vec<String>, hosts: &[Value]) {
+    const MAX_FOLDERS: usize = 128;
+    for h in hosts {
+        if folders.len() >= MAX_FOLDERS {
+            break;
+        }
+        if let Some(group) = h
+            .get("group")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|g| !g.is_empty() && !g.chars().any(|c| c.is_control()))
+            && !folders.iter().any(|f| f.eq_ignore_ascii_case(group))
+        {
+            folders.push(group.to_owned());
+        }
+    }
+}
+
+/// Everything the panel shows, as JSON
+/// `{ hosts: [...], folders: [...], savedUsers: [...], savedDomains: [...] }`:
+/// Tenebraetermy's `ssh/config` aliases first (`"fromSshConfig": true`, with their notes), then
+/// the servers added here.
 pub(crate) fn load(store: &Path, ssh_config: &Path) -> Value {
     if let Err(e) = ensure_config(ssh_config) {
         log::warn!("couldn't create SSH config file {}: {e}", ssh_config.display());
@@ -305,30 +438,52 @@ pub(crate) fn load(store: &Path, ssh_config: &Path) -> Value {
                     v
                 }
             };
-            json!({
-                "id": format!("ssh-config:{}", h.alias),
-                "name": h.alias,
-                "host": if h.host_name.is_empty() { h.alias.clone() } else { h.host_name },
-                "user": h.user,
-                "port": h.port.parse::<u16>().unwrap_or(0),
-                "identityFile": h.identity_file,
-                "jump": h.jump,
-                "description": text("description"),
-                "group": text("group"),
-                "profile": text("profile"),
-                "allowWarnings": allow_warnings,
-                "fromSshConfig": true,
-            })
+            let mut obj = Map::new();
+            obj.insert("id".to_owned(), json!(format!("ssh-config:{}", h.alias)));
+            obj.insert("name".to_owned(), json!(h.alias));
+            obj.insert(
+                "host".to_owned(),
+                json!(if h.host_name.is_empty() {
+                    h.alias.clone()
+                } else {
+                    h.host_name
+                }),
+            );
+            obj.insert("domain".to_owned(), json!(""));
+            obj.insert("user".to_owned(), json!(h.user));
+            obj.insert("port".to_owned(), json!(h.port.parse::<u16>().unwrap_or(0)));
+            obj.insert("identityFile".to_owned(), json!(h.identity_file));
+            obj.insert("jump".to_owned(), json!(h.jump));
+            obj.insert("description".to_owned(), json!(text("description")));
+            obj.insert("group".to_owned(), json!(text("group")));
+            obj.insert("profile".to_owned(), json!(text("profile")));
+            obj.insert("allowWarnings".to_owned(), json!(allow_warnings));
+            if let Some(order) = note.and_then(|n| n.get("order")).and_then(Value::as_u64) {
+                obj.insert("order".to_owned(), json!(order));
+            }
+            obj.insert("fromSshConfig".to_owned(), json!(true));
+            Value::Object(obj)
         })
         .collect();
     if let Some(own) = saved.get("hosts").and_then(Value::as_array) {
         hosts.extend(own.iter().filter(|h| h.is_object()).cloned());
     }
-    json!({ "hosts": hosts })
+    let mut folders = sanitize_folders(saved.get("folders").and_then(Value::as_array));
+    merge_host_folders(&mut folders, &hosts);
+    let saved_users = sanitize_saved_list(saved.get("savedUsers").and_then(Value::as_array), false);
+    let saved_domains =
+        sanitize_saved_list(saved.get("savedDomains").and_then(Value::as_array), true);
+    json!({
+        "hosts": hosts,
+        "folders": folders,
+        "savedUsers": saved_users,
+        "savedDomains": saved_domains,
+    })
 }
 
 /// Save the panel's list (the JSON given by `load`, edited): servers added here go to the file
-/// whole; for `~/.ssh/config` aliases only the notes are kept.
+/// whole; for `ssh/config` aliases only the notes are kept. Folders, saved usernames, and saved
+/// domains are preserved if omitted by partial callers.
 pub(crate) fn save(store: &Path, list: &Value) -> io::Result<()> {
     let invalid = |m: &str| io::Error::new(io::ErrorKind::InvalidData, m.to_owned());
     let hosts = list
@@ -355,6 +510,9 @@ pub(crate) fn save(store: &Path, list: &Value) -> io::Result<()> {
                     note.insert(key.to_owned(), json!(v));
                 }
             }
+            if let Some(order) = object.get("order").and_then(Value::as_u64) {
+                note.insert("order".to_owned(), json!(order));
+            }
             if !note.is_empty() {
                 notes.insert(alias.to_owned(), Value::Object(note));
             }
@@ -365,6 +523,7 @@ pub(crate) fn save(store: &Path, list: &Value) -> io::Result<()> {
                 "id",
                 "name",
                 "host",
+                "domain",
                 "user",
                 "port",
                 "identityFile",
@@ -373,18 +532,82 @@ pub(crate) fn save(store: &Path, list: &Value) -> io::Result<()> {
                 "group",
                 "profile",
                 "allowWarnings",
+                "order",
             ] {
                 if let Some(v) = object.get(key) {
+                    if key == "domain"
+                        && v.as_str().is_some_and(|s| clean_domain(s).is_empty())
+                    {
+                        continue;
+                    }
+                    if key == "order" && v.as_u64().is_none() {
+                        continue;
+                    }
                     entry.insert(key.to_owned(), v.clone());
                 }
             }
             own.push(Value::Object(entry));
         }
     }
+    let existing: Option<Value> = if list.get("folders").is_none()
+        || list.get("savedUsers").is_none()
+        || list.get("savedDomains").is_none()
+    {
+        fs::read_to_string(store)
+            .ok()
+            .and_then(|text| serde_json::from_str(crate::themes::strip_bom(&text)).ok())
+    } else {
+        None
+    };
+    let mut folders = if let Some(arr) = list.get("folders").and_then(Value::as_array) {
+        sanitize_folders(Some(arr))
+    } else {
+        sanitize_folders(
+            existing
+                .as_ref()
+                .and_then(|v| v.get("folders"))
+                .and_then(Value::as_array),
+        )
+    };
+    merge_host_folders(&mut folders, hosts);
+    let saved_users = if let Some(arr) = list.get("savedUsers").and_then(Value::as_array) {
+        sanitize_saved_list(Some(arr), false)
+    } else {
+        sanitize_saved_list(
+            existing
+                .as_ref()
+                .and_then(|v| v.get("savedUsers"))
+                .and_then(Value::as_array),
+            false,
+        )
+    };
+    let saved_domains = if let Some(arr) = list.get("savedDomains").and_then(Value::as_array) {
+        sanitize_saved_list(Some(arr), true)
+    } else {
+        sanitize_saved_list(
+            existing
+                .as_ref()
+                .and_then(|v| v.get("savedDomains"))
+                .and_then(Value::as_array),
+            true,
+        )
+    };
     if let Some(dir) = store.parent() {
         fs::create_dir_all(dir)?;
     }
-    let text = serde_json::to_string_pretty(&json!({ "hosts": own, "notes": notes }))? + "\n";
+    let mut root = Map::new();
+    root.insert("hosts".to_owned(), Value::Array(own));
+    root.insert("notes".to_owned(), Value::Object(notes));
+    if !folders.is_empty() {
+        root.insert("folders".to_owned(), json!(folders));
+    }
+    if !saved_users.is_empty() {
+        root.insert("savedUsers".to_owned(), json!(saved_users));
+    }
+    if !saved_domains.is_empty() {
+        root.insert("savedDomains".to_owned(), json!(saved_domains));
+    }
+    let text = serde_json::to_string_pretty(&Value::Object(root))? + "\n";
     crate::themes::write_atomic(store, text.as_bytes())
 }
 
@@ -612,7 +835,7 @@ fn wsl_ssh_inner_command(host: &Value, ssh_config: Option<&Path>) -> Option<Stri
         words.extend(["--".to_owned(), posix_quote(alias)]);
         return Some(words.join(" "));
     }
-    let address = text("host");
+    let address = effective_host(text("host"), text("domain"));
     if address.is_empty() || address.starts_with('-') {
         return None;
     }
@@ -639,7 +862,7 @@ fn wsl_ssh_inner_command(host: &Value, ssh_config: Option<&Path>) -> Option<Stri
     if !text("user").is_empty() {
         words.extend(["-l".to_owned(), posix_quote(text("user"))]);
     }
-    words.extend(["--".to_owned(), posix_quote(address)]);
+    words.extend(["--".to_owned(), posix_quote(&address)]);
     Some(words.join(" "))
 }
 
@@ -1142,7 +1365,7 @@ pub(crate) fn command(host: &Value, ssh_config: Option<&Path>) -> Option<String>
         words.extend(["--".to_owned(), shell_quote(alias)]);
         return Some(words.join(" "));
     }
-    let address = text("host");
+    let address = effective_host(text("host"), text("domain"));
     if address.is_empty() || address.starts_with('-') {
         return None;
     }
@@ -1162,7 +1385,7 @@ pub(crate) fn command(host: &Value, ssh_config: Option<&Path>) -> Option<String>
     if !text("user").is_empty() {
         words.extend(["-l".to_owned(), shell_quote(text("user"))]);
     }
-    words.extend(["--".to_owned(), shell_quote(address)]);
+    words.extend(["--".to_owned(), shell_quote(&address)]);
     Some(words.join(" "))
 }
 
@@ -1237,6 +1460,30 @@ mod tests {
             "ssh -- x"
         );
         assert_eq!(
+            command(
+                &json!({ "host": "myserver", "domain": "example.com", "user": "deploy" }),
+                None
+            )
+            .unwrap(),
+            "ssh -l deploy -- myserver.example.com"
+        );
+        assert_eq!(
+            command(
+                &json!({ "host": "myserver.example.com", "domain": "example.com" }),
+                None
+            )
+            .unwrap(),
+            "ssh -- myserver.example.com"
+        );
+        assert_eq!(
+            command(
+                &json!({ "host": "192.168.1.5", "domain": "example.com" }),
+                None
+            )
+            .unwrap(),
+            "ssh -- 192.168.1.5"
+        );
+        assert_eq!(
             command(&json!({ "host": "x", "port": 99999 }), None).unwrap(),
             "ssh -- x"
         );
@@ -1298,6 +1545,41 @@ mod tests {
             saved["hosts"],
             json!([{ "id": "box", "name": "Box", "host": "box.lan", "group": "Home" }])
         );
+
+        // Domain, folders, order, savedUsers, and savedDomains round-trip and are preserved across partial saves.
+        let with_reusables = json!({
+            "hosts": [
+                { "id": "srv", "name": "My Server", "host": "myserver", "domain": "example.com", "user": "deploy", "group": "Production", "order": 1 }
+            ],
+            "folders": ["Empty Folder", "Production", "production"],
+            "savedUsers": ["deploy", "admin", "deploy", ""],
+            "savedDomains": ["example.com", ".corp.internal.", "EXAMPLE.COM"]
+        });
+        save(&store, &with_reusables).unwrap();
+        let cfg = dir.join("ssh").join("config");
+        let loaded = load(&store, &cfg);
+        assert_eq!(loaded["hosts"][0]["domain"], "example.com");
+        assert_eq!(loaded["hosts"][0]["order"], 1);
+        assert_eq!(loaded["folders"], json!(["Empty Folder", "Production"]));
+        assert_eq!(loaded["savedUsers"], json!(["deploy", "admin"]));
+        assert_eq!(loaded["savedDomains"], json!(["example.com", "corp.internal"]));
+
+        // Partial save (without folders/savedUsers/savedDomains) preserves them on disk.
+        save(&store, &json!({ "hosts": loaded["hosts"] })).unwrap();
+        let reloaded = load(&store, &cfg);
+        assert_eq!(reloaded["folders"], json!(["Empty Folder", "Production"]));
+        assert_eq!(reloaded["savedUsers"], json!(["deploy", "admin"]));
+        assert_eq!(reloaded["savedDomains"], json!(["example.com", "corp.internal"]));
+
+        // Effective host resolution edge cases.
+        assert_eq!(effective_host("myserver", "example.com"), "myserver.example.com");
+        assert_eq!(effective_host("myserver", ".example.com."), "myserver.example.com");
+        assert_eq!(effective_host("db.prod", "example.com"), "db.prod.example.com");
+        assert_eq!(effective_host("myserver.example.com", "example.com"), "myserver.example.com");
+        assert_eq!(effective_host("192.168.1.10", "example.com"), "192.168.1.10");
+        assert_eq!(effective_host("::1", "example.com"), "::1");
+        assert_eq!(effective_host("myserver.", "example.com"), "myserver.");
+
         fs::remove_dir_all(dir).unwrap();
     }
 
