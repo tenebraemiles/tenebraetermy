@@ -102,7 +102,7 @@ pub(crate) fn with_integration(command: &str, directory: Option<&Path>) -> Optio
 }
 
 /// Split a Windows command line supporting double-quoted tokens (e.g. distro names with spaces).
-fn split_windows_words(command: &str) -> Option<Vec<String>> {
+pub(crate) fn split_windows_words(command: &str) -> Option<Vec<String>> {
     let mut words = Vec::new();
     let mut current = String::new();
     let mut in_quotes = false;
@@ -227,6 +227,13 @@ fn scripts_dir() -> Option<PathBuf> {
             .join("tenebraetermy")
             .join("wsl"),
     )
+}
+
+/// Path to the shared bash startup script (`bashrc` next to `tenebraetermy.bash`), written once
+/// per process. Used by Git Bash on Windows as well as WSL.
+pub(crate) fn bashrc_path() -> Option<PathBuf> {
+    let start = ensure_scripts()?;
+    Some(start.with_file_name("bashrc"))
 }
 
 /// Write the scripts once per process so opening additional WSL tabs doesn't re-read disk files.

@@ -43,8 +43,13 @@ const SHRINK_THRESHOLD: usize = 64 * 1024;
 /// Something the shell reported.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum ShellEvent {
-    /// The current folder (OSC 7), if it's on this machine.
+    /// The current folder (OSC 7 or OSC 9;9), on this machine.
     Directory(PathBuf),
+    /// A remote machine's current folder (OSC 7 from another host, e.g. over SSH), used for tab
+    /// titles only (never for opening local tabs).
+    RemoteDirectory(String),
+    /// Notification emitted to the session when the local or remote folder changed.
+    DirectoryChanged,
     /// A command started (OSC 133 C).
     CommandStarted,
     /// A command finished (OSC 133 D), with its exit status if the shell gave one.
@@ -55,6 +60,8 @@ pub(crate) enum ShellEvent {
 #[derive(Default)]
 pub(crate) struct ShellState {
     pub directory: Mutex<Option<PathBuf>>,
+    /// Latest folder reported by a remote host via OSC 7 (cleared on the next local directory).
+    pub remote_directory: Mutex<Option<String>>,
     /// Events not handled yet (the session takes them on its next update).
     pub events: Mutex<Vec<ShellEvent>>,
     /// The cell size in device pixels (width << 32 | height), for sizing images in cells.
@@ -433,7 +440,7 @@ impl Scanner {
                     if byte.is_ascii_digit() && number.len() < 8 {
                         number.push(byte);
                         self.state = State::Head { number, esc_sent };
-                    } else if byte == b';' && (number == b"7" || number == b"133") {
+                    } else if byte == b';' && (number == b"7" || number == b"9" || number == b"133") {
                         self.state = State::Body {
                             number,
                             text: Vec::new(),
@@ -543,10 +550,18 @@ impl Scanner {
         };
 
         if number == b"7" {
-            if let Some(path) = self.local_path(text) {
-                events.push(ShellEvent::Directory(path));
+            if let Some(event) = self.osc7_event(text) {
+                events.push(event);
             }
             original(out); // the parser ignores it
+            return;
+        }
+
+        if number == b"9" {
+            if let Some(path) = parse_osc9_cwd(text) {
+                events.push(ShellEvent::Directory(path));
+            }
+            original(out);
             return;
         }
 
@@ -591,8 +606,9 @@ impl Scanner {
         }
     }
 
-    /// The path of an OSC 7 `file://host/path` address, if it's on this machine.
-    fn local_path(&self, text: &[u8]) -> Option<PathBuf> {
+    /// The path of an OSC 7 `file://host/path` address: `Directory` if it's on this machine,
+    /// `RemoteDirectory` if another host reported it (e.g. over SSH).
+    fn osc7_event(&self, text: &[u8]) -> Option<ShellEvent> {
         let text = std::str::from_utf8(text).ok()?;
         let rest = text.strip_prefix("file://")?;
         let slash = rest.find('/')?;
@@ -601,13 +617,42 @@ impl Scanner {
             || host.eq_ignore_ascii_case("localhost")
             || host.eq_ignore_ascii_case(&self.hostname);
         let path = percent_decode(path);
-        // Windows: `file://host/C:/Users/me` is the folder `C:\Users\me`.
-        #[cfg(windows)]
-        let path = match path.as_bytes() {
-            [b'/', drive, b':', ..] if drive.is_ascii_alphabetic() => path[1..].replace('/', "\\"),
-            _ => path,
-        };
-        local.then(|| PathBuf::from(path))
+        if local {
+            // Windows: `file://host/C:/Users/me` is the folder `C:\Users\me`.
+            #[cfg(windows)]
+            let path = normalize_windows_drive_path(path);
+            Some(ShellEvent::Directory(PathBuf::from(path)))
+        } else {
+            // Remote Windows SSH hosts may still emit `/C:/Users/...`.
+            let path = match path.as_bytes() {
+                [b'/', drive, b':', ..] if drive.is_ascii_alphabetic() => {
+                    path[1..].replace('/', "\\")
+                }
+                _ => path,
+            };
+            Some(ShellEvent::RemoteDirectory(path))
+        }
+    }
+}
+
+/// Windows Terminal / ConEmu `OSC 9 ; 9 ; <path>` CWD sequence (used by `cmd.exe` and Windows
+/// prompt tools).
+fn parse_osc9_cwd(text: &[u8]) -> Option<PathBuf> {
+    let rest = text.strip_prefix(b"9;")?;
+    let path = std::str::from_utf8(rest).ok()?.trim_matches(['\r', '\n']);
+    if path.is_empty() {
+        return None;
+    }
+    #[cfg(windows)]
+    let path = normalize_windows_drive_path(path.to_owned());
+    Some(PathBuf::from(path))
+}
+
+#[cfg(windows)]
+fn normalize_windows_drive_path(path: String) -> String {
+    match path.as_bytes() {
+        [b'/', drive, b':', ..] if drive.is_ascii_alphabetic() => path[1..].replace('/', "\\"),
+        _ => path,
     }
 }
 
@@ -788,21 +833,57 @@ impl ScanReader {
         if events.is_empty() {
             return;
         }
+        enum DirUpdate {
+            Local(PathBuf),
+            Remote(String),
+        }
         let mut latest_dir = None;
         let mut pending = Vec::new();
         for event in events {
             log::debug!("shell integration: {event:?}");
             match event {
-                ShellEvent::Directory(path) => latest_dir = Some(path),
+                ShellEvent::Directory(path) => latest_dir = Some(DirUpdate::Local(path)),
+                ShellEvent::RemoteDirectory(path) => latest_dir = Some(DirUpdate::Remote(path)),
                 other => pending.push(other),
             }
         }
-        if let Some(path) = latest_dir {
-            *self
-                .state
-                .directory
-                .lock()
-                .unwrap_or_else(|e| e.into_inner()) = Some(path);
+        let mut dir_changed = false;
+        match latest_dir {
+            Some(DirUpdate::Local(path)) => {
+                let mut local = self
+                    .state
+                    .directory
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                if local.as_ref() != Some(&path) {
+                    *local = Some(path);
+                    dir_changed = true;
+                }
+                drop(local);
+                let mut remote = self
+                    .state
+                    .remote_directory
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                if remote.take().is_some() {
+                    dir_changed = true;
+                }
+            }
+            Some(DirUpdate::Remote(path)) => {
+                let mut remote = self
+                    .state
+                    .remote_directory
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                if remote.as_ref() != Some(&path) {
+                    *remote = Some(path);
+                    dir_changed = true;
+                }
+            }
+            None => {}
+        }
+        if dir_changed {
+            pending.push(ShellEvent::DirectoryChanged);
         }
         if !pending.is_empty() {
             self.state
@@ -1168,12 +1249,24 @@ mod tests {
             scan(&[b"\x1b]7;file://LocalHost/tmp/%+a\x07"]).1,
             [ShellEvent::Directory(PathBuf::from("/tmp/%+a"))]
         );
-        // Another machine's folder (e.g. over ssh) isn't used.
-        assert!(scan(&[b"\x1b]7;file://server/srv\x07"]).1.is_empty());
+        // Another machine's folder (e.g. over ssh) is reported as RemoteDirectory for tab titles,
+        // without overwriting the local directory used for new tabs.
+        assert_eq!(
+            scan(&[b"\x1b]7;file://server/srv/app\x07"]).1,
+            [ShellEvent::RemoteDirectory("/srv/app".to_owned())]
+        );
         assert_eq!(
             scan(&[b"\x1b]7;file:///tmp\x1b\\"]).1,
             [ShellEvent::Directory(PathBuf::from("/tmp"))]
         );
+        // OSC 9;9 (Windows Terminal / cmd.exe CWD) updates local directory; other OSC 9 ignored.
+        assert_eq!(
+            scan(&[b"\x1b]9;9;C:\\Users\\me\\My Files\x1b\\"]).1,
+            [ShellEvent::Directory(PathBuf::from(
+                r"C:\Users\me\My Files"
+            ))]
+        );
+        assert!(scan(&[b"\x1b]9;4;1;50\x07"]).1.is_empty());
     }
 
     #[cfg(windows)]
@@ -1344,6 +1437,50 @@ mod tests {
             );
         }
         std::fs::remove_file(&path).ok();
+    }
+
+    #[test]
+    fn remote_directory_isolated_from_local() {
+        let state: Arc<ShellState> = Arc::default();
+        let reader = ScanReader::new(Scanner::new(), state.clone());
+
+        reader.report(vec![ShellEvent::Directory(PathBuf::from("/local/home"))]);
+        assert_eq!(
+            *state.directory.lock().unwrap(),
+            Some(PathBuf::from("/local/home"))
+        );
+        assert_eq!(*state.remote_directory.lock().unwrap(), None);
+        assert_eq!(
+            std::mem::take(&mut *state.events.lock().unwrap()),
+            vec![ShellEvent::DirectoryChanged]
+        );
+
+        // Remote OSC 7 (e.g. inside SSH) updates only remote_directory, never local directory.
+        reader.report(vec![ShellEvent::RemoteDirectory("/var/log/nginx".to_owned())]);
+        assert_eq!(
+            *state.directory.lock().unwrap(),
+            Some(PathBuf::from("/local/home"))
+        );
+        assert_eq!(
+            *state.remote_directory.lock().unwrap(),
+            Some("/var/log/nginx".to_owned())
+        );
+        assert_eq!(
+            std::mem::take(&mut *state.events.lock().unwrap()),
+            vec![ShellEvent::DirectoryChanged]
+        );
+
+        // Returning to local shell clears remote_directory and notifies.
+        reader.report(vec![ShellEvent::Directory(PathBuf::from("/local/home"))]);
+        assert_eq!(*state.remote_directory.lock().unwrap(), None);
+        assert_eq!(
+            std::mem::take(&mut *state.events.lock().unwrap()),
+            vec![ShellEvent::DirectoryChanged]
+        );
+
+        // Repeating the same local directory does not emit redundant DirectoryChanged events.
+        reader.report(vec![ShellEvent::Directory(PathBuf::from("/local/home"))]);
+        assert!(state.events.lock().unwrap().is_empty());
     }
 
     /// Typical terminal output: colored lines, like `ls --color` or a build log.
