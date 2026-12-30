@@ -169,20 +169,14 @@ impl Terminal {
             startup.command.as_deref(),
             startup.working_directory.as_deref(),
         );
-        let working_directory = startup
-            .working_directory
-            .clone()
-            .filter(|dir| dir.is_dir())
-            .or_else(|| std::env::current_dir().ok());
+        let working_directory = resolve_working_directory(startup.working_directory.as_deref());
+        let env = startup_env(startup.command.as_deref());
         let pty_options = tty::Options {
             // `None` launches the user's login shell ($SHELL, falling back to passwd).
             shell,
             working_directory,
             drain_on_exit: true,
-            // Lets programs and shell-integration scripts know which terminal they run in.
-            env: [("TERM_PROGRAM".to_owned(), "tenebraetermy".to_owned())]
-                .into_iter()
-                .collect(),
+            env,
             // The command line goes to CreateProcess as it is (see `startup_shell`).
             #[cfg(windows)]
             escape_args: false,
@@ -371,6 +365,18 @@ impl Terminal {
         reported
     }
 
+    /// Latest remote folder reported via OSC 7 (e.g. inside an SSH session), if any.
+    pub(crate) fn remote_directory(&self) -> Option<String> {
+        if self.shell_pid == 0 {
+            return None;
+        }
+        self.shell
+            .remote_directory
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
     pub(crate) fn shutdown(&self) {
         if let Some(notifier) = &self.notifier {
             // Fails only if the event loop has already ended (the shell exited): nothing to stop.
@@ -428,6 +434,29 @@ fn process_name(_pid: u32) -> Option<String> {
     None
 }
 
+/// Host working directory for the PTY process. On Windows, POSIX paths (e.g. `/`, `/home/me`,
+/// `/tmp` from WSL) are drive-relative in Win32 (`Path::new("/").is_dir()` is `true` and resolves
+/// to the current drive's root), so ignore them here (`startup_shell` already passed them to
+/// `wsl.exe --cd`).
+fn resolve_working_directory(requested: Option<&std::path::Path>) -> Option<PathBuf> {
+    requested
+        .filter(|dir| {
+            #[cfg(windows)]
+            if is_posix_path(dir) {
+                return false;
+            }
+            dir.is_dir()
+        })
+        .map(std::path::Path::to_path_buf)
+        .or_else(|| std::env::current_dir().ok())
+}
+
+#[cfg(windows)]
+fn is_posix_path(path: &std::path::Path) -> bool {
+    path.to_str()
+        .is_some_and(|s| s.starts_with('/') && !s.starts_with("//"))
+}
+
 /// What the PTY runs: the profile's command, or `None` for the login shell ($SHELL).
 #[cfg(unix)]
 fn startup_shell(
@@ -450,6 +479,27 @@ fn startup_shell(
     })
 }
 
+/// Environment variables passed to the PTY.
+fn startup_env(command: Option<&str>) -> std::collections::HashMap<String, String> {
+    let mut env = std::collections::HashMap::new();
+    // Lets programs and shell-integration scripts know which terminal they run in.
+    env.insert("TERM_PROGRAM".to_owned(), "tenebraetermy".to_owned());
+    #[cfg(windows)]
+    if let Some(cmd) = command
+        && is_plain_cmd(cmd)
+    {
+        // Ask cmd.exe to emit OSC 9;9;<cwd> before every prompt so the tab title and new tabs
+        // follow the current folder without changing the visible prompt text.
+        let base = std::env::var("PROMPT").unwrap_or_else(|_| "$P$G".to_owned());
+        if !base.contains("]9;9;") && !base.contains("]7;") {
+            env.insert("PROMPT".to_owned(), format!("$E]9;9;$P$E\\{base}"));
+        }
+    }
+    #[cfg(not(windows))]
+    let _ = command;
+    env
+}
+
 /// What the PTY runs: the profile's command line as it is (CreateProcess looks the program up in
 /// PATH, e.g. `cmd`, `wsl`, `ssh host`), or PowerShell.
 #[cfg(windows)]
@@ -457,10 +507,68 @@ fn startup_shell(command: Option<&str>, directory: Option<&std::path::Path>) -> 
     let command = command.map_or_else(default_shell, str::to_owned);
     // WSL: its shell gets the integration too (src/wsl.rs).
     let command = crate::wsl::with_integration(&command, directory).unwrap_or(command);
+    // Git Bash: inject the shared bash integration script when launched interactively.
+    let command = with_git_bash_integration(command);
     Some(tty::Shell::new(
         with_powershell_integration(command),
         Vec::new(),
     ))
+}
+
+/// Git Bash (`"...\Git\bin\bash.exe" --login -i`, `bash.exe`, etc.) gets the shared bash startup
+/// script (`bashrc` + `tenebraetermy.bash`) via `--rcfile`, so tab titles, prompt marks and new
+/// tabs track the current folder. Commands with `-c`, scripts, or custom `--rcfile` are untouched.
+#[cfg(windows)]
+fn with_git_bash_integration(command: String) -> String {
+    let Some(program) = plain_git_bash_program(&command) else {
+        return command;
+    };
+    let Some(bashrc) = crate::wsl::bashrc_path() else {
+        return command;
+    };
+    let Some(bashrc) = bashrc.to_str() else {
+        return command;
+    };
+    // Git Bash expects forward slashes in `--rcfile` so `${BASH_SOURCE[0]%/*}` resolves its folder.
+    let bashrc = bashrc.replace('\\', "/");
+    format!(
+        "{} --rcfile {} -i",
+        crate::wsl::quote_win_arg(&program),
+        crate::wsl::quote_win_arg(&bashrc)
+    )
+}
+
+#[cfg(windows)]
+fn plain_git_bash_program(command: &str) -> Option<String> {
+    let words = crate::wsl::split_windows_words(command)?;
+    let program = words.first()?;
+    let name = program
+        .rsplit(['\\', '/'])
+        .next()?
+        .to_ascii_lowercase();
+    if name != "bash" && name != "bash.exe" {
+        return None;
+    }
+    let interactive_only = words[1..]
+        .iter()
+        .all(|arg| matches!(arg.as_str(), "-l" | "--login" | "-i" | "--interactive" | "-li" | "-il"));
+    interactive_only.then(|| program.clone())
+}
+
+#[cfg(windows)]
+fn is_plain_cmd(command: &str) -> bool {
+    let Some(words) = crate::wsl::split_windows_words(command) else {
+        return false;
+    };
+    if words.len() != 1 {
+        return false;
+    }
+    let name = words[0]
+        .rsplit(['\\', '/'])
+        .next()
+        .unwrap_or(&words[0])
+        .to_ascii_lowercase();
+    name == "cmd" || name == "cmd.exe"
 }
 
 /// PowerShell started as it is (`pwsh`, `powershell.exe`, a quoted path to one; no arguments)
@@ -530,6 +638,49 @@ mod tests {
         // Well within the 32767 characters a command line can have.
         assert!(line.len() < 16_000, "{}", line.len());
         assert_eq!(with_powershell_integration("cmd.exe".to_owned()), "cmd.exe");
+    }
+
+    #[test]
+    fn ignores_wsl_posix_working_directories_on_windows() {
+        use std::path::Path;
+
+        assert!(is_posix_path(Path::new("/")));
+        assert!(is_posix_path(Path::new("/home/me")));
+        assert!(is_posix_path(Path::new("/Users")));
+        assert!(!is_posix_path(Path::new("//server/share")));
+        assert!(!is_posix_path(Path::new(r"\\server\share")));
+        assert!(!is_posix_path(Path::new(r"C:\Users\me")));
+        assert!(!is_posix_path(Path::new("C:/Users/me")));
+
+        let fallback = std::env::current_dir().ok();
+        assert_eq!(resolve_working_directory(Some(Path::new("/"))), fallback);
+        assert_eq!(
+            resolve_working_directory(Some(Path::new("/home/me"))),
+            fallback
+        );
+        let temp = std::env::temp_dir();
+        assert_eq!(resolve_working_directory(Some(&temp)), Some(temp));
+    }
+
+    #[test]
+    fn recognizes_plain_git_bash_and_cmd() {
+        assert_eq!(
+            plain_git_bash_program(r#""C:\Program Files\Git\bin\bash.exe" --login -i"#).as_deref(),
+            Some(r"C:\Program Files\Git\bin\bash.exe")
+        );
+        assert_eq!(
+            plain_git_bash_program("bash.exe -l -i").as_deref(),
+            Some("bash.exe")
+        );
+        assert!(plain_git_bash_program(r#"bash.exe -c "echo hi""#).is_none());
+        assert!(plain_git_bash_program("bash.exe --rcfile custom").is_none());
+        assert!(plain_git_bash_program("pwsh.exe").is_none());
+
+        assert!(is_plain_cmd("cmd"));
+        assert!(is_plain_cmd("cmd.exe"));
+        assert!(is_plain_cmd(r"C:\Windows\System32\cmd.exe"));
+        assert!(!is_plain_cmd("cmd.exe /c dir"));
+        assert!(!is_plain_cmd("pwsh.exe"));
     }
 }
 

@@ -14,10 +14,16 @@ __tenebraetermy_loaded=1
 # The folder as a file:// URL (bytes outside a safe set are percent-encoded).
 __tenebraetermy_report_folder() {
     local LC_ALL=C path=$PWD out= c i
+    # Git Bash / MSYS2 on Windows: report the Windows drive path (/C:/Users/...) so tab titles
+    # and new tabs match native Windows paths.
+    if [[ -n ${MSYSTEM:-} ]] && command -v cygpath >/dev/null 2>&1; then
+        path=$(cygpath -m "$PWD" 2>/dev/null || printf '%s' "$PWD")
+        [[ $path == /* ]] || path="/$path"
+    fi
     for (( i = 0; i < ${#path}; i++ )); do
         c=${path:i:1}
         case $c in
-            [A-Za-z0-9/._~-]) out+=$c ;;
+            [A-Za-z0-9/._~:-]) out+=$c ;;
             *) printf -v c '%%%02X' "'$c"; out+=$c ;;
         esac
     done

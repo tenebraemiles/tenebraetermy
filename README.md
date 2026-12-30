@@ -23,8 +23,8 @@ terminal devices (`/dev/tty`).
 Runs your login shell (`$SHELL`; on Windows, PowerShell). Truecolor, bold/italic, underline/strikeout, wide CJK, color emoji,
 combining characters, pixel-perfect box drawing, mouse reporting, bracketed paste, input methods.
 
-![Tenebraetermy with three tabs titled by program and folder, showing ls, git log, a build and the
-color palette in the default Tenebrae theme](docs/screenshots/main.png)
+![Tenebraetermy with three modern tabs titled in Konsole's folder : program format, showing ls, git
+log, a build and the color palette in the default Tenebrae theme](docs/screenshots/main.png)
 
 ## Download
 
@@ -111,8 +111,11 @@ What's different on Windows:
   icons built in. Rendering uses Direct3D 11, and background blur uses native Windows DWM
   Acrylic/Blur-Behind when enabled.
 - Settings, profiles and themes are in `%APPDATA%\tenebraetermy`.
-- [Shell integration](#shell-integration) comes as a PowerShell script, loaded automatically into
-  PowerShell tabs.
+- [Shell integration](#shell-integration) is loaded automatically into PowerShell, WSL (bash, zsh
+  and fish), Git Bash and Command Prompt (`cmd.exe` via `OSC 9;9`) tabs so tab titles, prompt
+  marks and new-tab working folders stay in sync. Opening a PowerShell tab from a WSL tab cleanly
+  falls back to the PowerShell profile's configured starting folder (such as your Windows home
+  folder) instead of inheriting a Linux WSL path.
 - Notifications are Windows notifications; the [drop-down terminal](#drop-down-terminal) works
   with a global shortcut, by default **Ctrl+Shift+F12** (F12 itself is often taken by other
   programs on Windows). Pick another one in Settings if it doesn't respond.
@@ -239,17 +242,23 @@ foot, Ghostty):
   notification when a command that ran at least N seconds (default 10) finishes in the background
   (needs [shell integration](#shell-integration)), and how long a tab must be quiet to count as
   silent
-- **Tabs & Panes** — tab bar always shown or only with several tabs; the tab title format, with
-  placeholders `%p` (program running), `%D` (folder path, `~` for home), `%d` (folder name), `%t`
-  (title set by the shell), `%n` (tab number), and presets. The default is `%p:%D`, e.g.
-  `bash:~/src` or `vim:/etc`. All tabs have the same size: five widths from **Extra narrow**
-  to **Extra wide** and five heights from **Extra short** to **Extra tall** (**Normal** by
-  default, the desktop style's height; the tab bar's buttons follow). When a title doesn't fit, its path is
-  shortened as in fish's prompt (`~/P/r/tenebraetermy`), then to the last folder
-  (`…/tenebraetermy`); hover a tab for the full title. New tabs and panes open
-  in the current terminal's folder. To give one tab its own title, double-click it, right-click it
-  → **Rename Tab…**, or press Ctrl+Alt+S (placeholders work there too; empty or **Reset** goes
-  back to the automatic title). Reorder tabs by dragging them along the bar, with
+- **Tabs & Panes** — modern tab bar (elevated active tab with system-accent indicator pill,
+  borderless inactive tabs with subtle dividers, crisp vector `×`/`+` buttons, and status dots for
+  bells and notifications), always shown or only with several tabs. Tab titles follow KDE Konsole's
+  naming scheme by default (`%d : %p`, e.g. `~ : bash`, `tenebraetermy : pwsh`,
+  `tenebraetermy/s : vim`, `nginx : dev server`), with placeholders `%d` (Konsole-style shortened
+  folder name), `%D` (full folder path, `~` for home), `%p` (program running or SSH server name),
+  `%t` (title set by the shell), `%n` (tab number), and presets. Long paths use KDE Konsole's
+  directory abbreviation (`~/projects/tenebraetermy/src` → `~/p/tenebraetermy/s` →
+  `tenebraetermy/s`, shortening common folders like `src`, `build`, `tests` while keeping the
+  parent project name intact); hover a tab to see the full path. Remote SSH tabs also track the
+  remote server's current path (via remote OSC 7 or OSC 0/2 titles) without leaking remote paths
+  into new local tabs. All tabs have the same size: five widths from **Extra narrow** to
+  **Extra wide** and five heights from **Extra short** to **Extra tall** (**Normal** by default,
+  the desktop style's height; the tab bar's buttons follow). New tabs and panes open in the current
+  terminal's folder. To give one tab its own title, double-click it, right-click it →
+  **Rename Tab…**, or press Ctrl+Alt+S (placeholders work there too; empty or **Reset** goes back
+  to the automatic title). Reorder tabs by dragging them along the bar, with
   Ctrl+Shift+PageUp / PageDown, or with **Move Tab Left / Right** in a tab's right-click menu
 
   | Widths: Extra narrow, Normal, Extra wide | Heights: Extra short to Extra tall |
@@ -374,12 +383,15 @@ packages into `/usr/share/tenebraetermy/shell-integration/`; you can also use th
 test "$TERM_PROGRAM" = tenebraetermy; and source ~/.local/share/tenebraetermy/shell-integration/tenebraetermy.fish
 ```
 
-On Windows, PowerShell (7 or Windows PowerShell) gets it automatically: a tab whose command is
-empty or just `pwsh`/`powershell` loads the script after your profile, so prompt themes such as
-oh-my-posh keep working. WSL tabs (a command like `wsl.exe -d Ubuntu`) get it as well, for bash,
-zsh and fish: the tab starts your login shell with the script loaded after your own start-up files.
-To use it elsewhere (e.g. `pwsh -NoProfile`, which is left as it is), add to the end of your
-profile (`notepad $PROFILE`):
+On Windows, PowerShell (7 or Windows PowerShell), WSL (bash, zsh and fish), Git Bash and Command
+Prompt (`cmd.exe`) all get folder reporting automatically: plain `pwsh`/`powershell` tabs load the
+PowerShell script after your profile (so prompt themes such as oh-my-posh keep working), WSL and
+Git Bash tabs load the bash/zsh/fish integration after your start-up files (with MSYS2 `cygpath`
+conversion in Git Bash), and plain `cmd.exe` tabs emit `OSC 9;9` from `PROMPT` without changing the
+visible prompt. Remote SSH sessions also update the tab indicator's path when the remote server
+emits OSC 7 (or standard `user@host: path` OSC 0/2 titles) without affecting the local directory
+used when opening new tabs. To use the PowerShell script elsewhere (e.g. `pwsh -NoProfile`, which
+is left as it is), add to the end of your profile (`notepad $PROFILE`):
 
 ```powershell
 if ($env:TERM_PROGRAM -eq 'tenebraetermy') { . C:\path\to\tenebraetermy\shell-integration\tenebraetermy.ps1 }

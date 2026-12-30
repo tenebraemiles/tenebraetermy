@@ -55,6 +55,8 @@ ApplicationWindow {
         property string dropDownShortcut: Qt.platform.os === "windows" ? "Ctrl+Shift+F12" : "F12"
         // Windows: F12 saved by earlier versions was moved to the new default (see Component.onCompleted).
         property bool dropDownShortcutMoved: false
+        // Earlier versions defaulted tabTitleFormat to "%p:%D"; migrated once to Konsole's "%d : %p".
+        property bool tabTitleFormatMigrated: false
         // SSH session manager panel (see sshPanel): which side of the window, whether it slides
         // in and out, how long that takes (ms), and its width.
         property string sshPanelSide: "left"
@@ -95,7 +97,7 @@ ApplicationWindow {
         property string customDirectory: ""
         property bool newTabsInCurrentDirectory: true
         // Tab titles; placeholders as in tabTitle(). A renamed tab uses its own text instead.
-        property string tabTitleFormat: "%p:%D"
+        property string tabTitleFormat: "%d : %p"
         onTabTitleFormatChanged: window.updateTabTitles()
         property bool confirmClose: true
         // Appearance
@@ -436,6 +438,23 @@ ApplicationWindow {
         if (profile.startDirectory === "custom")
             return profile.customDirectory;
         return ""; // the folder Tenebraetermy was started from
+    }
+
+    // Starting folder for a new pane: keep `directory` (inherited from the current tab or a
+    // restored session) when it is usable by `command`, otherwise fall back to the profile's
+    // configured starting folder. On Windows, a Linux path from a WSL tab (e.g. /home/me or /)
+    // only applies to WSL profiles — not PowerShell or other native Windows shells.
+    function startupDirectory(directory, command, profile) {
+        const dir = String(directory || "").trim();
+        if (dir !== "") {
+            const posixOnWindows = Qt.platform.os === "windows"
+                && dir.startsWith("/") && !dir.startsWith("//");
+            const targetIsWsl = posixOnWindows && helperSession
+                && helperSession.isWslProfile(command || "");
+            if (!posixOnWindows || targetIsWsl)
+                return dir;
+        }
+        return startDirectory(profile);
     }
 
     // Names of programs running in any tab (other than the shells themselves).
@@ -1077,12 +1096,28 @@ ApplicationWindow {
         return Qt.platform.os === "windows" && (path.includes("\\") || /^[A-Za-z]:/.test(path)) ? "\\" : "/";
     }
 
-    function shortPath(path) {
-        if (path === "" || homePath === "")
-            return path;
-        // Windows: a WSL tab's Linux home (/home/<user>, or /root) is ~ too.
-        if (Qt.platform.os === "windows" && path.startsWith("/"))
+    function normalizePath(path) {
+        const s = String(path || "").trim();
+        if (s === "" || s === "~" || s === "/")
+            return s;
+        const sep = pathSeparator(s);
+        if (sep === "\\" && /^[A-Za-z]:\\+$/.test(s))
+            return s.slice(0, 3);
+        let end = s.length;
+        while (end > 1 && s[end - 1] === sep)
+            --end;
+        return s.slice(0, end);
+    }
+
+    function shortPath(path, remote) {
+        path = normalizePath(path);
+        if (path === "")
+            return "";
+        // Linux home (/home/<user> or /root) -> ~ for WSL tabs on Windows and remote SSH sessions.
+        if ((remote || Qt.platform.os === "windows") && path.startsWith("/"))
             return path.replace(/^(\/home\/[^\/]+|\/root)(?=\/|$)/, "~");
+        if (homePath === "")
+            return path;
         // (Windows paths don't care about case.)
         const same = Qt.platform.os === "windows" ? (a, b) => a.toLowerCase() === b.toLowerCase()
                                                    : (a, b) => a === b;
@@ -1092,26 +1127,99 @@ ApplicationWindow {
         return same(path.slice(0, prefix.length), prefix) ? "~" + path.slice(homePath.length) : path;
     }
 
-    // A path made shorter, for tabs that are too narrow for the whole title:
-    //   level 0  ~/Projects/rust/tenebraetermy   (the whole path)
-    //   level 1  ~/P/r/tenebraetermy             (folders before the last one shortened, as in
-    //                                             fish's prompt; ".config" keeps its dot: ".c")
-    //   level 2  …/tenebraetermy                 (only the last folder)
-    function abbreviatePath(path, level) {
-        const sep = pathSeparator(path);
-        const parts = path.split(sep);
-        if (level <= 0 || parts.length <= 2)
+    // Extract a working folder from a shell-provided window title (OSC 0/2), used as a fallback
+    // for SSH sessions on servers that don't emit OSC 7 (e.g. "user@host: /var/log",
+    // "user@host:~/app", "user@win: C:\Users\me").
+    function pathFromTitle(title) {
+        const s = String(title || "").trim();
+        if (s === "")
+            return "";
+        const at = s.match(/^[^:\s]+@[^:\s]+:\s*(.+)$/);
+        const candidate = at ? at[1].trim() : s;
+        if (candidate === "~" || candidate.startsWith("~/") || candidate.startsWith("~\\")
+            || (candidate.startsWith("/") && !candidate.startsWith("//"))
+            || /^[A-Za-z]:[\\\/]/.test(candidate))
+            return candidate;
+        return "";
+    }
+
+    // Common directory names that KDE Konsole's ProcessInfo::formatShortDir shortens to their
+    // first character while keeping the parent folder name intact (e.g. tenebraetermy/src ->
+    // tenebraetermy/s, tenebraetermy/src/tests -> tenebraetermy/s/t).
+    readonly property var konsoleCommonDirNames: ({
+        "src": true, "build": true, "include": true, "lib": true, "lib64": true,
+        "bin": true, "sbin": true, "doc": true, "docs": true, "test": true, "tests": true,
+        "pkg": true, "cmd": true, "internal": true, "app": true, "apps": true,
+        "config": true, "etc": true, "var": true, "log": true, "logs": true,
+        "tmp": true, "share": true, "local": true, "usr": true, "opt": true,
+        "target": true, "dist": true, "out": true, "scripts": true, "assets": true,
+        "public": true, "private": true, "common": true, "core": true,
+        "util": true, "utils": true, "components": true, "modules": true,
+        "packages": true, "vendor": true, "qml": true, "cpp": true
+    })
+
+    function abbreviateSegment(part) {
+        if (part === "" || part === "~" || /^[A-Za-z]:$/.test(part))
+            return part;
+        const chars = Array.from(part);
+        return chars.slice(0, part.startsWith(".") ? 2 : 1).join("");
+    }
+
+    // KDE Konsole's ProcessInfo::formatShortDir: walk backwards from the deepest folder,
+    // shortening common directory names (src, build, tests, ...) to their first letter until a
+    // meaningful parent directory is reached (e.g. ~/Projects/tenebraetermy/src -> tenebraetermy/s,
+    // ~/Projects/tenebraetermy/src/tests -> tenebraetermy/s/t, ~/Projects/tenebraetermy -> tenebraetermy).
+    function konsoleShortDir(path) {
+        path = normalizePath(path);
+        if (path === "" || path === "~" || path === "/")
             return path;
-        const last = parts.length - 1;
+        const sep = pathSeparator(path);
+        if (sep === "\\" && /^[A-Za-z]:\\$/.test(path))
+            return path;
+        const parts = path.split(sep);
+        let i = parts.length - 1;
+        const tail = [];
+        while (i > 0 && parts[i - 1] !== "" && konsoleCommonDirNames[parts[i].toLowerCase()]) {
+            tail.unshift(abbreviateSegment(parts[i]));
+            --i;
+        }
+        tail.unshift(parts[i]);
+        return tail.join(sep);
+    }
+
+    // A path made shorter, for tabs that are too narrow for the whole title:
+    //   level 0  ~/Projects/rust/tenebraetermy/src   (the whole path)
+    //   level 1  ~/P/r/tenebraetermy/s               (ancestor folders shortened to 1 char / .x,
+    //                                                 keeping Konsole's meaningful folder anchor)
+    //   level 2  tenebraetermy/s                     (KDE Konsole's ProcessInfo::formatShortDir)
+    function abbreviatePath(path, level) {
+        path = normalizePath(path);
+        if (level <= 0 || path === "" || path === "~" || path === "/")
+            return path;
+        const sep = pathSeparator(path);
+        if (sep === "\\" && /^[A-Za-z]:\\$/.test(path))
+            return path;
         if (level >= 2)
-            return "…" + sep + parts[last];
+            return konsoleShortDir(path);
+        const parts = path.split(sep);
+        if (parts.length <= 2) {
+            if (parts.length === 2 && parts[0] !== "" && konsoleCommonDirNames[parts[1].toLowerCase()])
+                return parts[0] + sep + abbreviateSegment(parts[1]);
+            return path;
+        }
+        let anchor = parts.length - 1;
+        while (anchor > 0 && parts[anchor - 1] !== "" && konsoleCommonDirNames[parts[anchor].toLowerCase()])
+            --anchor;
         return parts.map((part, i) => {
-            // (A drive, "C:", stays as it is.)
-            if (i === last || part === "" || part === "~" || /^[A-Za-z]:$/.test(part))
+            if (i === anchor || part === "" || part === "~" || /^[A-Za-z]:$/.test(part))
                 return part;
-            const chars = Array.from(part);
-            return chars.slice(0, part.startsWith(".") ? 2 : 1).join("");
+            return abbreviateSegment(part);
         }).join(sep);
+    }
+
+    function isSshProgram(name) {
+        const lower = String(name || "").toLowerCase();
+        return lower === "ssh" || lower === "sftp" || lower === "mosh" || lower === "mosh-client";
     }
 
     // `lookups` (optional) keeps the program and folder between calls for the same tab: asking for
@@ -1120,32 +1228,64 @@ ApplicationWindow {
         const session = pane.view.session;
         const known = lookups || {};
         const lookUp = (key, get) => key in known ? known[key] : (known[key] = get());
+        const rawProgram = () => lookUp("rawProgram", () => session.processName());
+        const programValue = () => lookUp("program", () => {
+            if (pane.sshInfo && (pane.sshInfo.name || pane.sshInfo.host))
+                return pane.sshInfo.name || pane.sshInfo.host;
+            return rawProgram();
+        });
+        const pathValue = () => lookUp("path", () => {
+            const remoteDir = session.remoteDirectory();
+            if (remoteDir !== "")
+                return shortPath(remoteDir, true);
+            const isRemote = !!pane.sshInfo || isSshProgram(rawProgram());
+            if (isRemote) {
+                const fromTitle = pathFromTitle(session.title);
+                return fromTitle !== "" ? shortPath(fromTitle, true) : "";
+            }
+            const localDir = session.currentDirectory();
+            if (localDir !== "")
+                return shortPath(localDir, false);
+            const fromTitle = pathFromTitle(session.title);
+            return fromTitle !== "" ? shortPath(fromTitle, false) : "";
+        });
         // Placeholders that had a value; if none had, the title falls back to the shell's.
         let placeholders = 0, filled = 0;
+        let hadEmptyDir = false;
         const text = template.replace(/%([tpdDn%])/g, (match, code) => {
             const value = expand(code);
             if (code !== "%") {
                 ++placeholders;
                 if (value !== "")
                     ++filled;
+                else if (code === "d" || code === "D")
+                    hadEmptyDir = true;
             }
             return value;
-        }).trim();
-        return text !== "" && (placeholders === 0 || filled > 0) ? text : session.title;
+        });
+        // Avoid dangling separators like "ssh:" or ": bash" when %d/%D hasn't reported a path yet.
+        const cleaned = (hadEmptyDir
+            ? text.replace(/(?:\s*[:—–-]\s*)+$/, "").replace(/^(?:\s*[:—–-]\s*)+/, "")
+            : text).trim();
+        if (cleaned !== "" && (placeholders === 0 || filled > 0))
+            return cleaned;
+        if (pane.sshInfo && (pane.sshInfo.name || pane.sshInfo.host))
+            return pane.sshInfo.name || pane.sshInfo.host;
+        return session.title;
 
         function expand(code) {
             switch (code) {
             case "t": return session.title;
-            case "p": return lookUp("program", () => session.processName());
+            case "p": return programValue();
             case "n": return String(number);
             case "%": return "%";
             }
-            const path = lookUp("path", () => shortPath(session.currentDirectory()));
+            const path = pathValue();
+            if (path === "")
+                return "";
             if (code === "D")
                 return abbreviatePath(path, level || 0);
-            const name = path.slice(path.lastIndexOf(pathSeparator(path)) + 1);
-            // The root ("/", "C:\") and home keep their whole path.
-            return name === "" || path === "~" ? path : name;
+            return konsoleShortDir(path);
         }
     }
 
@@ -1216,9 +1356,9 @@ ApplicationWindow {
                         ? currentView.session.currentDirectory() : "";
         if (session || command || sshInfo)
             pendingSessions[nextUid] = { session: session || null, command: command || "", sshInfo: sshInfo || null };
-        tabs.append({ uid: nextUid++, title: "", titleShort: "", titleShortest: "", customTitle: "",
-                      directory: directory, profile: profileId || defaultProfileId, bell: false,
-                      zoomed: false, attention: false });
+        tabs.append({ uid: nextUid++, title: "", titleShort: "", titleShortest: "", tooltip: "",
+                      customTitle: "", directory: directory, profile: profileId || defaultProfileId,
+                      bell: false, zoomed: false, attention: false });
         tabBar.currentIndex = tabs.count - 1;
     }
 
@@ -1663,6 +1803,12 @@ ApplicationWindow {
                 settings.dropDownShortcut = defaultDropDownShortcut;
             settings.dropDownShortcutMoved = true;
         }
+        // Migrate the earlier "%p:%D" default to Konsole's "%d : %p" tab naming scheme once.
+        if (!settings.tabTitleFormatMigrated) {
+            if (settings.tabTitleFormat === "%p:%D")
+                settings.tabTitleFormat = "%d : %p";
+            settings.tabTitleFormatMigrated = true;
+        }
         if (!primary) {
             // Another window: the size of the window its first tab came from, or the usual one.
             width = Math.max(400, startWidth > 0 ? startWidth : settings.windowWidth);
@@ -1771,6 +1917,9 @@ ApplicationWindow {
         }
     }
 
+    // Whether the window chrome is dark (for modern surface elevation and contrast in light vs dark).
+    readonly property bool darkChrome: window.palette.window.hslLightness < 0.5
+
     header: ToolBar {
         id: headerBar
         // The bar follows the tab height: it changes by as much as the tabs do, also below the
@@ -1783,15 +1932,24 @@ ApplicationWindow {
         bottomPadding: window.isFluentWinUI3 && window.tabHeightChange < 0 ? 4 : undefined
         contentHeight: window.tabBarHeight - topPadding - bottomPadding
 
-        // The window is transparent (for the background opacity) and FluentWinUI3 leaves tool bars
-        // unpainted, so on Windows 11 the bar gets an opaque backdrop, behind the style's background
-        // (which Controls stacks at z -1).
+        // Opaque backdrop for translucent windows (FluentWinUI3 leaves tool bars unpainted) and a
+        // subtle bottom hairline separating the modern tab strip from the terminal viewport.
         Rectangle {
             parent: headerBar
             anchors.fill: parent
             z: -2
             color: window.palette.window
             visible: window.isFluentWinUI3
+        }
+        Rectangle {
+            parent: headerBar
+            anchors.left: parent.left
+            anchors.right: parent.right
+            anchors.bottom: parent.bottom
+            height: 1
+            z: 2
+            color: Qt.rgba(window.palette.text.r, window.palette.text.g, window.palette.text.b,
+                           window.darkChrome ? 0.10 : 0.08)
         }
         visible: settings.tabBar === "always" || tabs.count > 1
 
@@ -1827,30 +1985,39 @@ ApplicationWindow {
 
                 TabBar {
                     id: tabBar
-                    x: overflowing ? scrollLeftButton.width : 0
+                    x: overflowing ? scrollLeftButton.width : 4
                     anchors.verticalCenter: parent.verticalCenter
                     height: parent.height
+                    spacing: 2
                     width: overflowing
-                           ? Math.max(0, tabStripArea.width - scrollLeftButton.width - scrollRightButton.width - newTabButton.width)
+                           ? Math.max(0, tabStripArea.width - scrollLeftButton.width - scrollRightButton.width - newTabButton.width - 8)
                            : neededWidth
                     contentHeight: parent.height
+                    property int hoveredIndex: -1
                     Component.onCompleted: {
                         topPadding = 0;
                         bottomPadding = 0;
-                        // The style's bar background (e.g. the KDE style's frame under attached tabs;
-                        // Windows keeps Fluent's, as it was).
-                        if (Qt.platform.os !== "windows" && background)
+                        if (background)
                             background.visible = false;
                     }
                     // Tabs scrolled out of view must not draw over the arrows or New Tab button.
                     clip: true
 
                     FontMetrics { id: tabBarFont; font: tabBar.font }
+                    FontMetrics {
+                        id: tabBarMediumFont
+                        font: {
+                            const f = tabBar.font;
+                            return f.pixelSize > 0
+                                ? Qt.font({ family: f.family, pixelSize: f.pixelSize, weight: Font.Medium })
+                                : Qt.font({ family: f.family, pointSize: f.pointSize > 0 ? f.pointSize : 10, weight: Font.Medium });
+                        }
+                    }
                     readonly property ListView strip: contentItem as ListView
                     readonly property real neededWidth: tabs.count * window.tabWidth
                                                         + Math.max(0, tabs.count - 1) * spacing
                                                         + leftPadding + rightPadding
-                    readonly property bool overflowing: neededWidth > tabStripArea.width - newTabButton.width + 1
+                    readonly property bool overflowing: neededWidth > tabStripArea.width - newTabButton.width - 10
                     readonly property bool atStart: strip === null || strip.contentX <= strip.originX + 1
                     readonly property bool atEnd: strip === null
                                                   || strip.contentX + strip.width >= strip.originX + strip.contentWidth - 1
@@ -1874,7 +2041,10 @@ ApplicationWindow {
                     }
                     onCurrentIndexChanged: Qt.callLater(() => { showCurrentTab(); syncChecked(); })
                     onWidthChanged: Qt.callLater(showCurrentTab)
-                    onCountChanged: Qt.callLater(() => { showCurrentTab(); syncChecked(); })
+                    onCountChanged: {
+                        hoveredIndex = -1;
+                        Qt.callLater(() => { showCurrentTab(); syncChecked(); });
+                    }
                     onOverflowingChanged: Qt.callLater(showCurrentTab)
 
                     // Scroll by about one tab.
@@ -1905,6 +2075,7 @@ ApplicationWindow {
                             required property string title
                             required property string titleShort
                             required property string titleShortest
+                            required property string tooltip
                             required property bool bell
                             required property bool zoomed
                             required property bool attention
@@ -1915,102 +2086,214 @@ ApplicationWindow {
                             implicitHeight: tabBar.availableHeight
                             focusPolicy: Qt.NoFocus
                             hoverEnabled: true
+                            onHoveredChanged: {
+                                if (hovered)
+                                    tabBar.hoveredIndex = tab.index;
+                                else if (tabBar.hoveredIndex === tab.index)
+                                    tabBar.hoveredIndex = -1;
+                            }
                             Accessible.name: title
                             // Faded while dragged out of the bar: dropping it opens a new window.
                             opacity: tabDrag.detaching ? 0.5 : 1
 
-                            // Tabs are drawn as floating pills, as in current browsers, the same with every
-                            // style (KDE, Fusion, Fluent on Windows): the active tab raised and brighter,
-                            // inactive tabs in a muted pill so every tab shape stays clearly visible.
+                            // Modern tab chrome (Windows Terminal / Ghostty / Zed / browser refresh):
+                            // elevated active tab with a sleek accent indicator bar, clean borderless
+                            // inactive tabs with subtle vertical hairlines and a soft hover fill.
                             Item {
                                 id: tabShape
                                 anchors.fill: parent
 
                                 // The height the tab shows: never more than the bar's.
                                 readonly property real shownHeight: Math.min(tab.height, tabBar.height)
-                                // Opaque mixes of the window and text colors.
-                                function shade(amount) {
-                                    const text = tab.palette.text;
-                                    return Qt.tint(tab.palette.window, Qt.rgba(text.r, text.g, text.b, amount));
-                                }
+                                readonly property real verticalOffset: (shownHeight - tab.height) / 2
+                                readonly property color textColor: tab.palette.text
+                                readonly property color activeFill: window.darkChrome
+                                    ? Qt.tint(tab.palette.window, Qt.rgba(1, 1, 1, 0.10))
+                                    : tab.palette.base
+                                readonly property color hoverFill: Qt.rgba(
+                                    textColor.r, textColor.g, textColor.b,
+                                    window.darkChrome ? 0.075 : 0.055)
+                                readonly property color activeBorder: window.darkChrome
+                                    ? Qt.rgba(1, 1, 1, 0.14)
+                                    : Qt.rgba(textColor.r, textColor.g, textColor.b, 0.12)
 
                                 Rectangle {
                                     id: tabPill
-                                    x: 2
-                                    y: 3
-                                    width: parent.width - 4
-                                    height: tabShape.shownHeight - 6
+                                    x: 1
+                                    y: Math.max(2, (tabShape.shownHeight - height) / 2)
+                                    width: parent.width - 2
+                                    height: Math.max(18, tabShape.shownHeight - 6)
                                     radius: 7
-                                    color: tab.activeTab ? tabShape.shade(0.15)
-                                         : tab.hovered ? tabShape.shade(0.085) : tabShape.shade(0.045)
-                                    border.width: 1
-                                    border.color: tab.activeTab ? tabShape.shade(0.24)
-                                                : tab.hovered ? tabShape.shade(0.14) : tabShape.shade(0.10)
-                                    Behavior on color { ColorAnimation { duration: 120 } }
-                                    Behavior on border.color { ColorAnimation { duration: 120 } }
+                                    color: tab.activeTab ? tabShape.activeFill
+                                         : tab.hovered ? tabShape.hoverFill : "transparent"
+                                    border.width: tab.activeTab ? 1 : 0
+                                    border.color: tab.activeTab ? tabShape.activeBorder : "transparent"
+                                    Behavior on color { ColorAnimation { duration: 140 } }
+                                    Behavior on border.color { ColorAnimation { duration: 140 } }
+
+                                    // Sleek accent indicator pill on the active tab.
+                                    Rectangle {
+                                        id: activeAccent
+                                        anchors.bottom: parent.bottom
+                                        anchors.bottomMargin: 1
+                                        anchors.horizontalCenter: parent.horizontalCenter
+                                        height: 2.5
+                                        radius: 1.25
+                                        width: tab.activeTab ? Math.min(Math.max(18, parent.width - 28), 44) : 0
+                                        opacity: tab.activeTab ? 1 : 0
+                                        color: window.palette.highlight
+                                        Behavior on width { NumberAnimation { duration: 160; easing.type: Easing.OutCubic } }
+                                        Behavior on opacity { NumberAnimation { duration: 130 } }
+                                    }
+                                }
+
+                                // Subtle vertical divider between adjacent inactive tabs.
+                                Rectangle {
+                                    id: tabDivider
+                                    anchors.right: parent.right
+                                    anchors.rightMargin: -1
+                                    anchors.verticalCenter: parent.verticalCenter
+                                    anchors.verticalCenterOffset: tabShape.verticalOffset
+                                    width: 1
+                                    height: Math.max(10, Math.round(tabShape.shownHeight * 0.44))
+                                    color: Qt.rgba(tabShape.textColor.r, tabShape.textColor.g, tabShape.textColor.b,
+                                                   window.darkChrome ? 0.14 : 0.12)
+                                    readonly property bool hidden: tab.index >= tabs.count - 1
+                                        || tab.activeTab || tab.index + 1 === tabBar.currentIndex
+                                        || tab.hovered || tabBar.hoveredIndex === tab.index + 1
+                                    opacity: hidden ? 0 : 1
+                                    Behavior on opacity { NumberAnimation { duration: 100 } }
                                 }
                             }
                             Component.onCompleted: {
                                 // The style's own background (attached tab shapes, hover fills, Fluent's
-                                // short pill): the pill above replaces it.
+                                // short pill): the modern tab surface above replaces it.
                                 if (background)
                                     background.visible = false;
                             }
 
-                            // The title is drawn as a plain label rather than the button text: the KDE
-                            // style would add keyboard-accelerator underlines to shell-provided titles.
-                            Label {
-                                id: tabLabel
+                            RowLayout {
                                 anchors.left: parent.left
-                                anchors.right: closeButton.left
-                                anchors.leftMargin: closeButton.width + 8
-                                anchors.rightMargin: 4
-                                anchors.verticalCenter: parent.verticalCenter
-                                anchors.verticalCenterOffset: (tabShape.shownHeight - tab.height) / 2
-                                // A bell rang in this tab while it was in the background.
-                                readonly property string prefix: (tab.bell ? "🔔 " : "") + (tab.attention ? "● " : "")
-                                                                 + (tab.zoomed ? "⤢ " : "")
-                                // The longest title that fits; the shortest one is elided if needed.
-                                text: prefix + ([tab.title, tab.titleShort].find(t => tabBarFont.advanceWidth(prefix + t) <= width)
-                                                ?? tab.titleShortest)
-                                elide: Text.ElideRight
-                                horizontalAlignment: Text.AlignHCenter
-                                opacity: tab.activeTab ? 1 : 0.72
-                            }
-
-                            ToolButton {
-                                id: closeButton
                                 anchors.right: parent.right
-                                anchors.rightMargin: 8
-                                anchors.verticalCenterOffset: (tabShape.shownHeight - tab.height) / 2
+                                anchors.leftMargin: 11
+                                anchors.rightMargin: 7
                                 anchors.verticalCenter: parent.verticalCenter
-                                width: height
-                                height: Math.min(tabShape.shownHeight - 10, 24)
-                                // Some styles' tool button padding (Fluent on Windows, Fusion) leaves no
-                                // room for the icon in a button this small. (They set each side's
-                                // padding, which wins over `padding`.)
-                                Component.onCompleted: {
-                                    leftPadding = 2;
-                                    rightPadding = 2;
-                                    topPadding = 2;
-                                    bottomPadding = 2;
+                                anchors.verticalCenterOffset: tabShape.verticalOffset
+                                spacing: 6
+
+                                // Background bell indicator (warm dot with subtle halo).
+                                Item {
+                                    visible: tab.bell
+                                    implicitWidth: 10
+                                    implicitHeight: 10
+                                    Rectangle {
+                                        anchors.centerIn: parent
+                                        width: 10
+                                        height: 10
+                                        radius: 5
+                                        color: "#f59e0b"
+                                        opacity: 0.24
+                                    }
+                                    Rectangle {
+                                        anchors.centerIn: parent
+                                        width: 6
+                                        height: 6
+                                        radius: 3
+                                        color: "#f59e0b"
+                                    }
                                 }
-                                icon.name: "tab-close"
-                                text: "Close Tab"
-                                display: AbstractButton.IconOnly
-                                flat: true
-                                focusPolicy: Qt.NoFocus
-                                visible: tab.hovered || tab.activeTab
-                                onClicked: window.requestCloseTab(tab.uid)
-                                ToolTip.visible: hovered
-                                ToolTip.delay: 600
-                                ToolTip.text: window.tooltipWithShortcut("Close tab", "close-tab")
+
+                                // Background attention / notification dot.
+                                Rectangle {
+                                    visible: tab.attention && !tab.bell
+                                    implicitWidth: 6
+                                    implicitHeight: 6
+                                    radius: 3
+                                    color: window.palette.highlight
+                                }
+
+                                // Zoomed pane badge.
+                                Label {
+                                    visible: tab.zoomed
+                                    text: "⤢"
+                                    font.pixelSize: Math.max(10, tabBar.font.pixelSize > 0 ? tabBar.font.pixelSize - 1 : 11)
+                                    opacity: 0.72
+                                }
+
+                                // The title is drawn as a plain label rather than the button text: the KDE
+                                // style would add keyboard-accelerator underlines to shell-provided titles.
+                                Label {
+                                    id: tabLabel
+                                    Layout.fillWidth: true
+                                    readonly property var metrics: tab.activeTab ? tabBarMediumFont : tabBarFont
+                                    // The longest title that fits; the shortest one is elided if needed.
+                                    text: [tab.title, tab.titleShort].find(t => metrics.advanceWidth(t) <= width)
+                                          ?? tab.titleShortest
+                                    font.weight: tab.activeTab ? Font.Medium : Font.Normal
+                                    elide: Text.ElideRight
+                                    horizontalAlignment: Text.AlignLeft
+                                    opacity: tab.activeTab ? 1 : (tab.hovered ? 0.90 : 0.68)
+                                    Behavior on opacity { NumberAnimation { duration: 120 } }
+                                }
+
+                                // Clean minimal vector close button (replaces the dated tab-close box icon).
+                                AbstractButton {
+                                    id: closeButton
+                                    readonly property real buttonSize: Math.max(16, Math.min(tabShape.shownHeight - 12, 20))
+                                    implicitWidth: buttonSize
+                                    implicitHeight: buttonSize
+                                    focusPolicy: Qt.NoFocus
+                                    hoverEnabled: true
+                                    enabled: tab.hovered || tab.activeTab
+                                    opacity: enabled ? 1 : 0
+                                    Behavior on opacity { NumberAnimation { duration: 100 } }
+                                    text: "Close Tab"
+                                    onClicked: window.requestCloseTab(tab.uid)
+                                    ToolTip.visible: hovered && enabled
+                                    ToolTip.delay: 600
+                                    ToolTip.text: window.tooltipWithShortcut("Close tab", "close-tab")
+
+                                    background: Rectangle {
+                                        radius: 5
+                                        color: closeButton.down
+                                               ? Qt.rgba(tabShape.textColor.r, tabShape.textColor.g, tabShape.textColor.b,
+                                                         window.darkChrome ? 0.22 : 0.16)
+                                               : closeButton.hovered
+                                                 ? Qt.rgba(tabShape.textColor.r, tabShape.textColor.g, tabShape.textColor.b,
+                                                           window.darkChrome ? 0.14 : 0.10)
+                                                 : "transparent"
+                                        Behavior on color { ColorAnimation { duration: 100 } }
+                                    }
+
+                                    contentItem: Item {
+                                        Rectangle {
+                                            anchors.centerIn: parent
+                                            width: 9
+                                            height: 1.4
+                                            radius: 0.7
+                                            rotation: 45
+                                            antialiasing: true
+                                            color: tabShape.textColor
+                                            opacity: closeButton.hovered ? 0.95 : 0.62
+                                        }
+                                        Rectangle {
+                                            anchors.centerIn: parent
+                                            width: 9
+                                            height: 1.4
+                                            radius: 0.7
+                                            rotation: -45
+                                            antialiasing: true
+                                            color: tabShape.textColor
+                                            opacity: closeButton.hovered ? 0.95 : 0.62
+                                        }
+                                    }
+                                }
                             }
 
-                            ToolTip.visible: hovered && (tab.title !== tab.titleShort || tabLabel.truncated
-                                                         || tabLabel.text !== tabLabel.prefix + tab.title)
+                            ToolTip.visible: hovered && (tab.tooltip !== ""
+                                                         && (tab.tooltip !== tabLabel.text || tabLabel.truncated))
                             ToolTip.delay: 600
-                            ToolTip.text: tab.title
+                            ToolTip.text: tab.tooltip !== "" ? tab.tooltip : tab.title
 
                             // Middle click closes the tab, like in browsers.
                             TapHandler {
@@ -2078,24 +2361,55 @@ ApplicationWindow {
                     onClicked: tabBar.scrollTabs(1)
                 }
 
-                // Right after the last tab: left-click opens the default profile, right-click
-                // opens a drop-down menu to choose any profile.
-                ToolButton {
+                // Right after the last tab: clean modern "+" button. Left-click opens the default
+                // profile, right-click opens a drop-down menu to choose any profile.
+                AbstractButton {
                     id: newTabButton
-                    x: tabBar.overflowing ? scrollRightButton.x + scrollRightButton.width
-                                          : tabBar.x + tabBar.width
+                    x: (tabBar.overflowing ? scrollRightButton.x + scrollRightButton.width
+                                           : tabBar.x + tabBar.width) + 4
                     anchors.verticalCenter: parent.verticalCenter
-                    height: Math.min(parent.height, implicitHeight)
-                    topPadding: window.isFluentWinUI3 && window.tabHeightChange < 0 ? 2 : undefined
-                    bottomPadding: window.isFluentWinUI3 && window.tabHeightChange < 0 ? 2 : undefined
-                    icon.name: "tab-new"
-                    text: "New Tab"
-                    display: AbstractButton.IconOnly
+                    width: Math.max(22, Math.min(parent.height - 6, 28))
+                    height: width
                     focusPolicy: Qt.NoFocus
+                    hoverEnabled: true
+                    text: "New Tab"
                     onClicked: window.newTab()
                     ToolTip.visible: hovered && !newTabMenu.visible
                     ToolTip.delay: 600
                     ToolTip.text: window.tooltipWithShortcut("New tab", "new-tab") + " (right-click for profiles)"
+
+                    background: Rectangle {
+                        radius: 7
+                        color: newTabButton.down
+                               ? Qt.rgba(window.palette.text.r, window.palette.text.g, window.palette.text.b,
+                                         window.darkChrome ? 0.18 : 0.13)
+                               : newTabButton.hovered
+                                 ? Qt.rgba(window.palette.text.r, window.palette.text.g, window.palette.text.b,
+                                           window.darkChrome ? 0.10 : 0.07)
+                                 : "transparent"
+                        Behavior on color { ColorAnimation { duration: 100 } }
+                    }
+
+                    contentItem: Item {
+                        Rectangle {
+                            anchors.centerIn: parent
+                            width: 10
+                            height: 1.5
+                            radius: 0.75
+                            antialiasing: true
+                            color: window.palette.text
+                            opacity: newTabButton.hovered ? 0.95 : 0.72
+                        }
+                        Rectangle {
+                            anchors.centerIn: parent
+                            width: 1.5
+                            height: 10
+                            radius: 0.75
+                            antialiasing: true
+                            color: window.palette.text
+                            opacity: newTabButton.hovered ? 0.95 : 0.72
+                        }
+                    }
 
                     TapHandler {
                         acceptedButtons: Qt.RightButton
@@ -2282,7 +2596,7 @@ ApplicationWindow {
                     }
                     pane.sshErrorHandled = false;
                     const profile = window.profileById(pane.profileId);
-                    const dir = pane.directory !== "" ? pane.directory : window.startDirectory(profile);
+                    const dir = window.startupDirectory(pane.directory, retryCmd, profile);
                     pane.view.session.restart(retryCmd, dir);
                     pane.view.forceActiveFocus();
                 },
@@ -2480,8 +2794,9 @@ ApplicationWindow {
                     pane.profileId = profile.id;
                     window.applySettingsTo(view, profile, pane);
                     // Settings first, so the shell starts with the final size and options.
-                    session.setStartup(pane.startCommand !== "" ? pane.startCommand : profile.command,
-                                       pane.directory !== "" ? pane.directory : window.startDirectory(profile));
+                    const command = pane.startCommand !== "" ? pane.startCommand : profile.command;
+                    session.setStartup(command,
+                                       window.startupDirectory(pane.directory, command, profile));
                 }
 
                 Connections {
@@ -3517,14 +3832,12 @@ ApplicationWindow {
             } else if (where === "window") {
                 WindowHub.openWindow({
                     startTabs: [{
-                        customTitle: h.name,
                         tree: { directory: "", profile: info.profileId, command: info.command, sshInfo: sshInfo }
                     }],
                     startWidth: window.width, startHeight: window.height
                 });
             } else {
                 window.newTab(info.profileId, "", null, info.command, sshInfo);
-                window.setCustomTitle(tabs.count - 1, h.name);
             }
         }
 
@@ -4427,12 +4740,17 @@ ApplicationWindow {
                         ? [full, window.tabTitle(template, activePane, index + 1, 1, lookups),
                            window.tabTitle(template, activePane, index + 1, 2, lookups)]
                         : [full, full, full];
+                    // Hover tooltip shows the unabbreviated full path when %d is abbreviated.
+                    const tooltipText = /%d/.test(template)
+                        ? window.tabTitle(template.replace(/%d/g, "%D"), activePane, index + 1, 0, lookups)
+                        : titles[0];
                     if (titles[0] !== displayTitle)
                         displayTitle = titles[0];
-                    const roles = ["title", "titleShort", "titleShortest"];
+                    const roles = ["title", "titleShort", "titleShortest", "tooltip"];
+                    const values = [titles[0], titles[1], titles[2], tooltipText];
                     roles.forEach((role, i) => {
-                        if (tabs.get(index)[role] !== titles[i])
-                            tabs.setProperty(index, role, titles[i]);
+                        if (tabs.get(index)[role] !== values[i])
+                            tabs.setProperty(index, role, values[i]);
                     });
                 }
 
@@ -5805,7 +6123,7 @@ ApplicationWindow {
             tabBarBox.currentIndex = 0;
             tabSizeBox.currentIndex = 2;
             tabHeightBox.currentIndex = 2;
-            tabTitleField.text = "%p:%D";
+            tabTitleField.text = "%d : %p";
             newTabsDirBox.checked = true;
             sshSideBox.currentIndex = 0;
             sshAnimateBox.checked = true;
@@ -6147,7 +6465,7 @@ ApplicationWindow {
             settings.tabBar = tabBarBox.currentIndex === 1 ? "multiple" : "always";
             settings.tabSize = window.tabSizes[tabSizeBox.currentIndex].id;
             settings.tabHeight = window.tabHeights[tabHeightBox.currentIndex].id;
-            settings.tabTitleFormat = tabTitleField.text.trim() !== "" ? tabTitleField.text.trim() : "%p:%D";
+            settings.tabTitleFormat = tabTitleField.text.trim() !== "" ? tabTitleField.text.trim() : "%d : %p";
             settings.newTabsInCurrentDirectory = newTabsDirBox.checked;
             settings.sshPanelSide = sshSideBox.currentIndex === 1 ? "right" : "left";
             settings.sshPanelAnimate = sshAnimateBox.checked;
@@ -6975,17 +7293,17 @@ ApplicationWindow {
                             TextField {
                                 id: tabTitleField
                                 Layout.fillWidth: true
-                                placeholderText: "%p:%D"
+                                placeholderText: "%d : %p"
                             }
                             ComboBox {
                                 Component.onCompleted: window.usePlainPopupBackground(popup)
                                 id: tabTitlePresets
                                 // Common formats; picking one fills the field.
-                                readonly property var formats: ["%p:%D", "%t", "%p", "%d", "%p: %d", "%n: %t", "%D"]
-                                model: ["Program:path (default)", "Title from the shell", "Program", "Folder",
-                                        "Program: folder", "Number: title", "Folder path"]
+                                readonly property var formats: ["%d : %p", "%D : %p", "%p:%D", "%t", "%p", "%d", "%n: %t", "%D"]
+                                model: ["Folder : program (Konsole, default)", "Full path : program", "Program:path",
+                                        "Title from the shell", "Program", "Folder", "Number: title", "Folder path"]
                                 displayText: "Presets"
-                                popup.width: Math.max(width, 210)
+                                popup.width: Math.max(width, 250)
                                 onActivated: index => tabTitleField.text = formats[index]
                             }
                         }

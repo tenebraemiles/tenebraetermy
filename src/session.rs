@@ -402,6 +402,11 @@ pub mod qobject {
         #[cxx_name = "currentDirectory"]
         fn current_directory(self: &TerminalSession) -> QString;
 
+        /// The remote shell's current directory (e.g. over SSH via OSC 7), or "".
+        #[qinvokable]
+        #[cxx_name = "remoteDirectory"]
+        fn remote_directory(self: &TerminalSession) -> QString;
+
         /// Size in logical pixels the view needs for `columns` x `rows` cells (0x0 if unknown).
         #[qinvokable]
         #[cxx_name = "gridPixelSize"]
@@ -1190,7 +1195,8 @@ impl TerminalSession {
                             self.as_mut()
                                 .command_finished(status.unwrap_or(-1), seconds);
                         }
-                        ShellEvent::Directory(_) => {}
+                        ShellEvent::Directory(_) | ShellEvent::RemoteDirectory(_) => {}
+                        ShellEvent::DirectoryChanged => self.as_mut().title_changed(),
                     }
                 }
                 self.as_mut().rust_mut().mouse.hover_dirty = true;
@@ -2029,6 +2035,14 @@ impl TerminalSession {
             &dir.map(|d| d.to_string_lossy().into_owned())
                 .unwrap_or_default(),
         )
+    }
+
+    fn remote_directory(&self) -> QString {
+        let dir = self
+            .terminal
+            .as_ref()
+            .and_then(|terminal| terminal.remote_directory());
+        QString::from(&dir.unwrap_or_default())
     }
 
     /// Name of the program the terminal starts: the command's first word, or the login shell.
