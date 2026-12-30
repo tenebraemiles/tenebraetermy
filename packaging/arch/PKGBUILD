@@ -9,7 +9,7 @@ url='https://github.com/tenebraemiles/tenebraetermy'
 license=('GPL-3.0-or-later')
 depends=('qt6-base' 'qt6-declarative' 'qt6-svg' 'qt6-wayland' 'layer-shell-qt'
          'kcoreaddons' 'kwindowsystem' 'knotifications' 'kcrash' 'kiconthemes' 'kglobalaccel'
-         'hicolor-icon-theme' 'gcc-libs' 'glibc')
+         'hicolor-icon-theme' 'libgcc' 'libstdc++' 'glibc')
 makedepends=('cargo' 'qt6-shadertools' 'vulkan-headers' 'librsvg')
 optdepends=('qqc2-desktop-style: KDE look (Breeze controls and color scheme)'
             'vulkan-icd-loader: Vulkan rendering (otherwise OpenGL)')
