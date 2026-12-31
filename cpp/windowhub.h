@@ -53,6 +53,16 @@ public:
     // Validate a local background image path or file:// URL without decoding full pixels:
     // rejects remote schemes, unreadable files, files >32 MiB, and images >8192x8192 px.
     Q_INVOKABLE QVariantMap validateBackgroundImage(const QString &pathOrUrl) const;
+    // Whether the current process is running elevated (Windows Administrator token).
+    Q_INVOKABLE bool isElevated() const;
+    // Startup CLI overrides (e.g. --profile / --directory / --command from an elevated launch).
+    Q_INVOKABLE QVariantMap launchOptions() const;
+    // Windows: launch an elevated Tenebraetermy instance via UAC ("runas") opening `profileId`.
+    // Returns true if the elevated process was started, false if cancelled or failed.
+    Q_INVOKABLE bool launchElevated(const QString &profileId,
+                                    const QString &directory = QString(),
+                                    const QString &command = QString(),
+                                    QObject *parentWindow = nullptr) const;
 
 Q_SIGNALS:
     void settingsChanged(QObject *source);

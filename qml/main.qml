@@ -16,6 +16,10 @@ ApplicationWindow {
     // Other windows start with the tabs given in `startTabs` (moved from another window, as
     // { customTitle, tree } with live sessions in the tree, see paneTree) or a new tab.
     property bool primary: false
+    // True when launched specifically for an elevated profile (--profile), so it doesn't restore
+    // or overwrite the standard user's session or hijack drop-down mode.
+    property bool elevatedLaunch: false
+    readonly property bool isElevated: WindowHub.isElevated()
     property var startTabs: null
     property int startCurrent: 0
     property int startWidth: 0
@@ -33,8 +37,10 @@ ApplicationWindow {
     // opacity, so the desktop can show through it. The tab bar and search bar stay opaque (on
     // Windows the Fluent style doesn't paint tool bars, so the header gets a background of its own).
     color: "transparent"
-    title: currentPage && currentPage.displayTitle !== "" ? currentPage.displayTitle + " — Tenebraetermy"
-                                                          : "Tenebraetermy"
+    title: (isElevated ? "Administrator: " : "")
+           + (currentPage && currentPage.displayTitle !== ""
+              ? currentPage.displayTitle + " — Tenebraetermy"
+              : "Tenebraetermy")
 
     // Persisted in ~/.config/tenebraetermy/tenebraetermy.conf
     Settings {
@@ -299,7 +305,7 @@ ApplicationWindow {
     // a moment after the first window opens (asking wsl.exe takes a little while).
     Timer {
         interval: 1500
-        running: Qt.platform.os === "windows" && window.primary && window.initialized
+        running: Qt.platform.os === "windows" && window.primary && window.initialized && !window.elevatedLaunch
         onTriggered: window.addWslProfiles()
     }
     function addWslProfiles() {
@@ -633,7 +639,17 @@ ApplicationWindow {
         unzoom(page);
         if (directory === undefined)
             directory = settings.newTabsInCurrentDirectory ? pane.view.session.currentDirectory() : "";
-        const newPane = createPane(page, directory, false, profileId || pane.profileId, session, command, sshInfo);
+        const targetProfileId = profileId || pane.profileId;
+        const targetProfile = profileById(targetProfileId);
+        // Windows: a non-elevated window cannot host an elevated ConPTY process directly, so
+        // launch the profile in an elevated Tenebraetermy window via UAC.
+        if (!session && Qt.platform.os === "windows" && targetProfile.runAsAdmin && !isElevated) {
+            const targetCmd = command || targetProfile.command;
+            const dir = startupDirectory(directory, targetCmd, targetProfile);
+            WindowHub.launchElevated(targetProfile.id, dir, command || "", window);
+            return null;
+        }
+        const newPane = createPane(page, directory, false, targetProfileId, session, command, sshInfo);
         const owner = pane.ownerSplit;
         if (owner && owner.orientation === orientation) {
             // Same direction as the surrounding split: just add a neighbor.
@@ -885,7 +901,7 @@ ApplicationWindow {
         backgroundImage: "", backgroundImageOpacity: 35, backgroundImageFill: "cover",
         cursorShape: 0, cursorBlink: true,
         historyLines: 10000, unlimitedHistory: false, scrollOnOutput: false, wheelLines: 3,
-        command: "", startDirectory: "launch", customDirectory: "",
+        command: "", runAsAdmin: false, startDirectory: "launch", customDirectory: "",
         bellMode: "sound", bellAttention: true
     })
 
@@ -1354,14 +1370,32 @@ ApplicationWindow {
     // A new tab with the given profile (the default one if none is given), in `directory` if given.
     // `session`: a running session for the tab's first pane (see createPane).
     function newTab(profileId, directory, session, command, sshInfo) {
+        const resolvedProfileId = profileId || defaultProfileId;
+        const profile = profileById(resolvedProfileId);
         // New tabs can start in the current tab's folder.
         if (directory === undefined)
             directory = settings.newTabsInCurrentDirectory && currentView
                         ? currentView.session.currentDirectory() : "";
+        // Windows: profiles marked "Run as administrator" launch in an elevated Tenebraetermy
+        // window via UAC when opened from a standard window. Inside an elevated window they open
+        // directly as a normal tab without another UAC prompt.
+        if (!session && Qt.platform.os === "windows" && profile.runAsAdmin && !isElevated) {
+            const targetCmd = command || profile.command;
+            const dir = startupDirectory(directory, targetCmd, profile);
+            if (WindowHub.launchElevated(profile.id, dir, command || "", window)) {
+                if (tabs.count === 0) {
+                    sessionEnded = true;
+                    finishClosing();
+                }
+                return;
+            }
+            if (tabs.count > 0)
+                return;
+        }
         if (session || command || sshInfo)
             pendingSessions[nextUid] = { session: session || null, command: command || "", sshInfo: sshInfo || null };
         tabs.append({ uid: nextUid++, title: "", titleShort: "", titleShortest: "", tooltip: "",
-                      customTitle: "", directory: directory, profile: profileId || defaultProfileId,
+                      customTitle: "", directory: directory, profile: resolvedProfileId,
                       bell: false, zoomed: false, attention: false });
         tabBar.currentIndex = tabs.count - 1;
     }
@@ -1376,11 +1410,13 @@ ApplicationWindow {
                 saveGeometry();
                 sessionEnded = true;
                 // The last terminal was closed on purpose: start fresh next time, or with the
-                // other windows' tabs.
-                if (otherWindows().length === 0)
-                    settings.setValue("lastSession", "");
-                else
-                    saveSession();
+                // other windows' tabs. Elevated admin launches leave the normal session alone.
+                if (!elevatedLaunch && !isElevated) {
+                    if (otherWindows().length === 0)
+                        settings.setValue("lastSession", "");
+                    else
+                        saveSession();
+                }
                 finishClosing();
             }
             else {
@@ -1539,6 +1575,8 @@ ApplicationWindow {
 
     // Save the tabs of all open windows (but not those of closed ones, see onClosing).
     function saveSession() {
+        if (elevatedLaunch || isElevated)
+            return;
         if (!settings.restoreSession) {
             settings.setValue("lastSession", "");
             return;
@@ -1813,12 +1851,16 @@ ApplicationWindow {
                 settings.tabTitleFormat = "%d : %p";
             settings.tabTitleFormatMigrated = true;
         }
+        // Load profiles and shortcuts up front so startup tabs know profile settings (e.g. Run as
+        // administrator on Windows) before the first TerminalView is created.
+        if (helperSession)
+            initialize(helperSession);
         if (!primary) {
             // Another window: the size of the window its first tab came from, or the usual one.
             width = Math.max(400, startWidth > 0 ? startWidth : settings.windowWidth);
             height = Math.max(250, startHeight > 0 ? startHeight : settings.windowHeight);
             show();
-        } else if (settings.dropDown && dropDown.setUp(window, settings.dropDownHeight)) {
+        } else if (!elevatedLaunch && settings.dropDown && dropDown.setUp(window, settings.dropDownHeight)) {
             // Drop-down mode: the window's place and size come from the screen.
             dropDownMode = true;
             if (!dropDown.setShortcut(settings.dropDownShortcut))
@@ -1884,6 +1926,14 @@ ApplicationWindow {
     readonly property bool kdeStyle: WindowHub.styleName() === "org.kde.desktop"
     function escapeAmpersand(text) {
         return kdeStyle ? text : text.replace(/&/g, "&&");
+    }
+    function profileMenuLabel(profile) {
+        const tags = [];
+        if (Qt.platform.os === "windows" && profile.runAsAdmin)
+            tags.push("Admin");
+        if (profile.id === defaultProfileId)
+            tags.push("default");
+        return escapeAmpersand(profile.name) + (tags.length > 0 ? "  (" + tags.join(", ") + ")" : "");
     }
     // Every tab has the same width (logical pixels), chosen from these in Settings.
     readonly property var tabSizes: [
@@ -2096,7 +2146,7 @@ ApplicationWindow {
                                 else if (tabBar.hoveredIndex === tab.index)
                                     tabBar.hoveredIndex = -1;
                             }
-                            Accessible.name: title
+                            Accessible.name: (Qt.platform.os === "windows" && window.isElevated ? "Administrator: " : "") + title
                             // Faded while dragged out of the bar: dropping it opens a new window.
                             opacity: tabDrag.detaching ? 0.5 : 1
 
@@ -2136,7 +2186,8 @@ ApplicationWindow {
                                     Behavior on border.color { ColorAnimation { duration: 140 } }
 
                                     // Full-width accent indicator along the bottom of the active tab,
-                                    // clipped to a bottom strip so it follows the pill's rounded corners.
+                                    // clipped to a bottom strip so it follows the pill's rounded corners
+                                    // (warm amber when running elevated as Administrator on Windows).
                                     Item {
                                         anchors.left: parent.left
                                         anchors.right: parent.right
@@ -2152,7 +2203,9 @@ ApplicationWindow {
                                             radius: tabPill.radius
                                             width: tab.activeTab ? parent.width : 0
                                             opacity: tab.activeTab ? 1 : 0
-                                            color: window.palette.highlight
+                                            color: (Qt.platform.os === "windows" && window.isElevated)
+                                                   ? (window.darkChrome ? "#f59e0b" : "#d97706")
+                                                   : window.palette.highlight
                                             Behavior on width { NumberAnimation { duration: 160; easing.type: Easing.OutCubic } }
                                             Behavior on opacity { NumberAnimation { duration: 130 } }
                                         }
@@ -2240,6 +2293,45 @@ ApplicationWindow {
                                         font.pixelSize: Math.max(10, tabBar.font.pixelSize > 0 ? tabBar.font.pixelSize - 1 : 11)
                                         opacity: 0.72
                                     }
+
+                                    // Windows Administrator shield indicator on elevated tabs.
+                                    Canvas {
+                                        id: adminShield
+                                        anchors.centerIn: parent
+                                        visible: Qt.platform.os === "windows" && window.isElevated
+                                                 && !tab.bell && !tab.attention && !tab.zoomed
+                                        width: 13
+                                        height: 14
+                                        readonly property color shieldColor: window.darkChrome ? "#fbbf24" : "#b45309"
+                                        onShieldColorChanged: requestPaint()
+                                        onVisibleChanged: if (visible) requestPaint()
+                                        onPaint: {
+                                            const ctx = getContext("2d");
+                                            ctx.clearRect(0, 0, width, height);
+                                            ctx.beginPath();
+                                            ctx.moveTo(width / 2, 1);
+                                            ctx.lineTo(width - 1.2, 3.2);
+                                            ctx.lineTo(width - 1.2, 7.2);
+                                            ctx.quadraticCurveTo(width - 1.2, 11.0, width / 2, height - 1);
+                                            ctx.quadraticCurveTo(1.2, 11.0, 1.2, 7.2);
+                                            ctx.lineTo(1.2, 3.2);
+                                            ctx.closePath();
+                                            ctx.fillStyle = Qt.rgba(shieldColor.r, shieldColor.g, shieldColor.b,
+                                                                    window.darkChrome ? 0.24 : 0.16);
+                                            ctx.fill();
+                                            ctx.lineWidth = 1.3;
+                                            ctx.strokeStyle = shieldColor;
+                                            ctx.stroke();
+                                            ctx.beginPath();
+                                            ctx.moveTo(width / 2, 3.6);
+                                            ctx.lineTo(width / 2, height - 3.6);
+                                            ctx.lineWidth = 1.1;
+                                            ctx.strokeStyle = Qt.rgba(shieldColor.r, shieldColor.g, shieldColor.b, 0.75);
+                                            ctx.stroke();
+                                        }
+                                        opacity: tab.activeTab ? 1.0 : (tab.hovered ? 0.90 : 0.72)
+                                        Behavior on opacity { NumberAnimation { duration: 120 } }
+                                    }
                                 }
 
                                 // The title is drawn as a plain label rather than the button text: the KDE
@@ -2312,10 +2404,12 @@ ApplicationWindow {
                                 }
                             }
 
-                            ToolTip.visible: hovered && (tab.tooltip !== ""
-                                                         && (tab.tooltip !== tabLabel.text || tabLabel.truncated))
+                            ToolTip.visible: hovered && ((Qt.platform.os === "windows" && window.isElevated)
+                                                         || (tab.tooltip !== ""
+                                                             && (tab.tooltip !== tabLabel.text || tabLabel.truncated)))
                             ToolTip.delay: 600
-                            ToolTip.text: tab.tooltip !== "" ? tab.tooltip : tab.title
+                            ToolTip.text: (Qt.platform.os === "windows" && window.isElevated ? "Administrator — " : "")
+                                          + (tab.tooltip !== "" ? tab.tooltip : tab.title)
 
                             // Middle click closes the tab, like in browsers.
                             TapHandler {
@@ -2456,8 +2550,7 @@ ApplicationWindow {
                             model: newTabMenu.loaded ? window.profiles : []
                             delegate: MenuItem {
                                 required property var modelData
-                                text: window.escapeAmpersand(modelData.name)
-                                      + (modelData.id === window.defaultProfileId ? "  (default)" : "")
+                                text: window.profileMenuLabel(modelData)
                                 icon.name: "utilities-terminal"
                                 onTriggered: {
                                     const profileId = modelData.id;
@@ -2467,6 +2560,33 @@ ApplicationWindow {
                         }
                     }
                 }
+            }
+
+            // Subtle Administrator badge when the window is running elevated on Windows.
+            Rectangle {
+                visible: window.isElevated
+                Layout.alignment: Qt.AlignVCenter
+                Layout.rightMargin: 6
+                implicitWidth: adminBadgeLabel.implicitWidth + 14
+                implicitHeight: Math.min(window.header.contentHeight - 4, 22)
+                radius: height / 2
+                color: window.darkChrome ? Qt.rgba(0.96, 0.62, 0.04, 0.20) : Qt.rgba(0.85, 0.47, 0.02, 0.14)
+                border.width: 1
+                border.color: window.darkChrome ? Qt.rgba(0.96, 0.62, 0.04, 0.45) : Qt.rgba(0.75, 0.38, 0.02, 0.32)
+
+                Label {
+                    id: adminBadgeLabel
+                    anchors.centerIn: parent
+                    text: "Admin"
+                    font.pixelSize: 11
+                    font.weight: Font.Medium
+                    color: window.darkChrome ? "#fbbf24" : "#9a3412"
+                }
+
+                HoverHandler { id: adminBadgeHover }
+                ToolTip.visible: adminBadgeHover.hovered
+                ToolTip.delay: 400
+                ToolTip.text: "Running as Administrator"
             }
 
             ToolButton {
@@ -3852,6 +3972,11 @@ ApplicationWindow {
             if (where === "split" && window.currentPane) {
                 window.splitPane(window.currentPane, Qt.Horizontal, "", info.profileId, null, info.command, sshInfo);
             } else if (where === "window") {
+                const targetProfile = window.profileById(info.profileId);
+                if (Qt.platform.os === "windows" && targetProfile.runAsAdmin && !window.isElevated) {
+                    WindowHub.launchElevated(targetProfile.id, "", info.command, window);
+                    return;
+                }
                 WindowHub.openWindow({
                     startTabs: [{
                         tree: { directory: "", profile: info.profileId, command: info.command, sshInfo: sshInfo }
@@ -5380,8 +5505,7 @@ ApplicationWindow {
                 model: contextMenu.loaded ? window.profiles : []
                 delegate: MenuItem {
                     required property var modelData
-                    text: window.escapeAmpersand(modelData.name)
-                          + (modelData.id === window.defaultProfileId ? "  (default)" : "")
+                    text: window.profileMenuLabel(modelData)
                     icon.name: "utilities-terminal"
                     onTriggered: {
                         const profileId = modelData.id;
@@ -5858,7 +5982,7 @@ ApplicationWindow {
               keywords: "scrolling scrollback history lines unlimited memory output wheel "
                         + "bell beep sound flash visual attention notification" },
             { group: "Terminal", name: "Command", icon: "run-build", page: 7,
-              keywords: "shell program command login folder directory start working home" }
+              keywords: "shell program command login folder directory start working home administrator admin elevate elevated uac" }
         ]
         // The page shown on the right.
         property int currentPage: 0
@@ -6014,6 +6138,7 @@ ApplicationWindow {
             scrollOnOutputBox.checked = profile.scrollOnOutput;
             wheelLinesBox.value = profile.wheelLines;
             commandField.text = profile.command;
+            runAsAdminBox.checked = !!profile.runAsAdmin;
             dirLaunchRadio.checked = profile.startDirectory === "launch";
             dirHomeRadio.checked = profile.startDirectory === "home";
             dirCustomRadio.checked = profile.startDirectory === "custom";
@@ -6048,6 +6173,7 @@ ApplicationWindow {
                 scrollOnOutput: scrollOnOutputBox.checked,
                 wheelLines: wheelLinesBox.value,
                 command: commandField.text.trim(),
+                runAsAdmin: runAsAdminBox.checked,
                 startDirectory: dirHomeRadio.checked ? "home" : dirCustomRadio.checked ? "custom" : "launch",
                 customDirectory: customDirField.text.trim(),
                 bellMode: bellModes[bellBox.currentIndex],
@@ -6123,7 +6249,8 @@ ApplicationWindow {
                                                    : (session ? session.defaultFontFamily() : "Default font");
             return font + " " + profile.fontSize + " pt  ·  " + (theme ? theme.name : profile.theme)
                    + "  ·  " + (profile.command !== "" ? profile.command
-                                                       : Qt.platform.os === "windows" ? "PowerShell" : "login shell");
+                                                       : Qt.platform.os === "windows" ? "PowerShell" : "login shell")
+                   + (Qt.platform.os === "windows" && profile.runAsAdmin ? "  ·  Administrator" : "");
         }
 
         // "Defaults": put every application setting and the edited profile back to the defaults
@@ -8123,6 +8250,18 @@ ApplicationWindow {
                                     + "e.g. “cmd”, “wsl”, “wsl -d Ubuntu” or “ssh my-server”. Applies to new tabs."
                                   : "Leave empty to run your login shell. Anything else runs through /bin/sh, "
                                     + "e.g. “fish”, “tmux new -A -s main” or “ssh my-server”. Applies to new tabs."
+                        }
+                        Item { implicitWidth: 1; visible: Qt.platform.os === "windows" }
+                        CheckBox {
+                            id: runAsAdminBox
+                            visible: Qt.platform.os === "windows"
+                            text: "Run as administrator"
+                        }
+                        Item { implicitWidth: 1; visible: Qt.platform.os === "windows" }
+                        FieldHint {
+                            visible: Qt.platform.os === "windows"
+                            text: "Opens this profile in an elevated Tenebraetermy window (Windows UAC prompt). "
+                                  + "Inside an already elevated window, new tabs open directly as administrator."
                         }
 
                         SectionHeader { text: "Working Folder" }

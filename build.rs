@@ -302,9 +302,11 @@ fn main() {
     };
     if windows {
         // RegisterHotKey (drop-down mode's shortcut, cpp/dropdown.cpp), the app id (cpp/app.h),
-        // and DwmSetWindowAttribute (blur/acrylic backdrop, cpp/windowhub.cpp).
+        // ShellExecuteExW / OpenProcessToken (run as administrator, cpp/windowhub.cpp), and
+        // DwmSetWindowAttribute (blur/acrylic backdrop, cpp/windowhub.cpp).
         println!("cargo::rustc-link-lib=user32");
         println!("cargo::rustc-link-lib=shell32");
+        println!("cargo::rustc-link-lib=advapi32");
         println!("cargo::rustc-link-lib=dwmapi");
     }
     let builder = builder
