@@ -1,7 +1,7 @@
 %global debug_package %{nil}
 
 Name:           tenebraetermy
-Version:        0.2.5
+Version:        0.2.6
 Release:        1%{?dist}
 Summary:        GPU-accelerated terminal emulator (Qt Quick, KDE Frameworks 6, Rust)
 License:        GPL-3.0-or-later
@@ -94,6 +94,9 @@ done
 %{_datadir}/%{name}/
 
 %changelog
+* Thu Dec 31 2026 Tenebraetermy Contributors <https://github.com/tenebraemiles/tenebraetermy> - 0.2.6-1
+- Keep current folder names readable in tab titles, center tab labels optically, and span the active tab accent line across the full tab width
+
 * Wed Dec 30 2026 Tenebraetermy Contributors <https://github.com/tenebraemiles/tenebraetermy> - 0.2.5-1
 - Modernize tab bar design, adopt KDE Konsole tab naming and path abbreviation, fix Windows WSL-to-PowerShell home folder handling, and add Git Bash, cmd.exe, and remote SSH current-path tracking
 
