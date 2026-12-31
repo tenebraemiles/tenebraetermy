@@ -107,6 +107,11 @@ What's different on Windows:
   Git Bash and each WSL distribution.
 - Each WSL distribution gets a profile of its own (e.g. "Ubuntu (WSL)") the first time it's
   found, as in Windows Terminal; a profile you delete isn't made again.
+- Any profile can be configured to **Run as administrator** (Settings → Command). Opening an
+  administrator profile from a standard window launches an elevated Tenebraetermy window via
+  Windows UAC; inside an elevated window, tabs open directly as administrator with a shield
+  indicator on each tab, an amber active-tab accent, an `Admin` badge, and an `Administrator:`
+  window title.
 - The look is Windows 11's (Qt's FluentWinUI3 style), light or dark with the system, with Breeze
   icons built in. Rendering uses Direct3D 11, and background blur uses native Windows DWM
   Acrylic/Blur-Behind when enabled.
@@ -302,8 +307,9 @@ in a terminal's right-click menu jumps straight here with that terminal's profil
   **Scrolling**: jump to the bottom on new output, mouse wheel speed; **Bell**: system bell sound
   (your desktop's bell), a line flashing around the terminal, both, or nothing, and marking the tab
   and asking for attention when a bell rings in the background (with a **Test Bell** button)
-- **Command** — command to run instead of the login shell; starting folder (where Tenebraetermy
-  was started, home, or a chosen folder)
+- **Command** — command to run instead of the login shell; **Run as administrator** (Windows, opens
+  in an elevated window via UAC); starting folder (where Tenebraetermy was started, home, or a
+  chosen folder)
 
 Application settings apply to all tabs and are saved in
 `~/.config/tenebraetermy/tenebraetermy.conf`; profiles are saved one per file in

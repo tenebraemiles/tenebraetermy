@@ -34,11 +34,93 @@
 #endif
 #include <windows.h>
 #include <dwmapi.h>
+#include <shellapi.h>
+#include <string>
 
 namespace {
 constexpr DWORD kDwmwaSystemBackdropType = 38;
 constexpr int kDwmsbtNone = 1;
 constexpr int kDwmsbtTransientWindow = 3; // Acrylic backdrop on Windows 11 22H2+
+
+QString quoteWindowsArg(const QString &arg)
+{
+    if (!arg.isEmpty() && !arg.contains(QLatin1Char(' ')) && !arg.contains(QLatin1Char('\t'))
+        && !arg.contains(QLatin1Char('"'))) {
+        return arg;
+    }
+    QString out;
+    out.reserve(arg.size() + 2);
+    out.append(QLatin1Char('"'));
+    int backslashes = 0;
+    for (const QChar ch : arg) {
+        if (ch == QLatin1Char('\\')) {
+            ++backslashes;
+        } else if (ch == QLatin1Char('"')) {
+            out.append(QString(backslashes * 2 + 1, QLatin1Char('\\')));
+            backslashes = 0;
+            out.append(QLatin1Char('"'));
+        } else {
+            if (backslashes > 0) {
+                out.append(QString(backslashes, QLatin1Char('\\')));
+                backslashes = 0;
+            }
+            out.append(ch);
+        }
+    }
+    if (backslashes > 0)
+        out.append(QString(backslashes * 2, QLatin1Char('\\')));
+    out.append(QLatin1Char('"'));
+    return out;
+}
+
+QString currentExecutablePath()
+{
+    std::wstring buf(MAX_PATH, L'\0');
+    for (;;) {
+        const DWORD len = GetModuleFileNameW(nullptr, buf.data(), static_cast<DWORD>(buf.size()));
+        if (len == 0)
+            return {};
+        if (len < buf.size() - 1) {
+            buf.resize(len);
+            return QString::fromStdWString(buf);
+        }
+        buf.resize(buf.size() * 2);
+    }
+}
+
+bool queryWindowsElevated()
+{
+    HANDLE token = nullptr;
+    if (!OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &token))
+        return false;
+    TOKEN_ELEVATION elevation{};
+    DWORD size = 0;
+    const BOOL ok = GetTokenInformation(token, TokenElevation, &elevation, sizeof(elevation), &size);
+    CloseHandle(token);
+    return ok && elevation.TokenIsElevated != 0;
+}
+
+QVariantMap parseWindowsLaunchArgs()
+{
+    QVariantMap out{{QStringLiteral("hasProfile"), false}};
+    int argc = 0;
+    LPWSTR *argv = CommandLineToArgvW(GetCommandLineW(), &argc);
+    if (!argv)
+        return out;
+    for (int i = 1; i < argc; ++i) {
+        const QString arg = QString::fromWCharArray(argv[i]);
+        if (arg == QStringLiteral("--profile") && i + 1 < argc) {
+            out.insert(QStringLiteral("profile"), QString::fromWCharArray(argv[++i]));
+            out.insert(QStringLiteral("hasProfile"), true);
+        } else if (arg == QStringLiteral("--directory") && i + 1 < argc) {
+            out.insert(QStringLiteral("directory"), QString::fromWCharArray(argv[++i]));
+        } else if (arg == QStringLiteral("--command") && i + 1 < argc) {
+            out.insert(QStringLiteral("command"), QString::fromWCharArray(argv[++i]));
+        }
+    }
+    LocalFree(argv);
+    return out;
+}
 
 struct WinAccentPolicy {
     int accentState;
@@ -391,4 +473,81 @@ QVariantMap WindowHub::validateBackgroundImage(const QString &pathOrUrl) const
         {QStringLiteral("width"), size.width()},
         {QStringLiteral("height"), size.height()},
     };
+}
+
+bool WindowHub::isElevated() const
+{
+#ifdef Q_OS_WIN
+    static const bool elevated = queryWindowsElevated();
+    return elevated;
+#else
+    return false;
+#endif
+}
+
+QVariantMap WindowHub::launchOptions() const
+{
+#ifdef Q_OS_WIN
+    static const QVariantMap options = parseWindowsLaunchArgs();
+    return options;
+#else
+    return {{QStringLiteral("hasProfile"), false}};
+#endif
+}
+
+bool WindowHub::launchElevated(const QString &profileId,
+                               const QString &directory,
+                               const QString &command,
+                               QObject *parentWindow) const
+{
+#ifdef Q_OS_WIN
+    const QString exe = currentExecutablePath();
+    if (exe.isEmpty())
+        return false;
+
+    QStringList parts;
+    parts << QStringLiteral("--profile") << quoteWindowsArg(profileId);
+    const QString trimmedDir = directory.trimmed();
+    if (!trimmedDir.isEmpty())
+        parts << QStringLiteral("--directory") << quoteWindowsArg(trimmedDir);
+    const QString trimmedCmd = command.trimmed();
+    if (!trimmedCmd.isEmpty())
+        parts << QStringLiteral("--command") << quoteWindowsArg(trimmedCmd);
+
+    const std::wstring exeWide = exe.toStdWString();
+    const std::wstring paramsWide = parts.join(QLatin1Char(' ')).toStdWString();
+    std::wstring dirWide;
+    if (!trimmedDir.isEmpty() && !trimmedDir.startsWith(QLatin1Char('/'))
+        && QFileInfo(trimmedDir).isDir()) {
+        dirWide = trimmedDir.toStdWString();
+    }
+
+    HWND hwnd = nullptr;
+    if (auto *win = qobject_cast<QWindow *>(parentWindow))
+        hwnd = reinterpret_cast<HWND>(win->winId());
+
+    SHELLEXECUTEINFOW sei{};
+    sei.cbSize = sizeof(sei);
+    sei.fMask = SEE_MASK_NOASYNC;
+    sei.hwnd = hwnd;
+    sei.lpVerb = L"runas";
+    sei.lpFile = exeWide.c_str();
+    sei.lpParameters = paramsWide.c_str();
+    sei.lpDirectory = dirWide.empty() ? nullptr : dirWide.c_str();
+    sei.nShow = SW_SHOWNORMAL;
+
+    if (!ShellExecuteExW(&sei)) {
+        const DWORD err = GetLastError();
+        if (err != ERROR_CANCELLED)
+            qWarning() << "Failed to launch elevated Tenebraetermy instance, Win32 error:" << err;
+        return false;
+    }
+    return true;
+#else
+    Q_UNUSED(profileId);
+    Q_UNUSED(directory);
+    Q_UNUSED(command);
+    Q_UNUSED(parentWindow);
+    return false;
+#endif
 }
