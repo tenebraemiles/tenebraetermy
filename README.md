@@ -246,12 +246,13 @@ foot, Ghostty):
   borderless inactive tabs with subtle dividers, crisp vector `×`/`+` buttons, and status dots for
   bells and notifications), always shown or only with several tabs. Tab titles follow KDE Konsole's
   naming scheme by default (`%d : %p`, e.g. `~ : bash`, `tenebraetermy : pwsh`,
-  `tenebraetermy/s : vim`, `nginx : dev server`), with placeholders `%d` (Konsole-style shortened
+  `tenebraetermy/src : vim`, `nginx : dev server`), with placeholders `%d` (Konsole-style shortened
   folder name), `%D` (full folder path, `~` for home), `%p` (program running or SSH server name),
-  `%t` (title set by the shell), `%n` (tab number), and presets. Long paths use KDE Konsole's
-  directory abbreviation (`~/projects/tenebraetermy/src` → `~/p/tenebraetermy/s` →
-  `tenebraetermy/s`, shortening common folders like `src`, `build`, `tests` while keeping the
-  parent project name intact); hover a tab to see the full path. Remote SSH tabs also track the
+  `%t` (title set by the shell), `%n` (tab number), and presets. Long paths use smart
+  directory abbreviation (`~/projects/tenebraetermy/src` → `~/p/tenebraetermy/src` →
+  `tenebraetermy/src`, keeping common folders like `src`, `scripts`, `build`, and `tests` readable
+  alongside their parent project name and compacting further only when tabs narrow); hover a tab to
+  see the full path. Remote SSH tabs also track the
   remote server's current path (via remote OSC 7 or OSC 0/2 titles) without leaking remote paths
   into new local tabs. All tabs have the same size: five widths from **Extra narrow** to
   **Extra wide** and five heights from **Extra short** to **Extra tall** (**Normal** by default,

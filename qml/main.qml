@@ -1143,9 +1143,9 @@ ApplicationWindow {
         return "";
     }
 
-    // Common directory names that KDE Konsole's ProcessInfo::formatShortDir shortens to their
-    // first character while keeping the parent folder name intact (e.g. tenebraetermy/src ->
-    // tenebraetermy/s, tenebraetermy/src/tests -> tenebraetermy/s/t).
+    // Common directory names that need their parent folder for context in tab titles (e.g.
+    // ~/Projects/rust/git/tenebraetermy/scripts -> tenebraetermy/scripts instead of just scripts,
+    // and ~/Projects/tenebraetermy/src/tests -> tenebraetermy/s/tests).
     readonly property var konsoleCommonDirNames: ({
         "src": true, "build": true, "include": true, "lib": true, "lib64": true,
         "bin": true, "sbin": true, "doc": true, "docs": true, "test": true, "tests": true,
@@ -1165,11 +1165,13 @@ ApplicationWindow {
         return chars.slice(0, part.startsWith(".") ? 2 : 1).join("");
     }
 
-    // KDE Konsole's ProcessInfo::formatShortDir: walk backwards from the deepest folder,
-    // shortening common directory names (src, build, tests, ...) to their first letter until a
-    // meaningful parent directory is reached (e.g. ~/Projects/tenebraetermy/src -> tenebraetermy/s,
-    // ~/Projects/tenebraetermy/src/tests -> tenebraetermy/s/t, ~/Projects/tenebraetermy -> tenebraetermy).
-    function konsoleShortDir(path) {
+    // Short folder name for `%d`: keeps the current directory name readable, and when it is a
+    // generic name (scripts, src, build, tests, ...) includes the meaningful parent folder for
+    // context, progressively shortening if a tab is very narrow:
+    //   level 0  tenebraetermy/scripts   (or tenebraetermy/s/tests; ~/Projects/tenebraetermy -> tenebraetermy)
+    //   level 1  t/scripts               (parent abbreviated when tab is crowded)
+    //   level 2  scripts                 (deepest folder name when tab is very narrow)
+    function konsoleShortDir(path, level) {
         path = normalizePath(path);
         if (path === "" || path === "~" || path === "/")
             return path;
@@ -1177,21 +1179,25 @@ ApplicationWindow {
         if (sep === "\\" && /^[A-Za-z]:\\$/.test(path))
             return path;
         const parts = path.split(sep);
-        let i = parts.length - 1;
-        const tail = [];
-        while (i > 0 && parts[i - 1] !== "" && konsoleCommonDirNames[parts[i].toLowerCase()]) {
-            tail.unshift(abbreviateSegment(parts[i]));
-            --i;
-        }
-        tail.unshift(parts[i]);
-        return tail.join(sep);
+        const last = parts.length - 1;
+        if ((level || 0) >= 2)
+            return parts[last];
+        let anchor = last;
+        while (anchor > 0 && parts[anchor - 1] !== "" && konsoleCommonDirNames[parts[anchor].toLowerCase()])
+            --anchor;
+        if (anchor === last)
+            return parts[last];
+        const out = [(level || 0) >= 1 ? abbreviateSegment(parts[anchor]) : parts[anchor]];
+        for (let i = anchor + 1; i < last; ++i)
+            out.push(abbreviateSegment(parts[i]));
+        out.push(parts[last]);
+        return out.join(sep);
     }
 
-    // A path made shorter, for tabs that are too narrow for the whole title:
-    //   level 0  ~/Projects/rust/tenebraetermy/src   (the whole path)
-    //   level 1  ~/P/r/tenebraetermy/s               (ancestor folders shortened to 1 char / .x,
-    //                                                 keeping Konsole's meaningful folder anchor)
-    //   level 2  tenebraetermy/s                     (KDE Konsole's ProcessInfo::formatShortDir)
+    // A path made shorter, for tabs that are too narrow for the whole title (`%D`):
+    //   level 0  ~/Projects/rust/git/tenebraetermy/scripts   (the whole path)
+    //   level 1  ~/P/r/g/tenebraetermy/scripts               (ancestors abbreviated; parent + current kept)
+    //   level 2  tenebraetermy/scripts                       (short folder with parent context)
     function abbreviatePath(path, level) {
         path = normalizePath(path);
         if (level <= 0 || path === "" || path === "~" || path === "/")
@@ -1200,18 +1206,16 @@ ApplicationWindow {
         if (sep === "\\" && /^[A-Za-z]:\\$/.test(path))
             return path;
         if (level >= 2)
-            return konsoleShortDir(path);
+            return konsoleShortDir(path, 0);
         const parts = path.split(sep);
-        if (parts.length <= 2) {
-            if (parts.length === 2 && parts[0] !== "" && konsoleCommonDirNames[parts[1].toLowerCase()])
-                return parts[0] + sep + abbreviateSegment(parts[1]);
+        const last = parts.length - 1;
+        if (parts.length <= 2)
             return path;
-        }
-        let anchor = parts.length - 1;
+        let anchor = last;
         while (anchor > 0 && parts[anchor - 1] !== "" && konsoleCommonDirNames[parts[anchor].toLowerCase()])
             --anchor;
         return parts.map((part, i) => {
-            if (i === anchor || part === "" || part === "~" || /^[A-Za-z]:$/.test(part))
+            if (i === anchor || i === last || part === "" || part === "~" || /^[A-Za-z]:$/.test(part))
                 return part;
             return abbreviateSegment(part);
         }).join(sep);
@@ -1285,7 +1289,7 @@ ApplicationWindow {
                 return "";
             if (code === "D")
                 return abbreviatePath(path, level || 0);
-            return konsoleShortDir(path);
+            return konsoleShortDir(path, level || 0);
         }
     }
 
@@ -2131,19 +2135,27 @@ ApplicationWindow {
                                     Behavior on color { ColorAnimation { duration: 140 } }
                                     Behavior on border.color { ColorAnimation { duration: 140 } }
 
-                                    // Sleek accent indicator pill on the active tab.
-                                    Rectangle {
-                                        id: activeAccent
+                                    // Full-width accent indicator along the bottom of the active tab,
+                                    // clipped to a bottom strip so it follows the pill's rounded corners.
+                                    Item {
+                                        anchors.left: parent.left
+                                        anchors.right: parent.right
                                         anchors.bottom: parent.bottom
-                                        anchors.bottomMargin: 1
-                                        anchors.horizontalCenter: parent.horizontalCenter
-                                        height: 2.5
-                                        radius: 1.25
-                                        width: tab.activeTab ? Math.min(Math.max(18, parent.width - 28), 44) : 0
-                                        opacity: tab.activeTab ? 1 : 0
-                                        color: window.palette.highlight
-                                        Behavior on width { NumberAnimation { duration: 160; easing.type: Easing.OutCubic } }
-                                        Behavior on opacity { NumberAnimation { duration: 130 } }
+                                        height: 3
+                                        clip: true
+
+                                        Rectangle {
+                                            id: activeAccent
+                                            anchors.bottom: parent.bottom
+                                            anchors.horizontalCenter: parent.horizontalCenter
+                                            height: tabPill.radius * 2
+                                            radius: tabPill.radius
+                                            width: tab.activeTab ? parent.width : 0
+                                            opacity: tab.activeTab ? 1 : 0
+                                            color: window.palette.highlight
+                                            Behavior on width { NumberAnimation { duration: 160; easing.type: Easing.OutCubic } }
+                                            Behavior on opacity { NumberAnimation { duration: 130 } }
+                                        }
                                     }
                                 }
 
@@ -2175,49 +2187,59 @@ ApplicationWindow {
                             RowLayout {
                                 anchors.left: parent.left
                                 anchors.right: parent.right
-                                anchors.leftMargin: 11
+                                anchors.leftMargin: 7
                                 anchors.rightMargin: 7
                                 anchors.verticalCenter: parent.verticalCenter
                                 anchors.verticalCenterOffset: tabShape.verticalOffset
                                 spacing: 6
 
-                                // Background bell indicator (warm dot with subtle halo).
+                                // Left badge slot matching closeButton's width so the tab title
+                                // stays optically centered inside the tab surface.
                                 Item {
-                                    visible: tab.bell
-                                    implicitWidth: 10
-                                    implicitHeight: 10
-                                    Rectangle {
+                                    implicitWidth: closeButton.buttonSize
+                                    implicitHeight: closeButton.buttonSize
+
+                                    // Background bell indicator (warm dot with subtle halo).
+                                    Item {
                                         anchors.centerIn: parent
+                                        visible: tab.bell
                                         width: 10
                                         height: 10
-                                        radius: 5
-                                        color: "#f59e0b"
-                                        opacity: 0.24
+                                        Rectangle {
+                                            anchors.centerIn: parent
+                                            width: 10
+                                            height: 10
+                                            radius: 5
+                                            color: "#f59e0b"
+                                            opacity: 0.24
+                                        }
+                                        Rectangle {
+                                            anchors.centerIn: parent
+                                            width: 6
+                                            height: 6
+                                            radius: 3
+                                            color: "#f59e0b"
+                                        }
                                     }
+
+                                    // Background attention / notification dot.
                                     Rectangle {
                                         anchors.centerIn: parent
+                                        visible: tab.attention && !tab.bell
                                         width: 6
                                         height: 6
                                         radius: 3
-                                        color: "#f59e0b"
+                                        color: window.palette.highlight
                                     }
-                                }
 
-                                // Background attention / notification dot.
-                                Rectangle {
-                                    visible: tab.attention && !tab.bell
-                                    implicitWidth: 6
-                                    implicitHeight: 6
-                                    radius: 3
-                                    color: window.palette.highlight
-                                }
-
-                                // Zoomed pane badge.
-                                Label {
-                                    visible: tab.zoomed
-                                    text: "⤢"
-                                    font.pixelSize: Math.max(10, tabBar.font.pixelSize > 0 ? tabBar.font.pixelSize - 1 : 11)
-                                    opacity: 0.72
+                                    // Zoomed pane badge.
+                                    Label {
+                                        anchors.centerIn: parent
+                                        visible: tab.zoomed && !tab.bell && !tab.attention
+                                        text: "⤢"
+                                        font.pixelSize: Math.max(10, tabBar.font.pixelSize > 0 ? tabBar.font.pixelSize - 1 : 11)
+                                        opacity: 0.72
+                                    }
                                 }
 
                                 // The title is drawn as a plain label rather than the button text: the KDE
@@ -2231,7 +2253,7 @@ ApplicationWindow {
                                           ?? tab.titleShortest
                                     font.weight: tab.activeTab ? Font.Medium : Font.Normal
                                     elide: Text.ElideRight
-                                    horizontalAlignment: Text.AlignLeft
+                                    horizontalAlignment: Text.AlignHCenter
                                     opacity: tab.activeTab ? 1 : (tab.hovered ? 0.90 : 0.68)
                                     Behavior on opacity { NumberAnimation { duration: 120 } }
                                 }
@@ -4736,7 +4758,7 @@ ApplicationWindow {
                     // tab when the full one doesn't fit.
                     const lookups = {};
                     const full = window.tabTitle(template, activePane, index + 1, 0, lookups);
-                    const titles = /%D/.test(template)
+                    const titles = /%[dD]/.test(template)
                         ? [full, window.tabTitle(template, activePane, index + 1, 1, lookups),
                            window.tabTitle(template, activePane, index + 1, 2, lookups)]
                         : [full, full, full];
