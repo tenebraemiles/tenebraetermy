@@ -1,7 +1,7 @@
 %global debug_package %{nil}
 
 Name:           tenebraetermy
-Version:        0.2.9
+Version:        0.2.10
 Release:        1%{?dist}
 Summary:        GPU-accelerated terminal emulator (Qt Quick, KDE Frameworks 6, Rust)
 License:        GPL-3.0-or-later
@@ -94,6 +94,9 @@ done
 %{_datadir}/%{name}/
 
 %changelog
+* Fri Jan 01 2027 Tenebraetermy Contributors <https://github.com/tenebraemiles/tenebraetermy> - 0.2.10-1
+- Guard cosmic-text shaping against empty font databases in fontless build environments
+
 * Fri Jan 01 2027 Tenebraetermy Contributors <https://github.com/tenebraemiles/tenebraetermy> - 0.2.9-1
 - Fix font shaping pool unit test when building in minimal containers without system fonts
 
