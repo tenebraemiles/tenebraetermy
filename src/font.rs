@@ -1271,12 +1271,21 @@ mod tests {
     fn shared_shaping_pool_hydrates_new_tabs() {
         let mut first = Fonts::new("", 16.0);
         let mut guard = None;
-        let glyphs = first.shape('M', None, FontStyle::Regular, false, &mut guard);
-        assert!(!glyphs.is_empty());
+        let has_glyphs = !first
+            .shape('M', None, FontStyle::Regular, false, &mut guard)
+            .is_empty();
         drop(guard);
 
-        let second = Fonts::new("", 16.0);
+        // Minimal build containers (e.g. archlinux:base-devel) may have no system fonts installed,
+        // so only assert non-empty glyph output when the system font database has faces.
+        if lock_system().db().faces().next().is_some() {
+            assert!(has_glyphs);
+        }
+
         let slot = FontStyle::Regular as usize * 128 + 'M' as usize;
+        assert!(first.ascii_cache[slot].is_some());
+
+        let second = Fonts::new("", 16.0);
         assert!(
             second.ascii_cache[slot].is_some(),
             "new Fonts instance should hydrate ASCII shaping cache from SHAPING_POOL"
