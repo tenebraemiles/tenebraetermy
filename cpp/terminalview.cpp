@@ -98,6 +98,7 @@ public:
             // device loss / TDR, adapter change, or RDP reconnect).
             resetRhiResources();
             m_rhi = rhi();
+            m_framesInFlight = m_rhi ? qMax(1, m_rhi->resourceLimit(QRhi::FramesInFlight)) : 2;
             if (rhiChanged) {
                 m_atlasLost = true;
                 shrinkUploadIndexBuffer(m_maskUploads);
@@ -122,6 +123,7 @@ public:
 
             m_instances.reset(m_rhi->newBuffer(QRhiBuffer::Dynamic, QRhiBuffer::VertexBuffer, 4096 * kInstanceStride));
             if (!m_instances->create()) { failInit("instance vertex buffer"); return; }
+            m_instanceUploadFrames = m_framesInFlight;
 
             m_uniforms.reset(m_rhi->newBuffer(QRhiBuffer::Dynamic, QRhiBuffer::UniformBuffer, kUniformSize));
             if (!m_uniforms->create()) { failInit("uniform buffer"); return; }
@@ -221,9 +223,14 @@ public:
         m_maskAtlasGen = maskGen;
         m_colorAtlasGen = colorGen;
 
-        auto instances = session->frameInstances();
-        m_instanceData.assign(instances.begin(), instances.end());
-        m_instanceCount = session->frameInstanceCount();
+        const quint64 frameGen = session->frameGeneration();
+        if (resetUploads || frameGen == 0 || frameGen != m_lastFrameGen) {
+            auto instances = session->frameInstances();
+            m_instanceData.assign(instances.begin(), instances.end());
+            m_instanceCount = session->frameInstanceCount();
+            m_lastFrameGen = frameGen;
+            m_instanceUploadFrames = m_framesInFlight;
+        }
 
         // Append rather than overwrite if an earlier synchronize() wasn't followed by render(),
         // so glyph uploads queued by Rust are never silently dropped.
@@ -300,6 +307,7 @@ public:
                 qWarning("tenebraetermy: failed to grow instance buffer");
                 resourcesOk = false;
             }
+            m_instanceUploadFrames = m_framesInFlight;
             m_smallInstanceFrames = 0;
         } else if (m_instances->size() > kMinInstanceBufferBytes && bytes * 4 < m_instances->size()) {
             if (++m_smallInstanceFrames >= 60) {
@@ -313,13 +321,16 @@ public:
                     std::vector<uint8_t> compact(m_instanceData.begin(), m_instanceData.end());
                     m_instanceData.swap(compact);
                 }
+                m_instanceUploadFrames = m_framesInFlight;
                 m_smallInstanceFrames = 0;
             }
         } else {
             m_smallInstanceFrames = 0;
         }
-        if (resourcesOk && bytes)
+        if (resourcesOk && bytes && m_instanceUploadFrames > 0) {
             batch->updateDynamicBuffer(m_instances.get(), 0, bytes, m_instanceData.data());
+            --m_instanceUploadFrames;
+        }
 
         const QSize size = renderTarget()->pixelSize();
         const bool canDraw = resourcesOk && m_pipeline && !m_atlasLost && m_instanceCount > 0 && !size.isEmpty();
@@ -370,6 +381,8 @@ private:
         m_sampleCount = 0;
         m_renderPassDescriptor = nullptr;
         m_smallInstanceFrames = 0;
+        m_lastFrameGen = 0;
+        m_instanceUploadFrames = m_framesInFlight;
     }
 
     static void uploadAtlas(QRhiResourceUpdateBatch *batch, QRhiTexture *tex,
@@ -418,6 +431,9 @@ private:
     int m_wantedColorAtlasSize = 16;
     quint64 m_colorAtlasGen = 0;
     int m_smallInstanceFrames = 0;
+    int m_framesInFlight = 2;
+    int m_instanceUploadFrames = 2;
+    quint64 m_lastFrameGen = 0;
 
     std::vector<uint8_t> m_instanceData;
     quint32 m_instanceCount = 0;

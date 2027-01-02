@@ -1,6 +1,6 @@
 [package]
 name = "tenebraetermy"
-version = "0.2.7"
+version = "0.2.8"
 edition = "2024"
 description = "GPU-accelerated terminal emulator"
 license = "GPL-3.0-or-later"
@@ -34,4 +34,5 @@ cxx-qt-build = { version = "0.10", features = ["link_qt_object_files"] }
 [profile.release]
 lto = "thin"
 codegen-units = 1
+panic = "abort"
 strip = "symbols"

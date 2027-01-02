@@ -102,11 +102,23 @@ pub(crate) struct FrameBuilder {
     pub fonts: Fonts,
     pub atlas: Atlas,
     pub clear_color: Rgb,
-    /// Final instance list: backgrounds, then glyphs, then decorations and cursor.
-    /// While building it holds just the backgrounds; glyphs and overlays are appended when done.
+    /// Monotonic counter incremented whenever `instances` changes, so the C++ renderer skips
+    /// copying and re-uploading unchanged vertex buffers.
+    pub generation: u64,
+    /// Final instance list: backgrounds, then glyphs, then decorations, then cursor.
+    /// While building it holds just the backgrounds; glyphs, overlays and cursor are appended when done.
     pub instances: Vec<Instance>,
     glyphs: Vec<Instance>,
     overlays: Vec<Instance>,
+    /// Instance count before the trailing cursor overlay instances (`instances[cursor_base_len..]`).
+    cursor_base_len: usize,
+    /// Cached cursor overlay instances for O(1) blink toggling.
+    cursor_instances: Vec<Instance>,
+    /// True when toggling cursor visibility only adds/removes `cursor_instances` at the tail of
+    /// `instances` (Beam, Underline, HollowBlock, Hidden, or Block over an empty space cell).
+    cursor_fast_toggle: bool,
+    /// Whether `cursor_instances` are currently appended to `instances`.
+    cursor_shown: bool,
     /// The current cell's glyphs, placed: atlas key and whole-pixel position (reused buffer).
     placed: Vec<(CacheKey, i32, i32)>,
     /// Search matches intersecting the viewport, in grid order.
@@ -128,9 +140,14 @@ impl FrameBuilder {
             fonts: Fonts::new(family, font_px),
             atlas: Atlas::default(),
             clear_color: colors::BACKGROUND,
+            generation: 0,
             instances: Vec::new(),
             glyphs: Vec::new(),
             overlays: Vec::new(),
+            cursor_base_len: 0,
+            cursor_instances: Vec::new(),
+            cursor_fast_toggle: false,
+            cursor_shown: false,
             placed: Vec::new(),
             matches: Vec::new(),
             ligatures: false,
@@ -168,6 +185,10 @@ impl FrameBuilder {
         self.instances = Vec::new();
         self.glyphs = Vec::new();
         self.overlays = Vec::new();
+        self.cursor_base_len = 0;
+        self.cursor_instances = Vec::new();
+        self.cursor_fast_toggle = false;
+        self.cursor_shown = false;
         self.placed = Vec::new();
         self.matches = Vec::new();
         self.ligature_run = String::new();
@@ -175,6 +196,26 @@ impl FrameBuilder {
         self.ligature_cells = HashMap::default();
         self.atlas.clear_and_shrink();
         self.fonts.shrink_caches();
+        self.generation = self.generation.wrapping_add(1).max(1);
+    }
+
+    /// O(1) cursor blink update without locking `Term` or walking the grid.
+    /// Returns `false` when a full `build()` is required (e.g. a filled block cursor over text).
+    pub(crate) fn toggle_cursor(&mut self, visible: bool) -> bool {
+        if !self.cursor_fast_toggle {
+            return false;
+        }
+        self.atlas.clear_uploads();
+        if visible == self.cursor_shown {
+            return true;
+        }
+        self.instances.truncate(self.cursor_base_len);
+        if visible {
+            self.instances.extend_from_slice(&self.cursor_instances);
+        }
+        self.cursor_shown = visible;
+        self.generation = self.generation.wrapping_add(1).max(1);
+        true
     }
 
     /// Raw bytes of the instance list, for upload to a GPU vertex buffer.
@@ -237,6 +278,11 @@ impl FrameBuilder {
         self.matches = matches;
         self.instances.extend_from_slice(&self.glyphs);
         self.instances.extend_from_slice(&self.overlays);
+        self.cursor_base_len = self.instances.len();
+        if self.cursor_shown {
+            self.instances.extend_from_slice(&self.cursor_instances);
+        }
+        self.generation = self.generation.wrapping_add(1).max(1);
     }
 
     /// With ligatures on: find runs of two or more ASCII symbols in the visible rows with identical
@@ -371,12 +417,17 @@ impl FrameBuilder {
         self.instances.clear();
         self.glyphs.clear();
         self.overlays.clear();
+        self.cursor_instances.clear();
+        self.cursor_fast_toggle = false;
+        self.cursor_shown = false;
 
         let m = self.fonts.metrics;
         let max_color_px = (m.height * 1.5).ceil().max(32.0) as u32;
         let content = term.renderable_content();
         let overrides = content.colors;
         let offset = content.display_offset as i32;
+        let screen_lines = term.grid().screen_lines() as i32;
+        let actual_cursor_shape = content.cursor.shape;
         let mut cursor = content.cursor;
         // The "off" phase of a blinking cursor.
         if !cursor_visible {
@@ -384,8 +435,33 @@ impl FrameBuilder {
         }
         let cursor_row = cursor.point.line.0 + offset;
         let cursor_col = cursor.point.column.0;
-        let block_cursor_active = focused && cursor.shape == CursorShape::Block;
         let selection = content.selection;
+        let cursor_on_screen =
+            actual_cursor_shape != CursorShape::Hidden && (0..screen_lines).contains(&cursor_row);
+        let drawn_cursor_shape = if !cursor_on_screen {
+            CursorShape::Hidden
+        } else if focused {
+            actual_cursor_shape
+        } else {
+            CursorShape::HollowBlock
+        };
+        // A filled block cursor sitting on an empty space cell (the common shell prompt case) can
+        // be drawn as a trailing overlay quad so cursor blink toggles in O(1).
+        let blank_block_cursor = drawn_cursor_shape == CursorShape::Block
+            && selection.is_none()
+            && {
+                let cell = &term.grid()[cursor.point];
+                cell.c == ' '
+                    && cell.zerowidth().is_none()
+                    && !cell.flags.intersects(
+                        Flags::WIDE_CHAR
+                            | Flags::WIDE_CHAR_SPACER
+                            | Flags::ALL_UNDERLINES
+                            | Flags::STRIKEOUT,
+                    )
+            };
+        let block_cursor_active =
+            drawn_cursor_shape == CursorShape::Block && cursor_visible && !blank_block_cursor;
 
         let default_bg = palette.indexed(overrides, NamedColor::Background as usize);
         let default_fg = palette.indexed(overrides, NamedColor::Foreground as usize);
@@ -402,6 +478,12 @@ impl FrameBuilder {
             focus,
             system_guard,
         );
+
+        let has_matches = !matches.is_empty();
+        let has_focus = focus.is_some();
+        let has_selection = selection.is_some();
+        let has_link = link.is_some();
+        let any_overlay = has_matches || has_focus || has_selection || has_link;
 
         let mut cursor_width = m.width;
         let mut next_match = 0usize;
@@ -426,14 +508,25 @@ impl FrameBuilder {
             let col = point.column.0;
             let is_cursor = row == cursor_row && col == cursor_col;
 
-            while next_match < matches.len() && *matches[next_match].end() < point {
-                next_match += 1;
-            }
-            let in_match = next_match < matches.len() && *matches[next_match].start() <= point;
-            let is_focus = focus.is_some_and(|f| f.contains(&point));
-            let in_selection =
-                selection.is_some_and(|s| s.contains_cell(&indexed, cursor.point, cursor.shape));
-            let in_link = link.is_some_and(|(start, end)| start <= point && point <= end);
+            let (in_match, is_focus, in_selection, in_link) = if any_overlay {
+                let in_match = if has_matches {
+                    while next_match < matches.len() && *matches[next_match].end() < point {
+                        next_match += 1;
+                    }
+                    next_match < matches.len() && *matches[next_match].start() <= point
+                } else {
+                    false
+                };
+                let is_focus = has_focus && focus.is_some_and(|f| f.contains(&point));
+                let in_selection = has_selection
+                    && selection
+                        .is_some_and(|s| s.contains_cell(&indexed, cursor.point, cursor.shape));
+                let in_link =
+                    has_link && link.is_some_and(|(start, end)| start <= point && point <= end);
+                (in_match, is_focus, in_selection, in_link)
+            } else {
+                (false, false, false, false)
+            };
 
             // Fast path for plain empty space cells (typically 60-90% of a terminal grid).
             if cell.c == ' '
@@ -614,37 +707,49 @@ impl FrameBuilder {
         }
         flush_bg(&mut bg_run, &mut self.instances);
 
-        // Non-block cursors are drawn on top.
-        let screen_lines = term.grid().screen_lines() as i32;
-        if cursor.shape != CursorShape::Hidden && (0..screen_lines).contains(&cursor_row) {
+        // Cursor overlays are built separately so cursor blinking can toggle them in O(1).
+        if drawn_cursor_shape == CursorShape::Hidden {
+            self.cursor_fast_toggle = !has_selection;
+            self.cursor_shown = false;
+        } else {
             let x = pad + cursor_col as f32 * m.width;
             let y = pad + cursor_row as f32 * m.height;
             let thick = (m.stroke * 2.0).max(2.0).min(m.width / 2.0).round();
-            let shape = if focused {
-                cursor.shape
-            } else {
-                CursorShape::HollowBlock
-            };
-            match shape {
+            match drawn_cursor_shape {
                 CursorShape::Beam => {
-                    self.overlays
+                    self.cursor_instances
                         .push(Instance::rect(x, y, thick, m.height, cursor_color));
+                    self.cursor_fast_toggle = !has_selection;
+                    self.cursor_shown = cursor_visible;
                 }
                 CursorShape::Underline => {
                     let r =
                         Instance::rect(x, y + m.height - thick, cursor_width, thick, cursor_color);
-                    self.overlays.push(r);
+                    self.cursor_instances.push(r);
+                    self.cursor_fast_toggle = !has_selection;
+                    self.cursor_shown = cursor_visible;
                 }
                 CursorShape::HollowBlock => {
                     let (w, h, t) = (cursor_width, m.height, m.stroke.max(1.0));
-                    self.overlays.extend([
+                    self.cursor_instances.extend([
                         Instance::rect(x, y, w, t, cursor_color),
                         Instance::rect(x, y + h - t, w, t, cursor_color),
                         Instance::rect(x, y, t, h, cursor_color),
                         Instance::rect(x + w - t, y, t, h, cursor_color),
                     ]);
+                    self.cursor_fast_toggle = !has_selection;
+                    self.cursor_shown = cursor_visible;
                 }
-                CursorShape::Block | CursorShape::Hidden => {}
+                CursorShape::Block if blank_block_cursor => {
+                    self.cursor_instances
+                        .push(Instance::rect(x, y, cursor_width, m.height, cursor_color));
+                    self.cursor_fast_toggle = true;
+                    self.cursor_shown = cursor_visible;
+                }
+                CursorShape::Block | CursorShape::Hidden => {
+                    self.cursor_fast_toggle = false;
+                    self.cursor_shown = false;
+                }
             }
         }
 
@@ -677,6 +782,59 @@ mod tests {
         for v in 0..=2048u16 {
             assert_eq!(f16_to_f32(u16_to_f16(v)), v as f32, "mismatch for {v}");
         }
+    }
+
+    #[test]
+    fn cursor_toggle_fast_path_for_blank_block_and_fallback_over_text() {
+        let mut term = Term::new(
+            Config::default(),
+            &TermSize {
+                columns: 40,
+                lines: 10,
+            },
+            VoidListener,
+        );
+        let mut parser: Processor = Processor::new();
+        parser.advance(&mut term, b"prompt$ ");
+        let palette = Palette::default();
+        let mut frame = FrameBuilder::new("", 16.0);
+
+        // Cursor is on an empty space after "prompt$ ": fast toggle works in O(1).
+        frame.build(
+            &term,
+            &palette,
+            FrameOptions {
+                focused: true,
+                padding: 4.0,
+                cursor_visible: true,
+                search: None,
+                search_focus: None,
+                link: None,
+            },
+        );
+        let on_count = frame.instances.len();
+        let gen1 = frame.generation;
+        assert!(frame.toggle_cursor(false));
+        assert_eq!(frame.instances.len(), on_count - 1);
+        assert!(frame.generation > gen1);
+        assert!(frame.toggle_cursor(true));
+        assert_eq!(frame.instances.len(), on_count);
+
+        // Move cursor left onto '$' (non-space): filled block cursor recolors glyph -> fallback.
+        parser.advance(&mut term, b"\x1b[2D");
+        frame.build(
+            &term,
+            &palette,
+            FrameOptions {
+                focused: true,
+                padding: 4.0,
+                cursor_visible: true,
+                search: None,
+                search_focus: None,
+                link: None,
+            },
+        );
+        assert!(!frame.toggle_cursor(false));
     }
 
     /// A full 200x60 screen of colored text.
