@@ -3354,6 +3354,9 @@ ApplicationWindow {
         property bool dropOnUngroupedBar: false
         property int dragScrollDir: 0
         readonly property string configPath: window.helperSession ? window.helperSession.sshConfigPath() : ""
+        readonly property var searchBox: sshContentLoader.item ? sshContentLoader.item.searchBox : null
+        readonly property var hostList: sshContentLoader.item ? sshContentLoader.item.hostList : null
+        readonly property var ungroupedDropBar: sshContentLoader.item ? sshContentLoader.item.ungroupedDropBar : null
 
         // TerminalView handles shortcuts while a terminal has focus; when focus is inside the SSH
         // panel (e.g. searchBox or hostList) or elsewhere in the window, handle the toggle here.
@@ -3384,8 +3387,10 @@ ApplicationWindow {
         function toggle() {
             open = !open;
             if (open) {
+                sshContentLoader.active = true;
                 load();
-                searchBox.forceActiveFocus();
+                if (searchBox)
+                    searchBox.forceActiveFocus();
             } else if (window.currentView) {
                 window.currentView.forceActiveFocus();
             }
@@ -3551,7 +3556,7 @@ ApplicationWindow {
 
         // The list shown: ordered folders (collapsible) with ordered servers inside, then ungrouped.
         function refresh() {
-            const words = searchBox.text.toLowerCase().split(/\s+/).filter(w => w !== "");
+            const words = (searchBox ? searchBox.text : "").toLowerCase().split(/\s+/).filter(w => w !== "");
             const searching = words.length > 0;
             const matching = hosts.filter(h => {
                 const fullHost = effectiveHost(h.host, h.domain);
@@ -3681,7 +3686,7 @@ ApplicationWindow {
         }
 
         function updateDrag(listY) {
-            if (!dragActive)
+            if (!dragActive || !hostList)
                 return;
             dragY = listY;
             if (listY < 28 && hostList.contentY > 0) {
@@ -3706,7 +3711,7 @@ ApplicationWindow {
             dropOnUngroupedBar = false;
 
             // Dropping a server onto the bottom "Move to Ungrouped" bar.
-            if (dragKind === "host" && ungroupedDropBar.visible && listY >= hostList.height) {
+            if (dragKind === "host" && ungroupedDropBar && ungroupedDropBar.visible && listY >= hostList.height) {
                 dropMode = "into-folder";
                 dropFolder = "";
                 dropOnUngroupedBar = true;
@@ -3891,17 +3896,18 @@ ApplicationWindow {
             interval: 30
             repeat: true
             onTriggered: {
-                if (!sshPanel.dragActive || sshPanel.dragScrollDir === 0) {
+                if (!sshPanel.dragActive || sshPanel.dragScrollDir === 0 || !sshPanel.hostList) {
                     stop();
                     return;
                 }
-                const maxY = Math.max(0, hostList.contentHeight - hostList.height);
-                const nextY = Math.max(0, Math.min(maxY, hostList.contentY + sshPanel.dragScrollDir * 8));
-                if (nextY === hostList.contentY) {
+                const list = sshPanel.hostList;
+                const maxY = Math.max(0, list.contentHeight - list.height);
+                const nextY = Math.max(0, Math.min(maxY, list.contentY + sshPanel.dragScrollDir * 8));
+                if (nextY === list.contentY) {
                     stop();
                     return;
                 }
-                hostList.contentY = nextY;
+                list.contentY = nextY;
                 sshPanel.updateDrag(sshPanel.dragY);
             }
         }
@@ -3995,13 +4001,21 @@ ApplicationWindow {
 
         ListModel { id: hostModel }
 
-        // The panel's content keeps its full width and moves with the visible part.
-        Pane {
-            id: sshContent
-            x: sshPanel.onRight ? 0 : sshPanel.shownWidth - sshPanel.fullWidth
-            width: sshPanel.fullWidth
-            height: parent.height
-            padding: 6
+        // The panel's content keeps its full width and moves with the visible part. Loaded lazily
+        // the first time the SSH panel opens so startup skips constructing its ListView/controls.
+        Loader {
+            id: sshContentLoader
+            anchors.fill: parent
+            active: sshPanel.open || sshPanel.shownWidth > 0
+            sourceComponent: Pane {
+                id: sshContent
+                readonly property alias searchBox: searchBoxField
+                readonly property alias hostList: hostListView
+                readonly property alias ungroupedDropBar: ungroupedDropBarItem
+                x: sshPanel.onRight ? 0 : sshPanel.shownWidth - sshPanel.fullWidth
+                width: sshPanel.fullWidth
+                height: parent ? parent.height : sshPanel.height
+                padding: 6
 
             ColumnLayout {
                 anchors.fill: parent
@@ -4058,18 +4072,18 @@ ApplicationWindow {
                 }
 
                 TextField {
-                    id: searchBox
+                    id: searchBoxField
                     Layout.fillWidth: true
                     placeholderText: "Search servers…"
                     onTextChanged: sshPanel.refresh()
-                    Keys.onDownPressed: { hostList.forceActiveFocus(); hostList.currentIndex = Math.max(0, hostList.currentIndex); }
+                    Keys.onDownPressed: { hostListView.forceActiveFocus(); hostListView.currentIndex = Math.max(0, hostListView.currentIndex); }
                     Keys.onReturnPressed: if (sshPanel.filteredHosts.length > 0) sshPanel.connect(sshPanel.filteredHosts[0], "tab")
                     Keys.onEnterPressed: if (sshPanel.filteredHosts.length > 0) sshPanel.connect(sshPanel.filteredHosts[0], "tab")
                     Keys.onEscapePressed: sshPanel.toggle()
                 }
 
                 ListView {
-                    id: hostList
+                    id: hostListView
                     Layout.fillWidth: true
                     Layout.fillHeight: true
                     clip: true
@@ -4204,7 +4218,7 @@ ApplicationWindow {
 
                             onPressed: mouse => {
                                 if (mouse.button === Qt.RightButton) {
-                                    hostList.currentIndex = hostRow.index;
+                                    hostListView.currentIndex = hostRow.index;
                                     if (hostRow.rowKind === "host") {
                                         hostMenu.host = hostRow.server;
                                         hostMenu.popup(hostRow, mouse.x, mouse.y);
@@ -4214,17 +4228,17 @@ ApplicationWindow {
                                     }
                                     return;
                                 }
-                                const pt = mapToItem(hostList, mouse.x, mouse.y);
+                                const pt = mapToItem(hostListView, mouse.x, mouse.y);
                                 pressX = pt.x;
                                 pressY = pt.y;
-                                canDrag = searchBox.text.trim() === ""
+                                canDrag = searchBoxField.text.trim() === ""
                                           && (hostRow.rowKind === "host" || hostRow.rowKind === "folder");
                             }
 
                             onPositionChanged: mouse => {
                                 if (!canDrag || !(mouse.buttons & Qt.LeftButton))
                                     return;
-                                const pt = mapToItem(hostList, mouse.x, mouse.y);
+                                const pt = mapToItem(hostListView, mouse.x, mouse.y);
                                 if (!sshPanel.dragActive) {
                                     if (Math.hypot(pt.x - pressX, pt.y - pressY) >= 6) {
                                         const id = hostRow.rowKind === "host" ? hostRow.server.id : hostRow.folderName;
@@ -4246,7 +4260,7 @@ ApplicationWindow {
                                 if (hostRow.isFolderHeader) {
                                     sshPanel.toggleFolder(hostRow.folderName);
                                 } else {
-                                    hostList.currentIndex = hostRow.index;
+                                    hostListView.currentIndex = hostRow.index;
                                 }
                             }
 
@@ -4313,7 +4327,7 @@ ApplicationWindow {
 
                 // Shown only while dragging a server out of a folder when folders exist.
                 Rectangle {
-                    id: ungroupedDropBar
+                    id: ungroupedDropBarItem
                     Layout.fillWidth: true
                     Layout.preferredHeight: visible ? 28 : 0
                     visible: sshPanel.dragActive && sshPanel.dragKind === "host" && sshPanel.folders.length > 0
@@ -4339,6 +4353,7 @@ ApplicationWindow {
                     text: "Double-click or Enter opens; drag to reorder or move between folders; right-click for more."
                 }
             }
+        }
         }
 
         // The border toward the terminals; drag it to resize the panel.
@@ -4440,365 +4455,395 @@ ApplicationWindow {
         }
     }
 
-    Dialog {
+    // Lazy SSH folder create/rename dialog.
+    QtObject {
         id: sshFolderDialog
-        property string renamingFolder: ""
-
+        readonly property bool visible: sshFolderDialogLoader.item ? sshFolderDialogLoader.item.visible : false
         function askCreate() {
-            renamingFolder = "";
-            folderNameField.text = "";
-            open();
-            folderNameField.forceActiveFocus();
+            sshFolderDialogLoader.active = true;
+            sshFolderDialogLoader.item.askCreate();
         }
-
         function askRename(name) {
-            renamingFolder = name;
-            folderNameField.text = name;
-            open();
-            folderNameField.forceActiveFocus();
-            folderNameField.selectAll();
+            sshFolderDialogLoader.active = true;
+            sshFolderDialogLoader.item.askRename(name);
         }
+    }
+    Loader {
+        id: sshFolderDialogLoader
+        active: false
+        sourceComponent: Dialog {
+            id: folderDialogItem
+            property string renamingFolder: ""
 
-        title: renamingFolder === "" ? "New Folder" : "Rename Folder"
-        parent: Overlay.overlay
-        anchors.centerIn: parent
-        width: Math.min(400, window.width - 40)
-        modal: true
-        standardButtons: Dialog.Ok | Dialog.Cancel
-
-        onOpened: standardButton(Dialog.Ok).enabled = Qt.binding(() => folderNameField.text.trim() !== "")
-        onAccepted: {
-            const name = folderNameField.text.trim();
-            if (name === "")
-                return;
-            if (renamingFolder === "")
-                sshPanel.createFolder(name);
-            else
-                sshPanel.renameFolder(renamingFolder, name);
-        }
-        onClosed: if (sshPanel.open) searchBox.forceActiveFocus()
-
-        ColumnLayout {
-            anchors.fill: parent
-            spacing: 6
-            Label {
-                text: "Folder name:"
+            function askCreate() {
+                renamingFolder = "";
+                folderNameField.text = "";
+                open();
+                folderNameField.forceActiveFocus();
             }
-            TextField {
-                id: folderNameField
-                Layout.fillWidth: true
-                placeholderText: "e.g. Production, Home Lab"
-                onAccepted: if (text.trim() !== "") sshFolderDialog.accept()
+
+            function askRename(name) {
+                renamingFolder = name;
+                folderNameField.text = name;
+                open();
+                folderNameField.forceActiveFocus();
+                folderNameField.selectAll();
+            }
+
+            title: renamingFolder === "" ? "New Folder" : "Rename Folder"
+            parent: Overlay.overlay
+            anchors.centerIn: parent
+            width: Math.min(400, window.width - 40)
+            modal: true
+            standardButtons: Dialog.Ok | Dialog.Cancel
+
+            onOpened: standardButton(Dialog.Ok).enabled = Qt.binding(() => folderNameField.text.trim() !== "")
+            onAccepted: {
+                const name = folderNameField.text.trim();
+                if (name === "")
+                    return;
+                if (renamingFolder === "")
+                    sshPanel.createFolder(name);
+                else
+                    sshPanel.renameFolder(renamingFolder, name);
+            }
+            onClosed: if (sshPanel.open && sshPanel.searchBox) sshPanel.searchBox.forceActiveFocus()
+
+            ColumnLayout {
+                anchors.fill: parent
+                spacing: 6
+                Label {
+                    text: "Folder name:"
+                }
+                TextField {
+                    id: folderNameField
+                    Layout.fillWidth: true
+                    placeholderText: "e.g. Production, Home Lab"
+                    onAccepted: if (text.trim() !== "") folderDialogItem.accept()
+                }
             }
         }
     }
 
-    // Add or edit a server. Servers from Tenebraetermy's ssh/config only get their notes edited here.
-    Dialog {
+    // Add or edit a server (loaded lazily on first use). Servers from Tenebraetermy's ssh/config
+    // only get their notes edited here.
+    QtObject {
         id: hostEditor
-        property var original: null
-        property bool isNew: true
-        property var sshProfiles: []
-        readonly property bool fromConfig: original !== null && original.fromSshConfig === true
-
-        title: isNew ? "Add Server" : "Edit Server"
-        parent: Overlay.overlay
-        modal: true
-        anchors.centerIn: parent
-        width: Math.min(520, window.width - 40)
-        height: Math.min(implicitHeight, Math.max(200, window.height - 40))
-        standardButtons: Dialog.Save | Dialog.Cancel
-
+        readonly property bool visible: hostEditorLoader.item ? hostEditorLoader.item.visible : false
         function edit(h, copy) {
-            original = h;
-            isNew = h === null || copy === true;
-            const v = h || {};
-            hostNameField.text = v.name || "";
-            hostField.text = v.host || "";
-            domainField.text = v.domain || "";
-            userField.text = v.user || "";
-            portBox.value = v.port || 22;
-            keyField.text = v.identityFile || "";
-            jumpField.text = v.jump || "";
-            groupField.text = v.group || "";
-            descriptionField.text = v.description || "";
-            sshProfiles = window.profiles.filter(p => window.helperSession.profileSupportsSsh(p.command || ""));
-            const profileIndex = sshProfiles.findIndex(p => p.id === v.profile);
-            profileBox.currentIndex = profileIndex + 1;
-            const warnPolicy = v.allowWarnings || v.allowNonPostQuantum || "";
-            warningPolicyBox.currentIndex = warnPolicy === "allow" ? 1
-                                          : warnPolicy === "deny" ? 2 : 0;
-            open();
-            (fromConfig ? groupField : hostNameField).forceActiveFocus();
+            hostEditorLoader.active = true;
+            hostEditorLoader.item.edit(h, copy);
         }
+    }
+    Loader {
+        id: hostEditorLoader
+        active: false
+        sourceComponent: Dialog {
+            id: editorDialog
+            property var original: null
+            property bool isNew: true
+            property var sshProfiles: []
+            readonly property bool fromConfig: original !== null && original.fromSshConfig === true
 
-        onOpened: standardButton(Dialog.Save).enabled = Qt.binding(() => hostField.text.trim() !== "")
-        onAccepted: {
-            const warnPolicies = ["", "allow", "deny"];
-            const entry = Object.assign({}, isNew ? {} : original, {
-                name: hostNameField.text.trim() || hostField.text.trim(),
-                host: hostField.text.trim(),
-                domain: sshPanel.cleanDomain(domainField.text),
-                user: userField.text.trim(),
-                port: portBox.value,
-                identityFile: keyField.text.trim(),
-                jump: jumpField.text.trim(),
-                group: sshPanel.canonicalFolder(groupField.text),
-                description: descriptionField.text.trim(),
-                profile: profileBox.currentIndex > 0 ? hostEditor.sshProfiles[profileBox.currentIndex - 1].id : "",
-                allowWarnings: warnPolicies[warningPolicyBox.currentIndex] || ""
-            });
-            delete entry.allowNonPostQuantum;
-            if (isNew) {
-                entry.id = "host-" + Date.now().toString(36);
-                delete entry.fromSshConfig;
+            title: isNew ? "Add Server" : "Edit Server"
+            parent: Overlay.overlay
+            modal: true
+            anchors.centerIn: parent
+            width: Math.min(520, window.width - 40)
+            height: Math.min(implicitHeight, Math.max(200, window.height - 40))
+            standardButtons: Dialog.Save | Dialog.Cancel
+
+            function edit(h, copy) {
+                original = h;
+                isNew = h === null || copy === true;
+                const v = h || {};
+                hostNameField.text = v.name || "";
+                hostField.text = v.host || "";
+                domainField.text = v.domain || "";
+                userField.text = v.user || "";
+                portBox.value = v.port || 22;
+                keyField.text = v.identityFile || "";
+                jumpField.text = v.jump || "";
+                groupField.text = v.group || "";
+                descriptionField.text = v.description || "";
+                sshProfiles = window.profiles.filter(p => window.helperSession.profileSupportsSsh(p.command || ""));
+                const profileIndex = sshProfiles.findIndex(p => p.id === v.profile);
+                profileBox.currentIndex = profileIndex + 1;
+                const warnPolicy = v.allowWarnings || v.allowNonPostQuantum || "";
+                warningPolicyBox.currentIndex = warnPolicy === "allow" ? 1
+                                              : warnPolicy === "deny" ? 2 : 0;
+                open();
+                (fromConfig ? groupField : hostNameField).forceActiveFocus();
             }
-            const list = sshPanel.hosts.filter(x => isNew || x.id !== entry.id);
-            list.push(entry);
-            sshPanel.save(list);
-        }
-        onClosed: if (sshPanel.open) searchBox.forceActiveFocus()
 
-        ScrollView {
-            id: hostEditorScroll
-            anchors.fill: parent
-            clip: true
-            contentWidth: availableWidth
-            implicitHeight: hostEditorGrid.implicitHeight
-
-            GridLayout {
-                id: hostEditorGrid
-                width: hostEditorScroll.availableWidth
-                       - (hostEditorScroll.ScrollBar.vertical.visible ? hostEditorScroll.ScrollBar.vertical.width + 4 : 0)
-                columns: 2
-                columnSpacing: 8
-                rowSpacing: 6
-
-                Label { text: "Name:" }
-                TextField {
-                    id: hostNameField; Layout.fillWidth: true; readOnly: hostEditor.fromConfig
-                    placeholderText: "Same as the host"
-                    onAccepted: if (hostField.text.trim() !== "") hostEditor.accept()
+            onOpened: standardButton(Dialog.Save).enabled = Qt.binding(() => hostField.text.trim() !== "")
+            onAccepted: {
+                const warnPolicies = ["", "allow", "deny"];
+                const entry = Object.assign({}, isNew ? {} : original, {
+                    name: hostNameField.text.trim() || hostField.text.trim(),
+                    host: hostField.text.trim(),
+                    domain: sshPanel.cleanDomain(domainField.text),
+                    user: userField.text.trim(),
+                    port: portBox.value,
+                    identityFile: keyField.text.trim(),
+                    jump: jumpField.text.trim(),
+                    group: sshPanel.canonicalFolder(groupField.text),
+                    description: descriptionField.text.trim(),
+                    profile: profileBox.currentIndex > 0 ? editorDialog.sshProfiles[profileBox.currentIndex - 1].id : "",
+                    allowWarnings: warnPolicies[warningPolicyBox.currentIndex] || ""
+                });
+                delete entry.allowNonPostQuantum;
+                if (isNew) {
+                    entry.id = "host-" + Date.now().toString(36);
+                    delete entry.fromSshConfig;
                 }
-                Label { text: "Host:" }
-                TextField {
-                    id: hostField; Layout.fillWidth: true; readOnly: hostEditor.fromConfig
-                    placeholderText: "myserver, server.example.com, or an IP address"
-                    onAccepted: if (hostField.text.trim() !== "") hostEditor.accept()
-                }
-                Label { text: "Domain:" }
-                ColumnLayout {
-                    Layout.fillWidth: true
-                    spacing: 2
+                const list = sshPanel.hosts.filter(x => isNew || x.id !== entry.id);
+                list.push(entry);
+                sshPanel.save(list);
+            }
+            onClosed: if (sshPanel.open && sshPanel.searchBox) sshPanel.searchBox.forceActiveFocus()
 
+            ScrollView {
+                id: hostEditorScroll
+                anchors.fill: parent
+                clip: true
+                contentWidth: availableWidth
+                implicitHeight: hostEditorGrid.implicitHeight
+
+                GridLayout {
+                    id: hostEditorGrid
+                    width: hostEditorScroll.availableWidth
+                           - (hostEditorScroll.ScrollBar.vertical.visible ? hostEditorScroll.ScrollBar.vertical.width + 4 : 0)
+                    columns: 2
+                    columnSpacing: 8
+                    rowSpacing: 6
+
+                    Label { text: "Name:" }
+                    TextField {
+                        id: hostNameField; Layout.fillWidth: true; readOnly: editorDialog.fromConfig
+                        placeholderText: "Same as the host"
+                        onAccepted: if (hostField.text.trim() !== "") editorDialog.accept()
+                    }
+                    Label { text: "Host:" }
+                    TextField {
+                        id: hostField; Layout.fillWidth: true; readOnly: editorDialog.fromConfig
+                        placeholderText: "myserver, server.example.com, or an IP address"
+                        onAccepted: if (hostField.text.trim() !== "") editorDialog.accept()
+                    }
+                    Label { text: "Domain:" }
+                    ColumnLayout {
+                        Layout.fillWidth: true
+                        spacing: 2
+
+                        RowLayout {
+                            Layout.fillWidth: true
+                            spacing: 4
+
+                            TextField {
+                                id: domainField; Layout.fillWidth: true; readOnly: editorDialog.fromConfig
+                                placeholderText: "Optional: e.g. example.com"
+                                onAccepted: if (hostField.text.trim() !== "") editorDialog.accept()
+                            }
+                            ToolButton {
+                                id: savedDomainsButton
+                                icon.name: "go-down"
+                                text: "Saved Domains"
+                                display: AbstractButton.IconOnly
+                                enabled: !editorDialog.fromConfig && sshPanel.savedDomains.length > 0
+                                onClicked: savedDomainsMenu.popup(savedDomainsButton, 0, savedDomainsButton.height)
+                                ToolTip.visible: hovered
+                                ToolTip.delay: 600
+                                ToolTip.text: sshPanel.savedDomains.length > 0
+                                              ? "Choose a saved domain"
+                                              : "No saved domains yet"
+                            }
+                            Button {
+                                readonly property string value: sshPanel.cleanDomain(domainField.text)
+                                readonly property bool isSaved: value !== "" && sshPanel.savedDomains.some(d => d.toLowerCase() === value.toLowerCase())
+                                text: isSaved ? "Remove" : "Save"
+                                enabled: !editorDialog.fromConfig && value !== ""
+                                onClicked: isSaved ? sshPanel.removeSavedDomain(value) : sshPanel.addSavedDomain(value)
+                                ToolTip.visible: hovered
+                                ToolTip.delay: 600
+                                ToolTip.text: isSaved ? "Remove from saved domains" : "Save domain for reuse"
+                            }
+                        }
+
+                        Label {
+                            readonly property string resolved: sshPanel.effectiveHost(hostField.text, domainField.text)
+                            visible: !editorDialog.fromConfig && resolved !== "" && resolved !== hostField.text.trim()
+                            Layout.fillWidth: true
+                            text: "Connects to: " + resolved
+                            opacity: 0.7
+                            elide: Text.ElideMiddle
+                            font.pointSize: Math.max(6, Qt.application.font.pointSize - 1)
+                        }
+                    }
+                    Label { text: "User:" }
                     RowLayout {
                         Layout.fillWidth: true
                         spacing: 4
 
                         TextField {
-                            id: domainField; Layout.fillWidth: true; readOnly: hostEditor.fromConfig
-                            placeholderText: "Optional: e.g. example.com"
-                            onAccepted: if (hostField.text.trim() !== "") hostEditor.accept()
+                            id: userField; Layout.fillWidth: true; readOnly: editorDialog.fromConfig
+                            placeholderText: "Your local user name"
+                            onAccepted: if (hostField.text.trim() !== "") editorDialog.accept()
                         }
                         ToolButton {
-                            id: savedDomainsButton
+                            id: savedUsersButton
                             icon.name: "go-down"
-                            text: "Saved Domains"
+                            text: "Saved Usernames"
                             display: AbstractButton.IconOnly
-                            enabled: !hostEditor.fromConfig && sshPanel.savedDomains.length > 0
-                            onClicked: savedDomainsMenu.popup(savedDomainsButton, 0, savedDomainsButton.height)
+                            enabled: !editorDialog.fromConfig && sshPanel.savedUsers.length > 0
+                            onClicked: savedUsersMenu.popup(savedUsersButton, 0, savedUsersButton.height)
                             ToolTip.visible: hovered
                             ToolTip.delay: 600
-                            ToolTip.text: sshPanel.savedDomains.length > 0
-                                          ? "Choose a saved domain"
-                                          : "No saved domains yet"
+                            ToolTip.text: sshPanel.savedUsers.length > 0
+                                          ? "Choose a saved username"
+                                          : "No saved usernames yet"
                         }
                         Button {
-                            readonly property string value: sshPanel.cleanDomain(domainField.text)
-                            readonly property bool isSaved: value !== "" && sshPanel.savedDomains.some(d => d.toLowerCase() === value.toLowerCase())
+                            readonly property string value: userField.text.trim()
+                            readonly property bool isSaved: value !== "" && sshPanel.savedUsers.includes(value)
                             text: isSaved ? "Remove" : "Save"
-                            enabled: !hostEditor.fromConfig && value !== ""
-                            onClicked: isSaved ? sshPanel.removeSavedDomain(value) : sshPanel.addSavedDomain(value)
+                            enabled: !editorDialog.fromConfig && value !== "" && !value.startsWith("-")
+                            onClicked: isSaved ? sshPanel.removeSavedUser(value) : sshPanel.addSavedUser(value)
                             ToolTip.visible: hovered
                             ToolTip.delay: 600
-                            ToolTip.text: isSaved ? "Remove from saved domains" : "Save domain for reuse"
+                            ToolTip.text: isSaved ? "Remove from saved usernames" : "Save username for reuse"
                         }
                     }
-
-                    Label {
-                        readonly property string resolved: sshPanel.effectiveHost(hostField.text, domainField.text)
-                        visible: !hostEditor.fromConfig && resolved !== "" && resolved !== hostField.text.trim()
+                    Label { text: "Port:" }
+                    SpinBox { id: portBox; from: 1; to: 65535; editable: true; enabled: !editorDialog.fromConfig
+                              textFromValue: (value, locale) => String(value)
+                              valueFromText: (text, locale) => parseInt(text) || 22 }
+                    Label { text: "Key file:" }
+                    RowLayout {
                         Layout.fillWidth: true
-                        text: "Connects to: " + resolved
+                        TextField {
+                            id: keyField; Layout.fillWidth: true; readOnly: editorDialog.fromConfig
+                            placeholderText: "Default keys or ssh-agent"
+                            onAccepted: if (hostField.text.trim() !== "") editorDialog.accept()
+                        }
+                        Button {
+                            text: "Browse…"
+                            enabled: !editorDialog.fromConfig
+                            onClicked: keyDialog.open()
+                        }
+                    }
+                    Label { text: "Jump host:" }
+                    TextField {
+                        id: jumpField; Layout.fillWidth: true; readOnly: editorDialog.fromConfig
+                        placeholderText: "Optional: user@gateway"
+                        onAccepted: if (hostField.text.trim() !== "") editorDialog.accept()
+                    }
+                    Label { text: "Folder:" }
+                    RowLayout {
+                        Layout.fillWidth: true
+                        spacing: 4
+                        TextField {
+                            id: groupField; Layout.fillWidth: true
+                            placeholderText: "Optional: e.g. Production"
+                            onAccepted: if (hostField.text.trim() !== "") editorDialog.accept()
+                        }
+                        ToolButton {
+                            id: savedFoldersButton
+                            icon.name: "go-down"
+                            text: "Choose Folder"
+                            display: AbstractButton.IconOnly
+                            enabled: sshPanel.folders.length > 0
+                            onClicked: savedFoldersMenu.popup(savedFoldersButton, 0, savedFoldersButton.height)
+                            ToolTip.visible: hovered
+                            ToolTip.delay: 600
+                            ToolTip.text: sshPanel.folders.length > 0
+                                          ? "Choose an existing folder"
+                                          : "No folders yet"
+                        }
+                    }
+                    Label { text: "Profile:" }
+                    ComboBox {
+                        Component.onCompleted: window.usePlainPopupBackground(popup)
+                        id: profileBox
+                        Layout.fillWidth: true
+                        model: ["Default profile"].concat(editorDialog.sshProfiles.map(p => p.name))
+                    }
+                    Label { text: "SSH warnings:" }
+                    ComboBox {
+                        Component.onCompleted: window.usePlainPopupBackground(popup)
+                        id: warningPolicyBox
+                        Layout.fillWidth: true
+                        model: ["Ask every time", "Continue anyway", "Cancel connection"]
+                    }
+                    Label { text: "Description:"; Layout.alignment: Qt.AlignTop }
+                    ScrollView {
+                        Layout.fillWidth: true
+                        Layout.preferredHeight: 70
+                        clip: true
+                        TextArea {
+                            id: descriptionField
+                            wrapMode: TextEdit.Wrap
+                            verticalAlignment: TextEdit.AlignTop
+                        }
+                    }
+                    Label {
+                        Layout.columnSpan: 2
+                        Layout.fillWidth: true
+                        Layout.preferredWidth: 1
+                        wrapMode: Text.Wrap
                         opacity: 0.7
-                        elide: Text.ElideMiddle
-                        font.pointSize: Math.max(6, Qt.application.font.pointSize - 1)
+                        text: editorDialog.fromConfig
+                              ? "From " + sshPanel.configPath + ": change the connection there. The folder, profile and description are kept here."
+                              : "Passwords and passphrases are never stored: ssh asks for them, or uses your ssh-agent."
                     }
-                }
-                Label { text: "User:" }
-                RowLayout {
-                    Layout.fillWidth: true
-                    spacing: 4
-
-                    TextField {
-                        id: userField; Layout.fillWidth: true; readOnly: hostEditor.fromConfig
-                        placeholderText: "Your local user name"
-                        onAccepted: if (hostField.text.trim() !== "") hostEditor.accept()
-                    }
-                    ToolButton {
-                        id: savedUsersButton
-                        icon.name: "go-down"
-                        text: "Saved Usernames"
-                        display: AbstractButton.IconOnly
-                        enabled: !hostEditor.fromConfig && sshPanel.savedUsers.length > 0
-                        onClicked: savedUsersMenu.popup(savedUsersButton, 0, savedUsersButton.height)
-                        ToolTip.visible: hovered
-                        ToolTip.delay: 600
-                        ToolTip.text: sshPanel.savedUsers.length > 0
-                                      ? "Choose a saved username"
-                                      : "No saved usernames yet"
-                    }
-                    Button {
-                        readonly property string value: userField.text.trim()
-                        readonly property bool isSaved: value !== "" && sshPanel.savedUsers.includes(value)
-                        text: isSaved ? "Remove" : "Save"
-                        enabled: !hostEditor.fromConfig && value !== "" && !value.startsWith("-")
-                        onClicked: isSaved ? sshPanel.removeSavedUser(value) : sshPanel.addSavedUser(value)
-                        ToolTip.visible: hovered
-                        ToolTip.delay: 600
-                        ToolTip.text: isSaved ? "Remove from saved usernames" : "Save username for reuse"
-                    }
-                }
-                Label { text: "Port:" }
-                SpinBox { id: portBox; from: 1; to: 65535; editable: true; enabled: !hostEditor.fromConfig
-                          textFromValue: (value, locale) => String(value)
-                          valueFromText: (text, locale) => parseInt(text) || 22 }
-                Label { text: "Key file:" }
-                RowLayout {
-                    Layout.fillWidth: true
-                    TextField {
-                        id: keyField; Layout.fillWidth: true; readOnly: hostEditor.fromConfig
-                        placeholderText: "Default keys or ssh-agent"
-                        onAccepted: if (hostField.text.trim() !== "") hostEditor.accept()
-                    }
-                    Button {
-                        text: "Browse…"
-                        enabled: !hostEditor.fromConfig
-                        onClicked: keyDialog.open()
-                    }
-                }
-                Label { text: "Jump host:" }
-                TextField {
-                    id: jumpField; Layout.fillWidth: true; readOnly: hostEditor.fromConfig
-                    placeholderText: "Optional: user@gateway"
-                    onAccepted: if (hostField.text.trim() !== "") hostEditor.accept()
-                }
-                Label { text: "Folder:" }
-                RowLayout {
-                    Layout.fillWidth: true
-                    spacing: 4
-                    TextField {
-                        id: groupField; Layout.fillWidth: true
-                        placeholderText: "Optional: e.g. Production"
-                        onAccepted: if (hostField.text.trim() !== "") hostEditor.accept()
-                    }
-                    ToolButton {
-                        id: savedFoldersButton
-                        icon.name: "go-down"
-                        text: "Choose Folder"
-                        display: AbstractButton.IconOnly
-                        enabled: sshPanel.folders.length > 0
-                        onClicked: savedFoldersMenu.popup(savedFoldersButton, 0, savedFoldersButton.height)
-                        ToolTip.visible: hovered
-                        ToolTip.delay: 600
-                        ToolTip.text: sshPanel.folders.length > 0
-                                      ? "Choose an existing folder"
-                                      : "No folders yet"
-                    }
-                }
-                Label { text: "Profile:" }
-                ComboBox {
-                    Component.onCompleted: window.usePlainPopupBackground(popup)
-                    id: profileBox
-                    Layout.fillWidth: true
-                    model: ["Default profile"].concat(hostEditor.sshProfiles.map(p => p.name))
-                }
-                Label { text: "SSH warnings:" }
-                ComboBox {
-                    Component.onCompleted: window.usePlainPopupBackground(popup)
-                    id: warningPolicyBox
-                    Layout.fillWidth: true
-                    model: ["Ask every time", "Continue anyway", "Cancel connection"]
-                }
-                Label { text: "Description:"; Layout.alignment: Qt.AlignTop }
-                ScrollView {
-                    Layout.fillWidth: true
-                    Layout.preferredHeight: 70
-                    clip: true
-                    TextArea {
-                        id: descriptionField
-                        wrapMode: TextEdit.Wrap
-                        verticalAlignment: TextEdit.AlignTop
-                    }
-                }
-                Label {
-                    Layout.columnSpan: 2
-                    Layout.fillWidth: true
-                    Layout.preferredWidth: 1
-                    wrapMode: Text.Wrap
-                    opacity: 0.7
-                    text: hostEditor.fromConfig
-                          ? "From " + sshPanel.configPath + ": change the connection there. The folder, profile and description are kept here."
-                          : "Passwords and passphrases are never stored: ssh asks for them, or uses your ssh-agent."
                 }
             }
-        }
 
-        FileDialog {
-            id: keyDialog
-            title: "Choose a Private Key"
-            currentFolder: StandardPaths.writableLocation(StandardPaths.HomeLocation) + "/.ssh"
-            onAccepted: keyField.text = window.urlToPath(selectedFile.toString())
-        }
+            FileDialog {
+                id: keyDialog
+                title: "Choose a Private Key"
+                currentFolder: StandardPaths.writableLocation(StandardPaths.HomeLocation) + "/.ssh"
+                onAccepted: keyField.text = window.urlToPath(selectedFile.toString())
+            }
 
-        Menu {
-            Component.onCompleted: window.usePlainPopupBackground(this)
-            id: savedDomainsMenu
-            onAboutToShow: window.fitMenuWidth(this)
-            Repeater {
-                model: hostEditor.visible ? sshPanel.savedDomains : []
-                delegate: MenuItem {
-                    required property string modelData
-                    text: window.escapeAmpersand(modelData)
-                    onTriggered: domainField.text = modelData
+            Menu {
+                Component.onCompleted: window.usePlainPopupBackground(this)
+                id: savedDomainsMenu
+                onAboutToShow: window.fitMenuWidth(this)
+                Repeater {
+                    model: editorDialog.visible ? sshPanel.savedDomains : []
+                    delegate: MenuItem {
+                        required property string modelData
+                        text: window.escapeAmpersand(modelData)
+                        onTriggered: domainField.text = modelData
+                    }
                 }
             }
-        }
 
-        Menu {
-            Component.onCompleted: window.usePlainPopupBackground(this)
-            id: savedUsersMenu
-            onAboutToShow: window.fitMenuWidth(this)
-            Repeater {
-                model: hostEditor.visible ? sshPanel.savedUsers : []
-                delegate: MenuItem {
-                    required property string modelData
-                    text: window.escapeAmpersand(modelData)
-                    onTriggered: userField.text = modelData
+            Menu {
+                Component.onCompleted: window.usePlainPopupBackground(this)
+                id: savedUsersMenu
+                onAboutToShow: window.fitMenuWidth(this)
+                Repeater {
+                    model: editorDialog.visible ? sshPanel.savedUsers : []
+                    delegate: MenuItem {
+                        required property string modelData
+                        text: window.escapeAmpersand(modelData)
+                        onTriggered: userField.text = modelData
+                    }
                 }
             }
-        }
 
-        Menu {
-            Component.onCompleted: window.usePlainPopupBackground(this)
-            id: savedFoldersMenu
-            onAboutToShow: window.fitMenuWidth(this)
-            Repeater {
-                model: hostEditor.visible ? sshPanel.folders : []
-                delegate: MenuItem {
-                    required property string modelData
-                    text: window.escapeAmpersand(modelData)
-                    onTriggered: groupField.text = modelData
+            Menu {
+                Component.onCompleted: window.usePlainPopupBackground(this)
+                id: savedFoldersMenu
+                onAboutToShow: window.fitMenuWidth(this)
+                Repeater {
+                    model: editorDialog.visible ? sshPanel.folders : []
+                    delegate: MenuItem {
+                        required property string modelData
+                        text: window.escapeAmpersand(modelData)
+                        onTriggered: groupField.text = modelData
+                    }
                 }
             }
         }
@@ -4940,202 +4985,222 @@ ApplicationWindow {
         }
     }
 
-    // Yes/no questions: closing with running programs, multi-line paste.
-    Dialog {
+    // Yes/no questions: closing with running programs, multi-line paste (loaded lazily).
+    QtObject {
         id: confirmDialog
-
-        property string message: ""
-        property string acceptText: ""
-        property string acceptIcon: ""
-        property string rememberText: ""
-        property bool rememberChecked: false
-        property var acceptAction: null
-        property var rejectAction: null
-        property var dismissAction: null
-        property var pendingAlerts: []
-        property bool showCancel: true
-
+        readonly property bool visible: confirmDialogLoader.item ? confirmDialogLoader.item.visible : false
         function ask(heading, text, buttonText, buttonIcon, onAccept, onReject) {
-            title = heading;
-            message = text;
-            rememberText = "";
-            rememberChecked = false;
-            acceptText = buttonText;
-            acceptIcon = buttonIcon;
-            acceptAction = onAccept;
-            rejectAction = onReject;
-            dismissAction = null;
-            showCancel = onAccept !== null || onReject !== null;
-            confirmButtonBox.syncCancelButton(showCancel);
-            open();
+            confirmDialogLoader.active = true;
+            confirmDialogLoader.item.ask(heading, text, buttonText, buttonIcon, onAccept, onReject);
         }
-
         function askWithRemember(heading, text, rememberLabel, buttonText, buttonIcon, onAccept, onReject) {
-            if (visible) {
-                pendingAlerts.push({ kind: "remember", heading: heading, text: text,
-                                     rememberLabel: rememberLabel, buttonText: buttonText,
-                                     buttonIcon: buttonIcon, onAccept: onAccept, onReject: onReject });
-                return;
-            }
-            title = heading;
-            message = text;
-            rememberText = rememberLabel || "";
-            rememberChecked = false;
-            acceptText = buttonText;
-            acceptIcon = buttonIcon;
-            acceptAction = onAccept;
-            rejectAction = onReject;
-            dismissAction = null;
-            showCancel = true;
-            confirmButtonBox.syncCancelButton(true);
-            open();
+            confirmDialogLoader.active = true;
+            confirmDialogLoader.item.askWithRemember(heading, text, rememberLabel, buttonText, buttonIcon, onAccept, onReject);
         }
-
         function showAlert(heading, text, buttonText, buttonIcon, onDismiss) {
-            if (visible) {
-                pendingAlerts.push({ kind: "alert", heading: heading, text: text, buttonText: buttonText,
-                                     buttonIcon: buttonIcon, onDismiss: onDismiss });
-                return;
-            }
-            title = heading;
-            message = text;
-            rememberText = "";
-            rememberChecked = false;
-            acceptText = buttonText;
-            acceptIcon = buttonIcon;
-            acceptAction = null;
-            rejectAction = null;
-            dismissAction = onDismiss || null;
-            showCancel = false;
-            confirmButtonBox.syncCancelButton(false);
-            open();
+            confirmDialogLoader.active = true;
+            confirmDialogLoader.item.showAlert(heading, text, buttonText, buttonIcon, onDismiss);
         }
+    }
+    Loader {
+        id: confirmDialogLoader
+        active: false
+        sourceComponent: Dialog {
+            id: confirmDialogItem
 
-        parent: Overlay.overlay
-        anchors.centerIn: parent
-        width: Math.min(520, window.width - 40)
-        height: Math.min(implicitHeight, Math.max(180, window.height - 40))
-        modal: true
-        focus: true
+            property string message: ""
+            property string acceptText: ""
+            property string acceptIcon: ""
+            property string rememberText: ""
+            property bool rememberChecked: false
+            property var acceptAction: null
+            property var rejectAction: null
+            property var dismissAction: null
+            property var pendingAlerts: []
+            property bool showCancel: true
 
-        onOpened: confirmAcceptButton.forceActiveFocus()
-        onAccepted: {
-            const action = acceptAction;
-            const remembered = rememberChecked;
-            acceptAction = rejectAction = null;
-            if (action) action(remembered);
-        }
-        onRejected: {
-            const action = rejectAction;
-            const remembered = rememberChecked;
-            acceptAction = rejectAction = null;
-            if (action) action(remembered);
-        }
-        onClosed: {
-            const fallbackReject = rejectAction;
-            acceptAction = rejectAction = null;
-            if (fallbackReject)
-                Qt.callLater(() => fallbackReject(false));
-            const dismiss = dismissAction;
-            dismissAction = null;
-            if (dismiss)
-                Qt.callLater(dismiss);
-            if (pendingAlerts.length > 0) {
-                const next = pendingAlerts.shift();
-                if (next.kind === "remember") {
-                    Qt.callLater(() => confirmDialog.askWithRemember(
-                        next.heading, next.text, next.rememberLabel,
-                        next.buttonText, next.buttonIcon, next.onAccept, next.onReject));
-                } else {
-                    Qt.callLater(() => confirmDialog.showAlert(
-                        next.heading, next.text, next.buttonText,
-                        next.buttonIcon, next.onDismiss));
-                }
-            } else if (window.currentView && !window.settingsOpen) {
-                window.currentView.forceActiveFocus();
-            }
-        }
-
-        ColumnLayout {
-            id: confirmContent
-            anchors.fill: parent
-            spacing: 10
-            implicitHeight: confirmLabel.implicitHeight
-                            + (confirmRememberBox.visible ? confirmRememberBox.implicitHeight + spacing : 0)
-
-            ScrollView {
-                id: confirmScroll
-                Layout.fillWidth: true
-                Layout.fillHeight: true
-                clip: true
-                contentWidth: availableWidth
-                implicitHeight: confirmLabel.implicitHeight
-
-                Label {
-                    id: confirmLabel
-                    width: confirmScroll.availableWidth
-                           - (confirmScroll.ScrollBar.vertical.visible ? confirmScroll.ScrollBar.vertical.width + 4 : 0)
-                    wrapMode: Text.WordWrap
-                    text: confirmDialog.message
-                }
+            function ask(heading, text, buttonText, buttonIcon, onAccept, onReject) {
+                title = heading;
+                message = text;
+                rememberText = "";
+                rememberChecked = false;
+                acceptText = buttonText;
+                acceptIcon = buttonIcon;
+                acceptAction = onAccept;
+                rejectAction = onReject;
+                dismissAction = null;
+                showCancel = onAccept !== null || onReject !== null;
+                confirmButtonBox.syncCancelButton(showCancel);
+                open();
             }
 
-            CheckBox {
-                id: confirmRememberBox
-                Layout.fillWidth: true
-                visible: confirmDialog.rememberText !== ""
-                text: confirmDialog.rememberText
-                checked: confirmDialog.rememberChecked
-                onToggled: confirmDialog.rememberChecked = checked
-            }
-        }
-
-        footer: DialogButtonBox {
-            id: confirmButtonBox
-            property bool cancelAttached: true
-            // Keep a JS reference so takeItem() doesn't leave the button unreferenced while hidden.
-            readonly property var _keepCancel: confirmCancelButton
-
-            // Add/remove Cancel from the button box rather than binding its width (an explicit
-            // width prevents QQuickDialogButtonBox from sizing the button's width and height).
-            function syncCancelButton(show) {
-                if (show === cancelAttached)
+            function askWithRemember(heading, text, rememberLabel, buttonText, buttonIcon, onAccept, onReject) {
+                if (visible) {
+                    pendingAlerts.push({ kind: "remember", heading: heading, text: text,
+                                         rememberLabel: rememberLabel, buttonText: buttonText,
+                                         buttonIcon: buttonIcon, onAccept: onAccept, onReject: onReject });
                     return;
-                if (show) {
-                    addItem(confirmCancelButton);
-                    confirmCancelButton.visible = true;
-                } else {
-                    for (let i = 0; i < count; ++i) {
-                        if (itemAt(i) === confirmCancelButton) {
-                            takeItem(i);
-                            break;
-                        }
-                    }
-                    confirmCancelButton.visible = false;
                 }
-                cancelAttached = show;
+                title = heading;
+                message = text;
+                rememberText = rememberLabel || "";
+                rememberChecked = false;
+                acceptText = buttonText;
+                acceptIcon = buttonIcon;
+                acceptAction = onAccept;
+                rejectAction = onReject;
+                dismissAction = null;
+                showCancel = true;
+                confirmButtonBox.syncCancelButton(true);
+                open();
             }
 
-            Button {
-                id: confirmAcceptButton
-                text: confirmDialog.acceptText
-                icon.name: confirmDialog.acceptIcon
-                highlighted: window.isFluentWinUI3
-                DialogButtonBox.buttonRole: DialogButtonBox.AcceptRole
-                Keys.onReturnPressed: confirmDialog.accept()
-                Keys.onEnterPressed: confirmDialog.accept()
-                Keys.onLeftPressed: if (confirmDialog.showCancel) confirmCancelButton.forceActiveFocus()
-                Keys.onRightPressed: if (confirmDialog.showCancel) confirmCancelButton.forceActiveFocus()
+            function showAlert(heading, text, buttonText, buttonIcon, onDismiss) {
+                if (visible) {
+                    pendingAlerts.push({ kind: "alert", heading: heading, text: text, buttonText: buttonText,
+                                         buttonIcon: buttonIcon, onDismiss: onDismiss });
+                    return;
+                }
+                title = heading;
+                message = text;
+                rememberText = "";
+                rememberChecked = false;
+                acceptText = buttonText;
+                acceptIcon = buttonIcon;
+                acceptAction = null;
+                rejectAction = null;
+                dismissAction = onDismiss || null;
+                showCancel = false;
+                confirmButtonBox.syncCancelButton(false);
+                open();
             }
-            Button {
-                id: confirmCancelButton
-                text: "Cancel"
-                icon.name: "dialog-cancel"
-                DialogButtonBox.buttonRole: DialogButtonBox.RejectRole
-                Keys.onReturnPressed: confirmDialog.reject()
-                Keys.onEnterPressed: confirmDialog.reject()
-                Keys.onLeftPressed: confirmAcceptButton.forceActiveFocus()
-                Keys.onRightPressed: confirmAcceptButton.forceActiveFocus()
+
+            parent: Overlay.overlay
+            anchors.centerIn: parent
+            width: Math.min(520, window.width - 40)
+            height: Math.min(implicitHeight, Math.max(180, window.height - 40))
+            modal: true
+            focus: true
+
+            onOpened: confirmAcceptButton.forceActiveFocus()
+            onAccepted: {
+                const action = acceptAction;
+                const remembered = rememberChecked;
+                acceptAction = rejectAction = null;
+                if (action) action(remembered);
+            }
+            onRejected: {
+                const action = rejectAction;
+                const remembered = rememberChecked;
+                acceptAction = rejectAction = null;
+                if (action) action(remembered);
+            }
+            onClosed: {
+                const fallbackReject = rejectAction;
+                acceptAction = rejectAction = null;
+                if (fallbackReject)
+                    Qt.callLater(() => fallbackReject(false));
+                const dismiss = dismissAction;
+                dismissAction = null;
+                if (dismiss)
+                    Qt.callLater(dismiss);
+                if (pendingAlerts.length > 0) {
+                    const next = pendingAlerts.shift();
+                    if (next.kind === "remember") {
+                        Qt.callLater(() => confirmDialogItem.askWithRemember(
+                            next.heading, next.text, next.rememberLabel,
+                            next.buttonText, next.buttonIcon, next.onAccept, next.onReject));
+                    } else {
+                        Qt.callLater(() => confirmDialogItem.showAlert(
+                            next.heading, next.text, next.buttonText,
+                            next.buttonIcon, next.onDismiss));
+                    }
+                } else if (window.currentView && !window.settingsOpen) {
+                    window.currentView.forceActiveFocus();
+                }
+            }
+
+            ColumnLayout {
+                id: confirmContent
+                anchors.fill: parent
+                spacing: 10
+                implicitHeight: confirmLabel.implicitHeight
+                                + (confirmRememberBox.visible ? confirmRememberBox.implicitHeight + spacing : 0)
+
+                ScrollView {
+                    id: confirmScroll
+                    Layout.fillWidth: true
+                    Layout.fillHeight: true
+                    clip: true
+                    contentWidth: availableWidth
+                    implicitHeight: confirmLabel.implicitHeight
+
+                    Label {
+                        id: confirmLabel
+                        width: confirmScroll.availableWidth
+                               - (confirmScroll.ScrollBar.vertical.visible ? confirmScroll.ScrollBar.vertical.width + 4 : 0)
+                        wrapMode: Text.WordWrap
+                        text: confirmDialogItem.message
+                    }
+                }
+
+                CheckBox {
+                    id: confirmRememberBox
+                    Layout.fillWidth: true
+                    visible: confirmDialogItem.rememberText !== ""
+                    text: confirmDialogItem.rememberText
+                    checked: confirmDialogItem.rememberChecked
+                    onToggled: confirmDialogItem.rememberChecked = checked
+                }
+            }
+
+            footer: DialogButtonBox {
+                id: confirmButtonBox
+                property bool cancelAttached: true
+                // Keep a JS reference so takeItem() doesn't leave the button unreferenced while hidden.
+                readonly property var _keepCancel: confirmCancelButton
+
+                // Add/remove Cancel from the button box rather than binding its width (an explicit
+                // width prevents QQuickDialogButtonBox from sizing the button's width and height).
+                function syncCancelButton(show) {
+                    if (show === cancelAttached)
+                        return;
+                    if (show) {
+                        addItem(confirmCancelButton);
+                        confirmCancelButton.visible = true;
+                    } else {
+                        for (let i = 0; i < count; ++i) {
+                            if (itemAt(i) === confirmCancelButton) {
+                                takeItem(i);
+                                break;
+                            }
+                        }
+                        confirmCancelButton.visible = false;
+                    }
+                    cancelAttached = show;
+                }
+
+                Button {
+                    id: confirmAcceptButton
+                    text: confirmDialogItem.acceptText
+                    icon.name: confirmDialogItem.acceptIcon
+                    highlighted: window.isFluentWinUI3
+                    DialogButtonBox.buttonRole: DialogButtonBox.AcceptRole
+                    Keys.onReturnPressed: confirmDialogItem.accept()
+                    Keys.onEnterPressed: confirmDialogItem.accept()
+                    Keys.onLeftPressed: if (confirmDialogItem.showCancel) confirmCancelButton.forceActiveFocus()
+                    Keys.onRightPressed: if (confirmDialogItem.showCancel) confirmCancelButton.forceActiveFocus()
+                }
+                Button {
+                    id: confirmCancelButton
+                    text: "Cancel"
+                    icon.name: "dialog-cancel"
+                    DialogButtonBox.buttonRole: DialogButtonBox.RejectRole
+                    Keys.onReturnPressed: confirmDialogItem.reject()
+                    Keys.onEnterPressed: confirmDialogItem.reject()
+                    Keys.onLeftPressed: confirmAcceptButton.forceActiveFocus()
+                    Keys.onRightPressed: confirmAcceptButton.forceActiveFocus()
+                }
             }
         }
     }
@@ -5252,105 +5317,128 @@ ApplicationWindow {
         }
     }
 
-    // Rename Tab: a fixed text or a template with placeholders; empty uses the automatic title.
-    Dialog {
+    // Rename Tab: a fixed text or a template with placeholders; empty uses the automatic title (loaded lazily).
+    QtObject {
         id: renameDialog
-
-        property int tabUid: -1
-
+        readonly property bool visible: renameDialogLoader.item ? renameDialogLoader.item.visible : false
         function ask(uid) {
-            const idx = window.tabIndexByUid(uid);
-            if (idx < 0)
-                return;
-            renameDialog.tabUid = uid;
-            const custom = tabs.get(idx).customTitle;
-            titleField.text = custom !== "" ? custom : tabs.get(idx).title;
-            open();
-            titleField.forceActiveFocus();
-            titleField.selectAll();
+            renameDialogLoader.active = true;
+            renameDialogLoader.item.ask(uid);
         }
+    }
+    Loader {
+        id: renameDialogLoader
+        active: false
+        sourceComponent: Dialog {
+            id: renameDialogItem
 
-        title: "Rename Tab"
-        parent: Overlay.overlay
-        anchors.centerIn: parent
-        width: Math.min(480, window.width - 40)
-        modal: true
-        focus: true
+            property int tabUid: -1
 
-        onAccepted: {
-            const idx = window.tabIndexByUid(tabUid);
-            if (idx < 0)
-                return;
-            // Unchanged automatic title: keep it automatic.
-            const text = titleField.text.trim();
-            const unchanged = tabs.get(idx).customTitle === "" && text === tabs.get(idx).title;
-            if (!unchanged)
-                window.setCustomTitle(idx, text);
-        }
-        onClosed: if (window.currentView) window.currentView.forceActiveFocus()
-
-        ColumnLayout {
-            width: parent.width
-            spacing: 8
-
-            TextField {
-                id: titleField
-                Layout.fillWidth: true
-                placeholderText: "Automatic title"
-                onAccepted: renameDialog.accept()
+            function ask(uid) {
+                const idx = window.tabIndexByUid(uid);
+                if (idx < 0)
+                    return;
+                renameDialogItem.tabUid = uid;
+                const custom = tabs.get(idx).customTitle;
+                titleField.text = custom !== "" ? custom : tabs.get(idx).title;
+                open();
+                titleField.forceActiveFocus();
+                titleField.selectAll();
             }
-            Label {
-                Layout.fillWidth: true
-                Layout.preferredWidth: 1
-                wrapMode: Text.WordWrap
-                opacity: 0.7
-                text: "Leave empty for the automatic title. You can use %t (title set by the shell), "
-                      + "%p (program), %d (folder name), %D (folder path) and %n (tab number)."
-            }
-        }
 
-        footer: DialogButtonBox {
-            standardButtons: DialogButtonBox.Ok | DialogButtonBox.Cancel | DialogButtonBox.Reset
-            onReset: {
-                const idx = window.tabIndexByUid(renameDialog.tabUid);
-                if (idx >= 0)
-                    window.setCustomTitle(idx, "");
-                renameDialog.close();
+            title: "Rename Tab"
+            parent: Overlay.overlay
+            anchors.centerIn: parent
+            width: Math.min(480, window.width - 40)
+            modal: true
+            focus: true
+
+            onAccepted: {
+                const idx = window.tabIndexByUid(tabUid);
+                if (idx < 0)
+                    return;
+                // Unchanged automatic title: keep it automatic.
+                const text = titleField.text.trim();
+                const unchanged = tabs.get(idx).customTitle === "" && text === tabs.get(idx).title;
+                if (!unchanged)
+                    window.setCustomTitle(idx, text);
+            }
+            onClosed: if (window.currentView) window.currentView.forceActiveFocus()
+
+            ColumnLayout {
+                width: parent.width
+                spacing: 8
+
+                TextField {
+                    id: titleField
+                    Layout.fillWidth: true
+                    placeholderText: "Automatic title"
+                    onAccepted: renameDialogItem.accept()
+                }
+                Label {
+                    Layout.fillWidth: true
+                    Layout.preferredWidth: 1
+                    wrapMode: Text.WordWrap
+                    opacity: 0.7
+                    text: "Leave empty for the automatic title. You can use %t (title set by the shell), "
+                          + "%p (program), %d (folder name), %D (folder path) and %n (tab number)."
+                }
+            }
+
+            footer: DialogButtonBox {
+                standardButtons: DialogButtonBox.Ok | DialogButtonBox.Cancel | DialogButtonBox.Reset
+                onReset: {
+                    const idx = window.tabIndexByUid(renameDialogItem.tabUid);
+                    if (idx >= 0)
+                        window.setCustomTitle(idx, "");
+                    renameDialogItem.close();
+                }
             }
         }
     }
 
-    // "Save Output As…": all the text of a terminal (scrollback and screen) to a file.
-    FileDialog {
+    // "Save Output As…": all the text of a terminal (scrollback and screen) to a file (loaded lazily).
+    QtObject {
         id: saveOutputDialog
-
-        property Item pane: null
-
         function saveFor(target) {
-            if (!target)
-                return;
-            pane = target;
-            const folder = (currentFolder && currentFolder.toString() !== "")
-                ? currentFolder.toString()
-                : StandardPaths.writableLocation(StandardPaths.HomeLocation).toString();
-            const name = "terminal-output-" + Qt.formatDateTime(new Date(), "yyyy-MM-dd-HHmm") + ".txt";
-            selectedFile = folder.replace(/\/$/, "") + "/" + name;
-            open();
+            saveOutputDialogLoader.active = true;
+            saveOutputDialogLoader.item.saveFor(target);
         }
+    }
+    Loader {
+        id: saveOutputDialogLoader
+        active: false
+        sourceComponent: FileDialog {
+            id: saveOutputFileDialog
 
-        title: "Save Output As"
-        fileMode: FileDialog.SaveFile
-        nameFilters: ["Text files (*.txt)", "All files (*)"]
-        defaultSuffix: "txt"
-        currentFolder: StandardPaths.writableLocation(StandardPaths.DocumentsLocation)
-        onAccepted: {
-            const error = pane && pane.view ? pane.view.session.saveOutput(window.urlToPath(selectedFile)) : "";
-            if (error !== "")
-                confirmDialog.ask("Couldn't Save the Output", error, "OK", "dialog-ok", null, null);
-            else if (pane && pane.view)
-                pane.view.forceActiveFocus();
+            property Item pane: null
+
+            function saveFor(target) {
+                if (!target)
+                    return;
+                pane = target;
+                const folder = (currentFolder && currentFolder.toString() !== "")
+                    ? currentFolder.toString()
+                    : StandardPaths.writableLocation(StandardPaths.HomeLocation).toString();
+                const name = "terminal-output-" + Qt.formatDateTime(new Date(), "yyyy-MM-dd-HHmm") + ".txt";
+                selectedFile = folder.replace(/\/$/, "") + "/" + name;
+                open();
+            }
+
+            title: "Save Output As"
+            fileMode: FileDialog.SaveFile
+            nameFilters: ["Text files (*.txt)", "All files (*)"]
+            defaultSuffix: "txt"
+            currentFolder: StandardPaths.writableLocation(StandardPaths.DocumentsLocation)
+            onAccepted: {
+                const error = pane && pane.view ? pane.view.session.saveOutput(window.urlToPath(selectedFile)) : "";
+                if (error !== "")
+                    confirmDialog.ask("Couldn't Save the Output", error, "OK", "dialog-ok", null, null);
+                else if (pane && pane.view)
+                    pane.view.forceActiveFocus();
+            }
+            onRejected: if (pane && pane.view) pane.view.forceActiveFocus()
         }
-        onRejected: if (pane && pane.view) pane.view.forceActiveFocus()
     }
 
     Menu {

@@ -700,6 +700,10 @@ pub mod qobject {
         #[cxx_name = "frameInstanceCount"]
         fn frame_instance_count(self: &TerminalSession) -> u32;
 
+        /// Monotonic generation counter incremented whenever the instance buffer changes.
+        #[cxx_name = "frameGeneration"]
+        fn frame_generation(self: &TerminalSession) -> u64;
+
         /// Pending monochrome mask atlas uploads as `[x, y, width, height, offset]` groups.
         #[cxx_name = "frameMaskUploads"]
         fn frame_mask_uploads(self: &TerminalSession) -> &[u32];
@@ -837,6 +841,8 @@ pub struct SessionRust {
     display_offset: i32,
     images: QString,
     last_placed_images: Vec<PlacedImageKey>,
+    /// Wakeup counter used to periodically prune stale `shell.images` scans after scrollback eviction.
+    image_prune_counter: u16,
     thread: Option<cxx_qt::CxxQtThread<TerminalSession>>,
     wakeup_pending: Arc<AtomicBool>,
     terminal: Option<Terminal>,
@@ -844,6 +850,10 @@ pub struct SessionRust {
     spawn_failed: bool,
     spawn_error: String,
     frame: Option<FrameBuilder>,
+    /// True when grid contents, layout, selection, search, hover, or theme changed since the last frame.
+    frame_dirty: bool,
+    /// True when only cursor blink visibility changed since the last frame.
+    cursor_dirty: bool,
     palette: Palette,
     theme_colors: colors::ThemeColors,
     focused: bool,
@@ -901,12 +911,15 @@ impl Default for SessionRust {
             display_offset: 0,
             images: QString::from("[]"),
             last_placed_images: Vec::new(),
+            image_prune_counter: 0,
             thread: None,
             wakeup_pending: Arc::default(),
             terminal: None,
             spawn_failed: false,
             spawn_error: String::new(),
             frame: None,
+            frame_dirty: true,
+            cursor_dirty: false,
             palette: Palette::default(),
             theme_colors: colors::ThemeColors::from(colors::theme(colors::DEFAULT_THEME)),
             focused: false,
@@ -1206,7 +1219,7 @@ impl TerminalSession {
                 }
                 self.refresh();
             }
-            Event::MouseCursorDirty | Event::CursorBlinkingChange => self.redraw_requested(),
+            Event::MouseCursorDirty | Event::CursorBlinkingChange => self.request_full_redraw(),
             Event::Title(title) => self.set_title(QString::from(&title)),
             Event::ResetTitle => self.set_title(QString::from(&default_title())),
             Event::PtyWrite(text) => self.write(text.into_bytes()),
@@ -1272,6 +1285,7 @@ impl TerminalSession {
             this.dpr = dpr;
             this.px_per_pt = px_per_pt;
             this.mouse.hover_dirty = true;
+            this.frame_dirty = true;
             let font_px = this.font_px();
             let spacing = this.line_spacing_px();
             match &mut this.frame {
@@ -1344,14 +1358,21 @@ impl TerminalSession {
         self.refresh();
     }
 
+    /// Mark the frame geometry dirty and request a repaint.
+    fn request_full_redraw(mut self: Pin<&mut Self>) {
+        self.as_mut().rust_mut().frame_dirty = true;
+        self.redraw_requested();
+    }
+
     /// Publish the scrollback state (for the scroll bar) and request a repaint.
     fn refresh(mut self: Pin<&mut Self>) {
         self.as_mut().update_scroll_state();
-        self.redraw_requested();
+        self.request_full_redraw();
     }
 
     /// Update scrollback properties and visible inline image overlays under a single terminal lock.
     fn update_scroll_state(mut self: Pin<&mut Self>) {
+        let mut next_prune_counter = self.image_prune_counter;
         let state = {
             let this = &*self;
             let Some(terminal) = this.terminal.as_ref() else {
@@ -1363,8 +1384,8 @@ impl TerminalSession {
             let lines = grid.screen_lines() as i32;
             let offset = grid.display_offset() as i32;
 
-            let check_images = terminal.shell.images.load(Ordering::Relaxed)
-                || terminal.shell.images_changed.swap(false, Ordering::Relaxed);
+            let images_changed = terminal.shell.images_changed.swap(false, Ordering::Relaxed);
+            let check_images = terminal.shell.images.load(Ordering::Relaxed) || images_changed;
             let placed = if check_images && let Some(frame) = this.frame.as_ref() {
                 let cell = frame.cell();
                 let (cw, ch) = (f64::from(cell.width), f64::from(cell.height));
@@ -1407,26 +1428,37 @@ impl TerminalSession {
                         ));
                     }
                 }
-                if list.is_empty() && (!this.last_placed_images.is_empty() || history == 0) {
-                    // Check if any image marks still remain anywhere in scrollback; if not, stop
-                    // scanning the grid on every future wakeup until another image is displayed.
-                    let mut any_in_grid = false;
-                    'scan: for line in term.topmost_line().0..=term.bottommost_line().0 {
-                        let row = &grid[Line(line)];
-                        for col in 0..grid.columns() {
-                            if row[Column(col)]
-                                .hyperlink()
-                                .is_some_and(|l| images::ImageMark::parse(l.uri()).is_some())
-                            {
-                                any_in_grid = true;
-                                break 'scan;
+                if list.is_empty() {
+                    next_prune_counter = next_prune_counter.wrapping_add(1);
+                    let should_prune = !this.last_placed_images.is_empty()
+                        || history == 0
+                        || images_changed
+                        || (next_prune_counter & 0x7f) == 0;
+                    if should_prune {
+                        // Check if any live image marks still remain anywhere in scrollback; if not,
+                        // stop scanning the grid on every future wakeup until another image arrives.
+                        let mut any_in_grid = false;
+                        'scan: for line in term.topmost_line().0..=term.bottommost_line().0 {
+                            let row = &grid[Line(line)];
+                            for col in 0..grid.columns() {
+                                if let Some(mark) = row[Column(col)]
+                                    .hyperlink()
+                                    .and_then(|l| images::ImageMark::parse(l.uri()))
+                                    && qobject::image_size(mark.id) != 0
+                                {
+                                    any_in_grid = true;
+                                    break 'scan;
+                                }
                             }
                         }
+                        if !any_in_grid {
+                            terminal.shell.images.store(false, Ordering::Relaxed);
+                            terminal.shell.image_rows.store(0, Ordering::Relaxed);
+                            next_prune_counter = 0;
+                        }
                     }
-                    if !any_in_grid {
-                        terminal.shell.images.store(false, Ordering::Relaxed);
-                        terminal.shell.image_rows.store(0, Ordering::Relaxed);
-                    }
+                } else {
+                    next_prune_counter = 0;
                 }
                 Some(list)
             } else {
@@ -1434,6 +1466,7 @@ impl TerminalSession {
             };
             (history, lines, offset, placed)
         };
+        self.as_mut().rust_mut().image_prune_counter = next_prune_counter;
 
         let (history, lines, offset, placed) = state;
         // The generated setters only emit change signals when the value actually changes.
@@ -1549,6 +1582,10 @@ impl TerminalSession {
                             qobject::remove_image(id);
                         }
                     }
+                    if screen_ids.is_empty() {
+                        terminal.shell.images.store(false, Ordering::Relaxed);
+                        terminal.shell.image_rows.store(0, Ordering::Relaxed);
+                    }
                     terminal.shell.images_changed.store(true, Ordering::Relaxed);
                 }
             }
@@ -1562,7 +1599,7 @@ impl TerminalSession {
             this.mouse.hover_dirty = true;
         }
         self.as_mut().update_scroll_state();
-        self.redraw_requested();
+        self.request_full_redraw();
     }
 
     fn save_output(&self, path: &QString) -> QString {
@@ -1621,7 +1658,7 @@ impl TerminalSession {
             }
         }
         self.as_mut().update_scroll_state();
-        self.redraw_requested();
+        self.request_full_redraw();
     }
 
     fn copy_last_output(self: Pin<&mut Self>) -> bool {
@@ -1638,7 +1675,7 @@ impl TerminalSession {
             term.selection = Some(selection);
             term.selection_to_string().filter(|t| !t.trim().is_empty())
         });
-        self.redraw_requested();
+        self.request_full_redraw();
         let Some(text) = text else { return false };
         let text = QString::from(text.trim_end_matches('\n'));
         qobject::set_clipboard_text(&text, false);
@@ -1704,7 +1741,7 @@ impl TerminalSession {
                 let mut this = self.as_mut().rust_mut();
                 this.search = None;
                 this.search_focus = None;
-                self.redraw_requested();
+                self.request_full_redraw();
                 return -1;
             }
         };
@@ -1776,7 +1813,7 @@ impl TerminalSession {
             this.search = None;
             this.search_focus = None;
         }
-        self.redraw_requested();
+        self.request_full_redraw();
     }
 
     fn set_background_opacity(mut self: Pin<&mut Self>, opacity: f64) {
@@ -1869,7 +1906,7 @@ impl TerminalSession {
             this.cursor_blink_on = true;
             this.apply_term_options();
         }
-        self.redraw_requested();
+        self.request_full_redraw();
     }
 
     fn set_word_separators(mut self: Pin<&mut Self>, separators: &QString) {
@@ -1892,7 +1929,7 @@ impl TerminalSession {
             }
         }
         if changed {
-            self.redraw_requested();
+            self.request_full_redraw();
         }
     }
 
@@ -1934,7 +1971,7 @@ impl TerminalSession {
             // Cell height and padding decide how many rows and columns fit.
             self.update_grid();
         } else {
-            self.redraw_requested();
+            self.request_full_redraw();
         }
     }
 
@@ -1959,7 +1996,9 @@ impl TerminalSession {
             .is_some_and(|t| t.elapsed() < Duration::from_millis(500))
         {
             if !self.cursor_blink_on {
-                self.as_mut().rust_mut().cursor_blink_on = true;
+                let mut this = self.as_mut().rust_mut();
+                this.cursor_blink_on = true;
+                this.cursor_dirty = true;
                 self.redraw_requested();
             }
             return;
@@ -1971,7 +2010,9 @@ impl TerminalSession {
                 .is_some_and(|t| t.term.lock().cursor_style().blinking);
         let visible = !blinking || !self.cursor_blink_on;
         if visible != self.cursor_blink_on {
-            self.as_mut().rust_mut().cursor_blink_on = visible;
+            let mut this = self.as_mut().rust_mut();
+            this.cursor_blink_on = visible;
+            this.cursor_dirty = true;
             self.redraw_requested();
         }
     }
@@ -2084,7 +2125,7 @@ impl TerminalSession {
             let bold_is_bright = this.palette.bold_is_bright;
             this.palette = Palette::new(&theme);
             this.palette.bold_is_bright = bold_is_bright;
-            self.redraw_requested();
+            self.request_full_redraw();
         }
     }
 
@@ -2364,7 +2405,7 @@ impl TerminalSession {
             anchor
         };
         self.as_mut().rust_mut().selection_anchor = Some(anchor);
-        self.redraw_requested();
+        self.request_full_redraw();
     }
 
     fn end_selection_at(mut self: Pin<&mut Self>, x: f64, y: f64) {
@@ -2388,7 +2429,7 @@ impl TerminalSession {
             term.selection = Some(selection);
         }
         self.publish_selection();
-        self.redraw_requested();
+        self.request_full_redraw();
     }
 
     fn cancel_selection_start(mut self: Pin<&mut Self>) {
@@ -2396,7 +2437,7 @@ impl TerminalSession {
             if let Some(terminal) = &self.terminal {
                 terminal.term.lock().selection = None;
             }
-            self.redraw_requested();
+            self.request_full_redraw();
         }
     }
 
@@ -2472,7 +2513,7 @@ impl TerminalSession {
         let Some(terminal) = &self.terminal else {
             return KeyAction::Ignored as i32;
         };
-        let (bytes, scrolled) = {
+        let (bytes, scrolled, had_selection) = {
             let mut term = terminal.term.lock();
             let mode = *term.mode();
             let Some(bytes) = input::encode_key(key, Mods(modifiers), &text.to_string(), mode)
@@ -2483,8 +2524,8 @@ impl TerminalSession {
             if was_scrolled {
                 term.scroll_display(Scroll::Bottom);
             }
-            term.selection = None;
-            (bytes, was_scrolled)
+            let had_selection = term.selection.take().is_some();
+            (bytes, was_scrolled, had_selection)
         };
         terminal.write(bytes);
         // Typing shows the cursor and jumps back to the live output; keep the scroll bar in sync.
@@ -2494,12 +2535,17 @@ impl TerminalSession {
             this.cursor_blink_on = true;
             this.last_input = Some(Instant::now());
             this.selection_anchor = None;
+            if scrolled || had_selection {
+                this.frame_dirty = true;
+            } else if was_hidden {
+                this.cursor_dirty = true;
+            }
         }
         if scrolled {
             self.as_mut().rust_mut().mouse.hover_dirty = true;
             self.as_mut().update_scroll_state();
         }
-        if was_hidden || scrolled {
+        if was_hidden || scrolled || had_selection {
             self.redraw_requested();
         }
         KeyAction::Handled as i32
@@ -2607,6 +2653,9 @@ impl TerminalSession {
                 let mut this = self.as_mut().rust_mut();
                 this.cursor_blink_on = true;
                 this.last_input = Some(Instant::now());
+                if was_hidden {
+                    this.cursor_dirty = true;
+                }
             }
             self.as_mut().update_scroll_state();
             if was_hidden {
@@ -2673,7 +2722,7 @@ impl TerminalSession {
                     );
                     term.selection = Some(Selection::new(ty, point, side));
                 }
-                self.redraw_requested();
+                self.request_full_redraw();
             }
             b if b == menu_button => return OPEN_MENU,
             b if b == paste_button => self.as_mut().paste_primary(),
@@ -2706,7 +2755,7 @@ impl TerminalSession {
             if let Some(terminal) = &self.terminal {
                 terminal.term.lock().selection = None;
             }
-            self.redraw_requested();
+            self.request_full_redraw();
             if link.openable() {
                 qobject::open_url(&QString::from(&link.uri));
             }
@@ -2743,7 +2792,7 @@ impl TerminalSession {
             this.mouse.hover_dirty = false;
         }
         if changed {
-            self.redraw_requested();
+            self.request_full_redraw();
         }
         over
     }
@@ -2757,7 +2806,7 @@ impl TerminalSession {
             this.mouse.hover_dirty = false;
         }
         if had_link {
-            self.redraw_requested();
+            self.request_full_redraw();
         }
     }
 
@@ -2792,7 +2841,7 @@ impl TerminalSession {
                 }
             }
             if changed {
-                self.redraw_requested();
+                self.request_full_redraw();
             }
         }
     }
@@ -2954,7 +3003,7 @@ impl TerminalSession {
                 });
             }
         }
-        self.redraw_requested();
+        self.request_full_redraw();
     }
 
     fn cursor_rect(&self) -> QRectF {
@@ -2979,8 +3028,20 @@ impl TerminalSession {
         let pad = self.padding();
         let this = &mut *self.as_mut().rust_mut();
         let Some(frame) = &mut this.frame else { return };
+        if !this.frame_dirty && !this.cursor_dirty {
+            frame.atlas.clear_uploads();
+            return;
+        }
         match &this.terminal {
             Some(terminal) => {
+                if !this.frame_dirty
+                    && this.cursor_dirty
+                    && !this.mouse.hover_dirty
+                    && frame.toggle_cursor(this.cursor_blink_on)
+                {
+                    this.cursor_dirty = false;
+                    return;
+                }
                 let term = terminal.term.lock();
                 let focus = this.search_focus.map(|f| f.to_match(&term));
                 // Refresh hover link only when the grid or scroll state changed since last check.
@@ -3004,24 +3065,35 @@ impl TerminalSession {
                     link: this.mouse.hover_link.as_ref().map(|l| (l.start, l.end)),
                 };
                 frame.build(&term, &this.palette, options);
+                this.frame_dirty = false;
+                this.cursor_dirty = false;
             }
             None => {
-                frame.instances.clear();
+                if !frame.instances.is_empty() {
+                    frame.instances.clear();
+                    frame.generation = frame.generation.wrapping_add(1).max(1);
+                }
                 frame.atlas.clear_uploads();
+                this.frame_dirty = false;
+                this.cursor_dirty = false;
             }
         }
     }
 
     fn reset_atlas(mut self: Pin<&mut Self>) {
-        if let Some(frame) = &mut self.as_mut().rust_mut().frame {
+        let mut this = self.as_mut().rust_mut();
+        if let Some(frame) = &mut this.frame {
             frame.atlas.clear();
         }
+        this.frame_dirty = true;
     }
 
     fn release_frame_memory(mut self: Pin<&mut Self>) {
-        if let Some(frame) = &mut self.as_mut().rust_mut().frame {
+        let mut this = self.as_mut().rust_mut();
+        if let Some(frame) = &mut this.frame {
             frame.release_transient_memory();
         }
+        this.frame_dirty = true;
     }
 
     fn frame_instances(&self) -> &[u8] {
@@ -3030,6 +3102,10 @@ impl TerminalSession {
 
     fn frame_instance_count(&self) -> u32 {
         self.frame.as_ref().map_or(0, |f| f.instances.len() as u32)
+    }
+
+    fn frame_generation(&self) -> u64 {
+        self.frame.as_ref().map_or(0, |f| f.generation)
     }
 
     fn frame_mask_uploads(&self) -> &[u32] {

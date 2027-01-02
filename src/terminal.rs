@@ -7,6 +7,8 @@ use std::fs::File;
 use std::os::fd::AsRawFd;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
+#[cfg(windows)]
+use std::sync::Mutex;
 use std::sync::{Arc, OnceLock};
 
 use alacritty_terminal::Term;
@@ -131,6 +133,18 @@ impl PtyResponder {
     }
 }
 
+/// Cached idle-at-prompt verification on Windows so repeated tab-title ticks skip
+/// `CreateToolhelp32Snapshot` when OSC 133 reports the shell is still at the same verified prompt
+/// and the user has not sent Enter/control input since.
+#[cfg(windows)]
+#[derive(Default)]
+struct IdleShellCache {
+    verified: bool,
+    prompt_epoch: u64,
+    input_epoch: u64,
+    shell_name: Option<String>,
+}
+
 pub(crate) struct Terminal {
     pub term: Arc<FairMutex<Term<EventProxy>>>,
     /// The PTY event loop; None for a display-only terminal (see `new_display`).
@@ -143,6 +157,12 @@ pub(crate) struct Terminal {
     shell_pid: u32,
     #[cfg(unix)]
     pty: Option<File>,
+    #[cfg(unix)]
+    shell_name: OnceLock<Option<String>>,
+    #[cfg(windows)]
+    input_epoch: AtomicU64,
+    #[cfg(windows)]
+    idle_cache: Mutex<IdleShellCache>,
     /// What the shell reported through shell integration (folder, finished commands).
     pub shell: Arc<ShellState>,
 }
@@ -210,6 +230,12 @@ impl Terminal {
             shell_pid,
             #[cfg(unix)]
             pty: pty_file,
+            #[cfg(unix)]
+            shell_name: OnceLock::new(),
+            #[cfg(windows)]
+            input_epoch: AtomicU64::new(0),
+            #[cfg(windows)]
+            idle_cache: Mutex::new(IdleShellCache::default()),
             shell,
         })
     }
@@ -239,6 +265,12 @@ impl Terminal {
             shell_pid: 0,
             #[cfg(unix)]
             pty: None,
+            #[cfg(unix)]
+            shell_name: OnceLock::new(),
+            #[cfg(windows)]
+            input_epoch: AtomicU64::new(0),
+            #[cfg(windows)]
+            idle_cache: Mutex::new(IdleShellCache::default()),
             shell: Arc::default(),
         }
     }
@@ -260,7 +292,12 @@ impl Terminal {
     /// Send raw bytes to the shell.
     pub(crate) fn write<B: Into<Cow<'static, [u8]>>>(&self, bytes: B) {
         if let Some(notifier) = &self.notifier {
-            notifier.notify(bytes);
+            let cow = bytes.into();
+            #[cfg(windows)]
+            if cow.iter().any(|&b| matches!(b, b'\r' | b'\n' | 0x03 | 0x04)) {
+                self.input_epoch.fetch_add(1, Ordering::AcqRel);
+            }
+            notifier.notify(cow);
         }
     }
 
@@ -292,20 +329,48 @@ impl Terminal {
         }
     }
 
+    #[cfg(windows)]
+    fn windows_foreground(&self) -> (bool, Option<String>) {
+        if self.shell_pid == 0 {
+            return (true, None);
+        }
+        let at_prompt = self.shell.is_at_prompt();
+        let prompt_epoch = self.shell.prompt_epoch();
+        let input_epoch = self.input_epoch.load(Ordering::Acquire);
+        if at_prompt {
+            let cache = self.idle_cache.lock().unwrap_or_else(|e| e.into_inner());
+            if cache.verified
+                && cache.prompt_epoch == prompt_epoch
+                && cache.input_epoch == input_epoch
+            {
+                return (true, cache.shell_name.clone());
+            }
+        }
+        let snapshot = crate::processes::recent_snapshot();
+        let pid = crate::processes::foreground(&snapshot, self.shell_pid);
+        let is_shell = pid == self.shell_pid;
+        let name = crate::processes::name(&snapshot, pid);
+        let mut cache = self.idle_cache.lock().unwrap_or_else(|e| e.into_inner());
+        if is_shell && at_prompt {
+            cache.verified = true;
+            cache.prompt_epoch = prompt_epoch;
+            cache.input_epoch = input_epoch;
+            if name.is_some() {
+                cache.shell_name = name.clone();
+            }
+        } else {
+            cache.verified = false;
+        }
+        (is_shell, name)
+    }
+
     /// Name of the program running in the foreground, if it isn't the shell itself
     /// (e.g. "vim" while vim is open), read from the PTY's foreground process group.
     pub(crate) fn foreground_program(&self) -> Option<String> {
         #[cfg(windows)]
         {
-            if self.shell_pid == 0 {
-                return None;
-            }
-            let snapshot = crate::processes::recent_snapshot();
-            let pid = crate::processes::foreground(&snapshot, self.shell_pid);
-            if pid == self.shell_pid {
-                return None;
-            }
-            crate::processes::name(&snapshot, pid)
+            let (is_shell, name) = self.windows_foreground();
+            if is_shell { None } else { name }
         }
         #[cfg(not(windows))]
         {
@@ -321,16 +386,18 @@ impl Terminal {
     pub(crate) fn foreground_process_name(&self) -> Option<String> {
         #[cfg(windows)]
         {
-            if self.shell_pid == 0 {
-                return None;
-            }
-            let snapshot = crate::processes::recent_snapshot();
-            let pid = crate::processes::foreground(&snapshot, self.shell_pid);
-            crate::processes::name(&snapshot, pid)
+            self.windows_foreground().1
         }
         #[cfg(not(windows))]
         {
-            process_name(self.foreground_group()?)
+            let pgid = self.foreground_group()?;
+            if pgid == self.shell_pid {
+                return self
+                    .shell_name
+                    .get_or_init(|| process_name(self.shell_pid))
+                    .clone();
+            }
+            process_name(pgid)
         }
     }
 

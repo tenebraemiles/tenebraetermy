@@ -17,7 +17,7 @@
 use std::collections::VecDeque;
 use std::io::{self, Read, Write};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use alacritty_terminal::event::{OnResize, WindowSize};
@@ -32,6 +32,9 @@ use crate::images::{Graphics, ImageStore, MAX_GRAPHIC};
 
 /// Address of the hyperlink that marks prompts (never shown or opened).
 pub(crate) const PROMPT_URI: &str = "tenebraetermy-prompt:";
+
+const PROMPT_AT_PROMPT: u8 = 1;
+const PROMPT_RUNNING: u8 = 2;
 
 const ESC: u8 = 0x1b;
 const BEL: u8 = 0x07;
@@ -75,6 +78,24 @@ pub(crate) struct ShellState {
     /// Set once at least one OSC 133 prompt mark has been emitted, avoiding full-scrollback scans
     /// on right-click in shells without shell integration.
     pub has_prompts: AtomicBool,
+    /// Latest OSC 133 semantic prompt state (`PROMPT_UNKNOWN` / `PROMPT_AT_PROMPT` / `PROMPT_RUNNING`).
+    pub prompt_state: AtomicU8,
+    /// Monotonic counter incremented on every OSC 133 prompt/command state transition.
+    pub prompt_epoch: AtomicU64,
+}
+
+impl ShellState {
+    /// True when the shell reported via OSC 133 that it is currently idle at its prompt (`A`/`B`/`D`)
+    /// and has not since emitted `C` (command started).
+    #[cfg_attr(not(windows), allow(dead_code))]
+    pub(crate) fn is_at_prompt(&self) -> bool {
+        self.prompt_state.load(Ordering::Acquire) == PROMPT_AT_PROMPT
+    }
+
+    #[cfg_attr(not(windows), allow(dead_code))]
+    pub(crate) fn prompt_epoch(&self) -> u64 {
+        self.prompt_epoch.load(Ordering::Acquire)
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -142,6 +163,8 @@ pub(crate) struct Scanner {
     /// Whether the prompt mark (an OSC 8 hyperlink) is open.
     prompt_open: bool,
     prompts: u64,
+    /// Last OSC 133 state observed in the current `process` call, if any.
+    prompt_state_update: Option<u8>,
     hostname: String,
     /// Images (Sixel, kitty graphics), stored in `images`; without a store they're dropped.
     pub(crate) graphics: Graphics,
@@ -181,6 +204,7 @@ impl Scanner {
             state: State::Ground,
             prompt_open: false,
             prompts: 0,
+            prompt_state_update: None,
             hostname: hostname(),
             graphics: Graphics::default(),
             images: None,
@@ -576,6 +600,7 @@ impl Scanner {
         match text.first() {
             Some(b'A') => {
                 self.prompts += 1;
+                self.prompt_state_update = Some(PROMPT_AT_PROMPT);
                 start(out);
                 out.extend_from_slice(
                     format!(
@@ -589,16 +614,29 @@ impl Scanner {
             Some(b'B'..=b'D') if self.prompt_open => {
                 close_prompt(self, out, false);
                 match text.first() {
-                    Some(b'C') => events.push(ShellEvent::CommandStarted),
-                    Some(b'D') => events.push(ShellEvent::CommandFinished(exit_status(text))),
+                    Some(b'B') => self.prompt_state_update = Some(PROMPT_AT_PROMPT),
+                    Some(b'C') => {
+                        self.prompt_state_update = Some(PROMPT_RUNNING);
+                        events.push(ShellEvent::CommandStarted);
+                    }
+                    Some(b'D') => {
+                        self.prompt_state_update = Some(PROMPT_AT_PROMPT);
+                        events.push(ShellEvent::CommandFinished(exit_status(text)));
+                    }
                     _ => {}
                 }
             }
+            Some(b'B') => {
+                self.prompt_state_update = Some(PROMPT_AT_PROMPT);
+                original(out);
+            }
             Some(b'C') => {
+                self.prompt_state_update = Some(PROMPT_RUNNING);
                 events.push(ShellEvent::CommandStarted);
                 original(out);
             }
             Some(b'D') => {
+                self.prompt_state_update = Some(PROMPT_AT_PROMPT);
                 events.push(ShellEvent::CommandFinished(exit_status(text)));
                 original(out);
             }
@@ -772,6 +810,10 @@ impl ScanReader {
             self.scanner.process(&buf[start..n], &mut out, &mut events);
             if self.scanner.prompts > 0 {
                 self.state.has_prompts.store(true, Ordering::Relaxed);
+            }
+            if let Some(state) = self.scanner.prompt_state_update.take() {
+                self.state.prompt_state.store(state, Ordering::Release);
+                self.state.prompt_epoch.fetch_add(1, Ordering::AcqRel);
             }
             self.report(events);
             if std::mem::take(&mut self.scanner.placed_image) {
@@ -1481,6 +1523,36 @@ mod tests {
         // Repeating the same local directory does not emit redundant DirectoryChanged events.
         reader.report(vec![ShellEvent::Directory(PathBuf::from("/local/home"))]);
         assert!(state.events.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn osc133_tracks_prompt_state_and_epoch() {
+        let state = Arc::new(ShellState::default());
+        let mut reader = ScanReader::new(Scanner::new(), state.clone());
+        let mut buf = [0u8; 256];
+
+        assert!(!state.is_at_prompt());
+        assert_eq!(state.prompt_epoch(), 0);
+
+        // Prompt starts (A) -> at prompt.
+        let mut src: &[u8] = b"\x1b]133;A\x07$ ";
+        let _ = reader.read_from(&mut src, &mut buf).unwrap();
+        assert!(state.is_at_prompt());
+        let e1 = state.prompt_epoch();
+        assert!(e1 >= 1);
+
+        // Command starts (C) -> running.
+        let mut src: &[u8] = b"\x1b]133;C\x07output";
+        let _ = reader.read_from(&mut src, &mut buf).unwrap();
+        assert!(!state.is_at_prompt());
+        let e2 = state.prompt_epoch();
+        assert!(e2 > e1);
+
+        // Command finishes (D) -> back at prompt.
+        let mut src: &[u8] = b"\x1b]133;D;0\x07";
+        let _ = reader.read_from(&mut src, &mut buf).unwrap();
+        assert!(state.is_at_prompt());
+        assert!(state.prompt_epoch() > e2);
     }
 
     /// Typical terminal output: colored lines, like `ls --color` or a build log.

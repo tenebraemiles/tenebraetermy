@@ -5,6 +5,10 @@
 
 // The caches' keys are our own (not attacker-controlled), so a fast hasher is safe.
 use rustc_hash::{FxHashMap as HashMap, FxHashSet as HashSet};
+#[cfg(windows)]
+use std::path::PathBuf;
+#[cfg(windows)]
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{LazyLock, Mutex, MutexGuard};
 
 use cosmic_text::skrifa::{FontRef, MetadataProvider};
@@ -182,7 +186,231 @@ struct SharedFonts {
     emoji_family: Option<String>,
 }
 
+/// Shared shaping cache across tabs using the same `(family, px_size)`, hydrated on tab creation
+/// and updated only on cache misses (zero locking on hot-path hits).
+#[derive(Clone)]
+struct SharedShapingCache {
+    ascii_cache: Vec<Option<GlyphList>>,
+    char_cache: HashMap<(char, FontStyle), GlyphList>,
+    run_cache: [HashMap<String, Option<Vec<CellGlyphs>>>; 4],
+}
+
+impl Default for SharedShapingCache {
+    fn default() -> Self {
+        Self {
+            ascii_cache: vec![None; 4 * 128],
+            char_cache: HashMap::default(),
+            run_cache: std::array::from_fn(|_| HashMap::default()),
+        }
+    }
+}
+
+const MAX_SHAPING_POOL_ENTRIES: usize = 16;
+
+static SHAPING_POOL: LazyLock<Mutex<HashMap<(String, u32), SharedShapingCache>>> =
+    LazyLock::new(|| Mutex::new(HashMap::default()));
+
+#[cfg(windows)]
+static SYSTEM_FONTS_LOADED: AtomicBool = AtomicBool::new(false);
+#[cfg(windows)]
+static PENDING_FONT_FILES: LazyLock<Mutex<Vec<PathBuf>>> =
+    LazyLock::new(|| Mutex::new(Vec::new()));
+
+#[cfg(windows)]
+fn normalize_font_key(s: &str) -> String {
+    s.chars()
+        .filter(|c| c.is_ascii_alphanumeric())
+        .map(|c| c.to_ascii_lowercase())
+        .collect()
+}
+
+/// Windows fast-start font seeding: load only the first installed preferred monospace family plus
+/// `seguiemj.ttf` (~2–5 ms) so the first frame and shell spawn immediately without blocking on all
+/// 500+ files in `C:\Windows\Fonts`. Remaining font files load in small background batches (or on
+/// demand when a fallback glyph / custom font / Settings font list needs them).
+#[cfg(windows)]
+fn build_initial_font_system() -> FontSystem {
+    let mut dirs = Vec::with_capacity(2);
+    if let Some(local) = std::env::var_os("LOCALAPPDATA") {
+        let user_fonts = PathBuf::from(local).join(r"Microsoft\Windows\Fonts");
+        if user_fonts.is_dir() {
+            dirs.push(user_fonts);
+        }
+    }
+    let system_fonts = std::env::var_os("SystemRoot")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(r"C:\Windows"))
+        .join("Fonts");
+    if system_fonts.is_dir() {
+        dirs.push(system_fonts);
+    }
+
+    let mut all_files: Vec<(String, PathBuf)> = Vec::new();
+    for dir in dirs {
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let Some(ext) = path.extension().and_then(|e| e.to_str()) else {
+                continue;
+            };
+            if !ext.eq_ignore_ascii_case("ttf")
+                && !ext.eq_ignore_ascii_case("ttc")
+                && !ext.eq_ignore_ascii_case("otf")
+            {
+                continue;
+            }
+            let stem = path
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .map(normalize_font_key)
+                .unwrap_or_default();
+            if !stem.is_empty() {
+                all_files.push((stem, path));
+            }
+        }
+    }
+
+    // Map each preferred family to its typical Windows filename prefix.
+    const SEED_PREFIXES: &[(&str, &str)] = &[
+        ("JetBrains Mono", "jetbrainsmono"),
+        ("JetBrainsMono Nerd Font", "jetbrainsmononerdfont"),
+        ("Fira Code", "firacode"),
+        ("Cascadia Code", "cascadiacode"),
+        ("Cascadia Mono", "cascadiamono"),
+        ("Consolas", "consola"),
+        ("Hack", "hack"),
+        ("Source Code Pro", "sourcecodepro"),
+        ("DejaVu Sans Mono", "dejavusansmono"),
+        ("Noto Sans Mono", "notosansmono"),
+        ("Liberation Mono", "liberationmono"),
+        ("Ubuntu Mono", "ubuntumono"),
+    ];
+
+    let chosen_prefix = SEED_PREFIXES
+        .iter()
+        .find(|(_, prefix)| all_files.iter().any(|(stem, _)| stem.starts_with(prefix)))
+        .map(|(_, prefix)| *prefix);
+
+    let Some(prefix) = chosen_prefix else {
+        SYSTEM_FONTS_LOADED.store(true, Ordering::Release);
+        return FontSystem::new();
+    };
+
+    let mut db = cosmic_text::fontdb::Database::new();
+    let mut remaining = Vec::with_capacity(all_files.len());
+    for (stem, path) in all_files {
+        if stem.starts_with(prefix) || stem == "seguiemj" {
+            let _ = db.load_font_file(&path);
+        } else {
+            remaining.push(path);
+        }
+    }
+
+    if db.is_empty() {
+        SYSTEM_FONTS_LOADED.store(true, Ordering::Release);
+        return FontSystem::new();
+    }
+
+    *PENDING_FONT_FILES
+        .lock()
+        .unwrap_or_else(|e| e.into_inner()) = remaining;
+
+    // Load remaining system fonts incrementally in the background after initial paint & shell spawn.
+    std::thread::spawn(|| {
+        std::thread::sleep(std::time::Duration::from_millis(350));
+        drain_pending_fonts_in_batches(true);
+    });
+
+    FontSystem::new_with_locale_and_db("en-US".to_owned(), db)
+}
+
+#[cfg(windows)]
+fn drain_pending_fonts_in_batches(yield_between: bool) {
+    const BATCH_SIZE: usize = 24;
+    loop {
+        let batch: Vec<PathBuf> = {
+            let mut pending = PENDING_FONT_FILES
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if pending.is_empty() {
+                SYSTEM_FONTS_LOADED.store(true, Ordering::Release);
+                return;
+            }
+            let take = pending.len().min(BATCH_SIZE);
+            pending.drain(..take).collect()
+        };
+        {
+            let mut engine = lock_system();
+            let db = engine.db_mut();
+            for path in &batch {
+                let _ = db.load_font_file(path);
+            }
+        }
+        if yield_between {
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+    }
+}
+
+/// Try loading only the pending font files whose filename matches `family` (~2 ms), avoiding a
+/// full system font scan when a profile uses a custom font (e.g. Iosevka, Cascadia, Hack).
+#[cfg(windows)]
+fn try_load_matching_pending_fonts(family: &str) -> bool {
+    if SYSTEM_FONTS_LOADED.load(Ordering::Acquire) {
+        return false;
+    }
+    let key = normalize_font_key(family);
+    if key.is_empty() {
+        return false;
+    }
+    let matched: Vec<PathBuf> = {
+        let mut pending = PENDING_FONT_FILES
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let mut found = Vec::new();
+        let mut i = 0;
+        while i < pending.len() {
+            let stem = pending[i]
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .map(normalize_font_key)
+                .unwrap_or_default();
+            if stem.starts_with(&key) || (key.len() >= 4 && stem.contains(&key)) {
+                found.push(pending.swap_remove(i));
+            } else {
+                i += 1;
+            }
+        }
+        found
+    };
+    if matched.is_empty() {
+        return false;
+    }
+    let mut engine = lock_system();
+    let db = engine.db_mut();
+    for path in &matched {
+        let _ = db.load_font_file(path);
+    }
+    true
+}
+
+/// Ensure all system fonts are loaded into `SHARED.engine` (instant no-op once complete).
+fn ensure_system_fonts_loaded() {
+    #[cfg(windows)]
+    {
+        if SYSTEM_FONTS_LOADED.load(Ordering::Acquire) {
+            return;
+        }
+        drain_pending_fonts_in_batches(false);
+    }
+}
+
 static SHARED: LazyLock<SharedFonts> = LazyLock::new(|| {
+    #[cfg(windows)]
+    let system = build_initial_font_system();
+    #[cfg(not(windows))]
     let system = FontSystem::new();
     let family = pick_family(&system);
     let emoji_family = EMOJI_FAMILIES
@@ -241,6 +469,7 @@ pub(crate) fn default_family() -> String {
 /// and large font collections (e.g. 30+ MB CJK `.ttc` files on Windows) are inspected via
 /// `fontdb`'s memory mapping instead of copying entire files into heap RAM.
 static MONOSPACE_FAMILIES: LazyLock<Vec<String>> = LazyLock::new(|| {
+    ensure_system_fonts_loaded();
     let has_letters = |data: &[u8], index: u32| -> bool {
         FontRef::from_index(data, index).ok().is_some_and(|font| {
             let cm = font.charmap();
@@ -361,12 +590,75 @@ impl Fonts {
         }
     }
 
-    /// Change the pixel size and recompute cell metrics. Invalidates shaping caches.
+    /// Change the pixel size and recompute cell metrics. Hydrates shaping caches from the shared
+    /// pool so newly opened tabs render with zero HarfBuzz warm-up.
     pub(crate) fn set_size(&mut self, size: f32) {
         self.size = size.clamp(4.0, 200.0);
         self.clear_caches();
+        self.hydrate_from_pool();
         self.metrics = self.compute_metrics();
         self.reset_scratch_buffer();
+    }
+
+    fn pool_key(&self) -> (String, u32) {
+        (self.family.to_ascii_lowercase(), self.size.to_bits())
+    }
+
+    fn hydrate_from_pool(&mut self) {
+        if self.family.is_empty() {
+            return;
+        }
+        let key = self.pool_key();
+        let pool = SHAPING_POOL.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(cached) = pool.get(&key) {
+            self.ascii_cache = cached.ascii_cache.clone();
+            self.char_cache = cached.char_cache.clone();
+            self.run_cache = cached.run_cache.clone();
+        }
+    }
+
+    fn record_ascii_in_pool(&self, slot: usize, glyphs: &GlyphList) {
+        if self.family.is_empty() {
+            return;
+        }
+        let key = self.pool_key();
+        let mut pool = SHAPING_POOL.lock().unwrap_or_else(|e| e.into_inner());
+        if !pool.contains_key(&key) && pool.len() >= MAX_SHAPING_POOL_ENTRIES {
+            pool.clear();
+        }
+        pool.entry(key).or_default().ascii_cache[slot] = Some(glyphs.clone());
+    }
+
+    fn record_char_in_pool(&self, char_key: (char, FontStyle), glyphs: &GlyphList) {
+        if self.family.is_empty() {
+            return;
+        }
+        let key = self.pool_key();
+        let mut pool = SHAPING_POOL.lock().unwrap_or_else(|e| e.into_inner());
+        if !pool.contains_key(&key) && pool.len() >= MAX_SHAPING_POOL_ENTRIES {
+            pool.clear();
+        }
+        let entry = pool.entry(key).or_default();
+        if entry.char_cache.len() >= MAX_SHAPING_CACHE {
+            entry.char_cache.clear();
+        }
+        entry.char_cache.insert(char_key, glyphs.clone());
+    }
+
+    fn record_run_in_pool(&self, bucket: usize, run: &str, shaped: &Option<Vec<CellGlyphs>>) {
+        if self.family.is_empty() {
+            return;
+        }
+        let key = self.pool_key();
+        let mut pool = SHAPING_POOL.lock().unwrap_or_else(|e| e.into_inner());
+        if !pool.contains_key(&key) && pool.len() >= MAX_SHAPING_POOL_ENTRIES {
+            pool.clear();
+        }
+        let entry = pool.entry(key).or_default();
+        if entry.run_cache[bucket].len() >= MAX_SHAPING_CACHE {
+            entry.run_cache[bucket].clear();
+        }
+        entry.run_cache[bucket].insert(run.to_owned(), shaped.clone());
     }
 
     pub(crate) fn clear_caches(&mut self) {
@@ -497,7 +789,9 @@ impl Fonts {
                         None,
                         system_guard,
                     );
-                    self.ascii_cache[slot] = Some(GlyphList::from_vec(glyphs));
+                    let list = GlyphList::from_vec(glyphs);
+                    self.record_ascii_in_pool(slot, &list);
+                    self.ascii_cache[slot] = Some(list);
                 }
                 self.ascii_cache[slot]
                     .as_ref()
@@ -523,7 +817,9 @@ impl Fonts {
                         max_fallback_width,
                         system_guard,
                     );
-                    self.char_cache.insert(key, GlyphList::from_vec(glyphs));
+                    let list = GlyphList::from_vec(glyphs);
+                    self.record_char_in_pool(key, &list);
+                    self.char_cache.insert(key, list);
                 }
                 self.char_cache.get(&key).map_or(&[], GlyphList::as_slice)
             }
@@ -576,6 +872,7 @@ impl Fonts {
             if self.run_cache[bucket].len() >= MAX_SHAPING_CACHE {
                 self.run_cache[bucket].clear();
             }
+            self.record_run_in_pool(bucket, run, &shaped);
             self.run_cache[bucket].insert(run.to_owned(), shaped);
         }
         self.run_cache[bucket].get(run).and_then(|v| v.as_deref())
@@ -648,6 +945,17 @@ impl Fonts {
             .family(Family::Name(family))
             .weight(weight)
             .style(slant);
+
+        // Ensure full system fallback fonts are loaded before shaping non-ASCII text on Windows
+        // so CJK, Nerd Font icons, and rare Unicode symbols never render as missing glyphs.
+        #[cfg(windows)]
+        if !text.is_ascii()
+            && !(emoji && SHARED.emoji_family.is_some())
+            && !SYSTEM_FONTS_LOADED.load(Ordering::Acquire)
+        {
+            *system_guard = None;
+            ensure_system_fonts_loaded();
+        }
 
         let system = system_guard.get_or_insert_with(lock_system);
         self.scratch_buffer
@@ -916,11 +1224,23 @@ fn family_weights(family: &str) -> (Weight, Weight) {
 }
 
 fn resolve_family(family: &str) -> String {
-    if family.is_empty() || !is_installed(&lock_system(), family) {
-        default_family()
-    } else {
-        family.to_owned()
+    if family.is_empty() {
+        return default_family();
     }
+    if is_installed(&lock_system(), family) {
+        return family.to_owned();
+    }
+    #[cfg(windows)]
+    {
+        if try_load_matching_pending_fonts(family) && is_installed(&lock_system(), family) {
+            return family.to_owned();
+        }
+        ensure_system_fonts_loaded();
+        if is_installed(&lock_system(), family) {
+            return family.to_owned();
+        }
+    }
+    default_family()
 }
 
 fn is_installed(system: &FontSystem, name: &str) -> bool {
@@ -941,4 +1261,25 @@ fn pick_family(system: &FontSystem) -> String {
         .find(|f| f.monospaced)
         .and_then(|f| f.families.first().map(|(n, _)| n.clone()))
         .unwrap_or_else(|| "monospace".to_owned())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn shared_shaping_pool_hydrates_new_tabs() {
+        let mut first = Fonts::new("", 16.0);
+        let mut guard = None;
+        let glyphs = first.shape('M', None, FontStyle::Regular, false, &mut guard);
+        assert!(!glyphs.is_empty());
+        drop(guard);
+
+        let second = Fonts::new("", 16.0);
+        let slot = FontStyle::Regular as usize * 128 + 'M' as usize;
+        assert!(
+            second.ascii_cache[slot].is_some(),
+            "new Fonts instance should hydrate ASCII shaping cache from SHAPING_POOL"
+        );
+    }
 }
