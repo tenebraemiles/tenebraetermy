@@ -1,7 +1,7 @@
 %global debug_package %{nil}
 
 Name:           tenebraetermy
-Version:        0.2.7
+Version:        0.2.8
 Release:        1%{?dist}
 Summary:        GPU-accelerated terminal emulator (Qt Quick, KDE Frameworks 6, Rust)
 License:        GPL-3.0-or-later
@@ -94,6 +94,9 @@ done
 %{_datadir}/%{name}/
 
 %changelog
+* Fri Jan 01 2027 Tenebraetermy Contributors <https://github.com/tenebraemiles/tenebraetermy> - 0.2.8-1
+- Speed up Windows startup (fast-start font seeding, deferred WSL probe, lazy QML panels/dialogs) and optimize cross-platform frame caching, cursor blink, shaping pool, and process polling
+
 * Thu Dec 31 2026 Tenebraetermy Contributors <https://github.com/tenebraemiles/tenebraetermy> - 0.2.7-1
 - Add Windows Run as administrator profile option (UAC elevation) and per-tab Administrator shield and amber accent indicators
 
