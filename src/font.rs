@@ -958,6 +958,9 @@ impl Fonts {
         }
 
         let system = system_guard.get_or_insert_with(lock_system);
+        if system.db().is_empty() || system.get_font_matches(&attrs).is_empty() {
+            return Vec::new();
+        }
         self.scratch_buffer
             .set_text(text, &attrs, Shaping::Advanced, None);
         self.scratch_buffer.shape_until_scroll(system, false);
